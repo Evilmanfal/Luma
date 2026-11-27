@@ -1,0 +1,884 @@
+//! The app window and everything that runs behind it: recording follows the
+//! game, hotkeys and auto-clip save clips, uploads go to Medal, and the tray
+//! icon keeps Reel around when the window is closed.
+
+mod clips;
+mod editor;
+mod images;
+mod medal_page;
+mod settings_page;
+pub mod theme;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use parking_lot::Mutex;
+
+use crate::capture::d3d::Source;
+use crate::capture::{ClipRequest, Recorder, RecorderEvent, StartConfig};
+use crate::events::{AutoClipper, GameEvent};
+use crate::games::{self, RunningGame};
+use crate::hotkeys::{Action, HotkeyWatcher};
+use crate::library::{Clip, Library};
+use crate::medal;
+use crate::overlay::{self, Overlay};
+use crate::settings::{self, AutoUpload, CaptureMode, Settings};
+use crate::sounds::{self, Alert};
+use crate::text_input::TextInput;
+use crate::tray::{Tray, TrayEvent};
+use theme::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Clips,
+    Editor,
+    Medal,
+    Settings,
+}
+
+/// An upload to Medal in progress (or finished).
+pub struct Upload {
+    pub path: PathBuf,
+    pub progress: Arc<AtomicU32>,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+pub struct AppView {
+    focus: FocusHandle,
+    pub settings: Settings,
+    pub library: Library,
+    pub recorder: Arc<Recorder>,
+    hotkeys: HotkeyWatcher,
+    pub overlay: Overlay,
+    tray: Option<Tray>,
+    hwnd: Option<isize>,
+    pub page: Page,
+    pub game: Option<RunningGame>,
+    /// Recording turned on by hand (Manual mode or the toggle hotkey).
+    manual: bool,
+    /// The user stopped recording; don't restart it until they turn it on again.
+    paused: bool,
+    toast: Option<(String, bool, Instant)>,
+    autoclip: AutoClipper,
+    event_stop: Option<Arc<AtomicBool>>,
+    event_tx: async_channel::Sender<GameEvent>,
+    pub inject_note: Option<String>,
+
+    // Clips page
+    pub filter_game: Option<String>,
+    pub favorites_only: bool,
+    pub search: Entity<TextInput>,
+    pub rename: Option<(PathBuf, Entity<TextInput>)>,
+    pub confirm_delete: Option<PathBuf>,
+
+    pub editor: Option<editor::Editor>,
+    pub medal: medal_page::MedalState,
+    pub uploads: Vec<Upload>,
+
+    // Settings page
+    pub rebinding: Option<settings_page::HotkeyField>,
+    pub clips_dir_input: Entity<TextInput>,
+    pub custom_game_input: Entity<TextInput>,
+    pub file_name_input: Entity<TextInput>,
+    pub phrase_input: Entity<TextInput>,
+    pub sound_input: Entity<TextInput>,
+    pub settings_section: settings_page::Section,
+    voice: Option<crate::voice::VoiceClipper>,
+    pub voice_error: Option<String>,
+    voice_rx: async_channel::Receiver<()>,
+    voice_tx: async_channel::Sender<()>,
+    last_disk_warning: Option<Instant>,
+    last_unread: usize,
+    ticks: u64,
+}
+
+/// Runs `job` on a background thread, then `done` on the UI thread.
+pub fn spawn_job<T: Send + 'static>(
+    cx: &mut Context<AppView>,
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    done: impl FnOnce(&mut AppView, anyhow::Result<T>, &mut Context<AppView>) + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        let r = cx.background_executor().spawn(async move { job() }).await;
+        let _ = this.update(cx, |this, cx| {
+            done(this, r, cx);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+impl AppView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
+        let settings = settings::load();
+        let mut library = Library::load();
+        library.rescan(std::path::Path::new(settings.clips_dir()));
+        library.save();
+
+        let (recorder, rec_rx) = Recorder::new(&settings.audio);
+        let (hotkeys, key_rx) = HotkeyWatcher::start(settings.hotkeys.clone());
+        let overlay = Overlay::start(settings.overlay.window_overlay, overlay::corner_index(&settings.overlay.corner));
+        let (event_tx, event_rx) = async_channel::unbounded();
+
+        let search = cx.new(|cx| TextInput::new(cx, "Search clips", ""));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let clips_dir_input = cx.new(|cx| TextInput::new(cx, "Clips folder", &settings.storage.clips_dir));
+        let custom_game_input = cx.new(|cx| TextInput::new(cx, "game.exe", ""));
+        let file_name_input = cx.new(|cx| TextInput::new(cx, "{game} {date} {time}", &settings.storage.file_name));
+        let phrase_input = cx.new(|cx| TextInput::new(cx, "Reel clip that", &settings.voice.phrase));
+        let sound_input = cx.new(|cx| TextInput::new(cx, "C:\\path\\to\\sound.wav", &settings.sounds.custom_sound));
+        let (voice_tx, voice_rx) = async_channel::unbounded();
+
+        let hwnd = crate::tray::hwnd_of(window);
+        let mut this = AppView {
+            focus: cx.focus_handle(),
+            settings,
+            library,
+            recorder,
+            hotkeys,
+            overlay,
+            tray: None,
+            hwnd,
+            page: Page::Clips,
+            game: None,
+            manual: false,
+            paused: false,
+            toast: None,
+            autoclip: AutoClipper::new(),
+            event_stop: None,
+            event_tx,
+            inject_note: None,
+            filter_game: None,
+            favorites_only: false,
+            search,
+            rename: None,
+            confirm_delete: None,
+            editor: None,
+            medal: medal_page::MedalState::new(cx),
+            uploads: Vec::new(),
+            rebinding: None,
+            clips_dir_input,
+            custom_game_input,
+            file_name_input,
+            phrase_input,
+            sound_input,
+            settings_section: settings_page::Section::Recorder,
+            voice: None,
+            voice_error: None,
+            voice_rx: voice_rx.clone(),
+            voice_tx,
+            last_disk_warning: None,
+            last_unread: 0,
+            ticks: 0,
+        };
+        this.setup_tray(cx);
+        this.apply_system_settings();
+        this.restart_voice();
+        // "Clip that" heard: save a clip.
+        cx.spawn(async move |this, cx| {
+            while voice_rx.recv().await.is_ok() {
+                if this.update(cx, |this, cx| this.save_clip("voice", this.clip_len(), cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        if start_hidden {
+            if let Some(h) = this.hwnd {
+                crate::tray::hide_window(h);
+            }
+        }
+
+        // Recorder events.
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rec_rx.recv().await {
+                if this.update(cx, |this, cx| this.on_recorder(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Hotkeys.
+        cx.spawn(async move |this, cx| {
+            while let Ok(a) = key_rx.recv().await {
+                if this.update(cx, |this, cx| this.on_action(a, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Game events (auto-clip).
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = event_rx.recv().await {
+                if this.update(cx, |this, _| this.autoclip.push(&this.settings.autoclip, ev)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Every second: follow the game, finish auto-clips, refresh live numbers.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(1000)).await;
+            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        this.tick(cx);
+        this.medal.on_start(cx);
+        this
+    }
+
+    fn setup_tray(&mut self, cx: &mut Context<Self>) {
+        if let Some((tray, rx)) = Tray::new() {
+            self.tray = Some(tray);
+            cx.spawn(async move |this, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let r = this.update(cx, |this, cx| match ev {
+                        TrayEvent::Open => {
+                            if let Some(h) = this.hwnd {
+                                crate::tray::show_window(h);
+                            }
+                        }
+                        TrayEvent::Quit => {
+                            this.recorder.stop();
+                            cx.quit();
+                        }
+                        TrayEvent::Readd => {
+                            if let Some(t) = &this.tray {
+                                t.add();
+                            }
+                        }
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Hides into the tray instead of closing, if that's on.
+    pub fn on_close(&mut self) -> bool {
+        if !self.settings.app.quit_on_close && self.tray.is_some() {
+            if let Some(h) = self.hwnd {
+                crate::tray::hide_window(h);
+                return false;
+            }
+        }
+        self.recorder.stop();
+        true
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>, ok: bool, cx: &mut Context<Self>) {
+        self.toast = Some((msg.into(), ok, Instant::now()));
+        cx.notify();
+    }
+
+    pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let voice_before = settings::load().voice;
+        settings::save(&self.settings);
+        self.hotkeys.set(self.settings.hotkeys.clone());
+        self.overlay.send(overlay::Command::WindowEnabled(self.settings.overlay.window_overlay));
+        self.overlay.send(overlay::Command::Corner(overlay::corner_index(&self.settings.overlay.corner)));
+        self.recorder.apply_live(&self.settings.audio);
+        self.apply_system_settings();
+        if voice_before != self.settings.voice {
+            self.restart_voice();
+        }
+        // Settings that need the encoder restarted are picked up on the next tick.
+        self.tick(cx);
+        cx.notify();
+    }
+
+    fn apply_system_settings(&self) {
+        let a = &self.settings.app;
+        crate::system::set_autostart(a.launch_automatically, a.start_minimized);
+        if a.disable_game_mode {
+            crate::system::set_game_mode(false);
+        }
+    }
+
+    pub fn restart_voice(&mut self) {
+        self.voice = None;
+        self.voice_error = None;
+        if !self.settings.voice.enabled {
+            return;
+        }
+        let tx = self.voice_tx.clone();
+        match crate::voice::start(&self.settings.voice.phrase, move || {
+            let _ = tx.try_send(());
+        }) {
+            Ok(v) => self.voice = Some(v),
+            Err(e) => {
+                crate::paths::log(format!("voice clipping: {e:#}"));
+                self.voice_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// Clip length for the current game (per-game override or the normal one).
+    pub fn clip_len(&self) -> u32 {
+        let g = self.settings.game(&self.game_name());
+        if g.clip_seconds > 0 { g.clip_seconds } else { self.settings.recording.clip_seconds }
+    }
+
+    fn play(&self, a: Alert) {
+        sounds::play(a, &self.settings.sounds);
+    }
+
+    /// Settings that change the encoder need a restart of the recording.
+    pub fn restart_recording(&mut self, cx: &mut Context<Self>) {
+        self.recorder.stop();
+        self.tick(cx);
+    }
+
+    fn clips_dir(&self) -> PathBuf {
+        PathBuf::from(self.settings.clips_dir())
+    }
+
+    fn request(&self, trigger: &str, before: u32, after: u32) -> ClipRequest {
+        ClipRequest {
+            game: self.game_name(),
+            before,
+            after,
+            trigger: trigger.into(),
+            name_pattern: self.settings.storage.file_name.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn game_name(&self) -> String {
+        self.game.as_ref().map(|g| g.name.clone()).unwrap_or_default()
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticks += 1;
+        let custom: Vec<(String, String)> = self.settings.custom_games.clone();
+        let game = games::detect(&custom);
+        let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
+        if changed {
+            // New game (or the game closed): restart its event source.
+            if let Some(stop) = self.event_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(g) = &game {
+                let stop = Arc::new(AtomicBool::new(false));
+                if self.settings.autoclip.screen_detection || g.events != games::EventSource::Screen {
+                    crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
+                }
+                self.event_stop = Some(stop);
+                self.maybe_inject(g);
+            } else if self.game.is_some() && self.settings.app.auto_focus {
+                // Medal's "auto focus": the game closed, bring Reel up.
+                if let Some(h) = self.hwnd {
+                    crate::tray::show_window(h);
+                }
+            }
+            self.game = game.clone();
+        }
+
+        let r = &self.settings.recording;
+        let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
+        let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
+        if want {
+            let source = match (&self.game, r.capture) {
+                (Some(g), CaptureMode::GameWindow) if game_allowed => g.window.map(Source::Window).unwrap_or(Source::PrimaryMonitor),
+                (Some(g), _) if game_allowed => g.window.map(Source::MonitorOf).unwrap_or(Source::PrimaryMonitor),
+                _ => crate::capture::d3d::monitors()
+                    .into_iter()
+                    .find(|(_, name, _)| !r.monitor.is_empty() && name == &r.monitor)
+                    .map(|(h, _, _)| Source::Monitor(h))
+                    .unwrap_or(Source::PrimaryMonitor),
+            };
+            let was = self.recorder.is_recording();
+            // Enough for a clip and for an auto-clip's "seconds before".
+            let a = &self.settings.autoclip;
+            let keep = self.clip_len().max(a.before_secs + a.after_secs + 10);
+            let game_name = if game_allowed { self.game_name() } else { String::new() };
+            self.recorder.start(&StartConfig {
+                rec: r.clone(),
+                audio: self.settings.audio.clone(),
+                source,
+                game: game_name,
+                game_pid: self.game.as_ref().filter(|_| game_allowed).map(|g| g.pid),
+                keep_secs: keep,
+            });
+            if !was && self.recorder.is_recording() {
+                self.overlay.send(overlay::Command::Recording(true));
+                if self.settings.overlay.show_recording_start && game_allowed {
+                    self.overlay.toast("Reel is recording", format!("{} to save a clip", self.settings.hotkeys.save_clip.label()));
+                }
+            }
+        } else if self.recorder.is_recording() {
+            self.recorder.stop();
+            self.overlay.send(overlay::Command::Recording(false));
+        }
+
+        if let Some(plan) = self.autoclip.poll(&self.settings.autoclip) {
+            let label = plan.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ");
+            if self.settings.game(&plan.game).autoclip {
+                let title = if self.settings.autoclip.title_from_events { plan.events.last().map(|e| e.1.clone()).unwrap_or_default() } else { String::new() };
+                self.recorder.save_clip(
+                    self.clips_dir(),
+                    ClipRequest {
+                        game: plan.game,
+                        before: plan.before,
+                        after: 0,
+                        trigger: plan.trigger,
+                        events: plan.events,
+                        name_pattern: self.settings.storage.file_name.clone(),
+                        title,
+                    },
+                );
+                crate::paths::log(format!("auto-clip: {label}"));
+            }
+        }
+        if let Some(msg) = crate::events::vision::LAST_TEACH.lock().take() {
+            self.overlay.toast("Reel", msg.clone());
+            self.notify(msg, true, cx);
+        }
+        // Low disk space (checked every minute, warned at most every 10 minutes).
+        if self.ticks % 60 == 1 {
+            if let Some(free) = crate::system::free_space(self.settings.clips_dir()) {
+                let warned_recently = self.last_disk_warning.map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false);
+                if free < 2_000_000_000 && !warned_recently {
+                    self.last_disk_warning = Some(Instant::now());
+                    self.play(Alert::DiskFull);
+                    self.overlay.toast("Disk almost full", format!("{} free where clips are saved", crate::library::human_size(free)));
+                }
+            }
+        }
+        // New Medal notifications (checked every 3 minutes).
+        if self.ticks % 180 == 90 && self.medal.signed_in() {
+            self.medal.refresh_notifications(cx);
+        }
+        let unread = self.medal.unread();
+        if unread > self.last_unread {
+            if self.settings.app.notification_popups {
+                if let Some(t) = &self.tray {
+                    t.notify("Medal", &format!("{unread} new notification{}", if unread == 1 { "" } else { "s" }));
+                }
+            }
+            self.play(Alert::Notification);
+        }
+        self.last_unread = unread;
+        // Finished uploads.
+        let mut changed_any = false;
+        for u in &self.uploads {
+            if !u.done && u.progress.load(Ordering::Relaxed) >= 1000 {
+                changed_any = true;
+            }
+        }
+        if changed_any || self.recorder.is_recording() || self.editor.is_some() || (self.page == Page::Medal && self.medal.is_waiting()) {
+            cx.notify();
+        }
+        if let Some((_, _, at)) = &self.toast {
+            if at.elapsed() > Duration::from_secs(5) {
+                self.toast = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn maybe_inject(&mut self, g: &RunningGame) {
+        self.inject_note = None;
+        if !self.settings.overlay.injected_overlay {
+            return;
+        }
+        if let Some(why) = overlay::inject_blocked(g, &self.settings.overlay.inject_allow) {
+            self.inject_note = Some(why);
+            return;
+        }
+        let pid = g.pid;
+        // Give the game a few seconds to create its window and renderer.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            if let Err(e) = overlay::inject(pid) {
+                crate::paths::log(format!("in-game overlay: {e:#}"));
+            }
+        });
+        self.inject_note = Some(format!("In-game overlay loaded into {}", g.exe));
+    }
+
+    fn on_action(&mut self, a: Action, cx: &mut Context<Self>) {
+        match a {
+            Action::SaveClip => self.save_clip("hotkey", self.clip_len(), cx),
+            Action::Bookmark => {
+                // Keeps recording for the auto-clip "seconds after" so the clip includes what happens next.
+                if self.recorder.is_recording() {
+                    self.play(Alert::Bookmark);
+                    self.overlay.toast("Bookmarked", format!("Saving in {}s", self.settings.autoclip.after_secs));
+                    let req = self.request("bookmark", self.clip_len(), self.settings.autoclip.after_secs);
+                    self.recorder.save_clip(self.clips_dir(), req);
+                }
+            }
+            Action::Screenshot => {
+                self.recorder.screenshot(self.clips_dir(), self.game_name(), self.settings.storage.file_name.clone());
+            }
+            Action::ToggleSession => {
+                if !self.recorder.is_recording() {
+                    self.manual = true;
+                    self.paused = false;
+                    self.tick(cx);
+                }
+                let req = self.request("session", 0, 0);
+                let started = self.recorder.toggle_session(self.clips_dir(), req);
+                if started {
+                    self.play(Alert::SessionStart);
+                    self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
+                } else {
+                    self.play(Alert::SessionStop);
+                    self.overlay.toast("Full recording stopped", "Saving…");
+                }
+                cx.notify();
+            }
+            Action::ToggleRecording => {
+                if self.recorder.is_recording() {
+                    self.paused = true;
+                    self.manual = false;
+                    self.recorder.stop();
+                    self.overlay.toast("Recording paused", "Press the hotkey again to resume");
+                    self.overlay.send(overlay::Command::Recording(false));
+                } else {
+                    self.paused = false;
+                    self.manual = true;
+                    self.tick(cx);
+                    self.overlay.toast("Recording", "Replay buffer is running");
+                }
+                cx.notify();
+            }
+            Action::Teach => {
+                crate::events::vision::TEACH.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn save_clip(&mut self, trigger: &str, seconds: u32, cx: &mut Context<Self>) {
+        if !self.recorder.is_recording() {
+            self.notify("Not recording right now", false, cx);
+            return;
+        }
+        let req = self.request(trigger, seconds, 0);
+        self.recorder.save_clip(self.clips_dir(), req);
+    }
+
+    pub fn toggle_session(&mut self, cx: &mut Context<Self>) {
+        self.on_action(Action::ToggleSession, cx);
+    }
+
+    fn on_recorder(&mut self, ev: RecorderEvent, cx: &mut Context<Self>) {
+        match ev {
+            RecorderEvent::ClipSaved { path, request } => {
+                let info = crate::media::info(&path).ok();
+                let clip = Clip {
+                    size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    path: path.clone(),
+                    game: if request.game.is_empty() { "Desktop".into() } else { request.game.clone() },
+                    created: crate::paths::unix_now(),
+                    duration: info.as_ref().map(|i| i.duration).unwrap_or(0.0),
+                    width: info.as_ref().map(|i| i.width).unwrap_or(0),
+                    height: info.as_ref().map(|i| i.height).unwrap_or(0),
+                    trigger: request.trigger.clone(),
+                    events: request.events.clone(),
+                    title: request.title.clone(),
+                    ..Default::default()
+                };
+                let secs = clip.duration;
+                self.library.add(clip);
+                let auto = !matches!(request.trigger.as_str(), "hotkey" | "bookmark" | "session" | "voice" | "test");
+                let what = match request.trigger.as_str() {
+                    "hotkey" | "voice" => "Clip saved".to_string(),
+                    "bookmark" => "Bookmark saved".to_string(),
+                    "session" => "Full recording saved".to_string(),
+                    _ => format!("Auto-clip: {}", request.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ")),
+                };
+                self.overlay.toast(what.clone(), format!("{} · {}", if request.game.is_empty() { "Desktop" } else { &request.game }, duration(secs)));
+                self.play(match request.trigger.as_str() {
+                    "bookmark" => Alert::ClipSaved,
+                    "session" => Alert::SessionStop,
+                    _ if auto => Alert::AutoClip,
+                    _ => Alert::ClipSaved,
+                });
+                let up = match self.settings.upload.auto_upload {
+                    AutoUpload::Off => false,
+                    AutoUpload::All => request.trigger != "session",
+                    AutoUpload::AutoClipsOnly => auto,
+                };
+                if up && self.medal.signed_in() {
+                    self.upload(path, cx);
+                }
+                let st = &self.settings.storage;
+                if st.auto_delete {
+                    let n = self.library.enforce_limit(st.limit_gb, st.only_delete_long);
+                    if n > 0 {
+                        self.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
+                    }
+                }
+                cx.notify();
+            }
+            RecorderEvent::ScreenshotSaved(path) => {
+                self.library.add(Clip {
+                    size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    path,
+                    game: if self.game_name().is_empty() { "Desktop".into() } else { self.game_name() },
+                    created: crate::paths::unix_now(),
+                    screenshot: true,
+                    trigger: "screenshot".into(),
+                    ..Default::default()
+                });
+                self.overlay.toast("Screenshot saved", self.game_name());
+                self.play(Alert::Screenshot);
+                cx.notify();
+            }
+            RecorderEvent::Error(e) => {
+                self.overlay.toast("Reel", e.clone());
+                self.notify(e, false, cx);
+            }
+            RecorderEvent::SessionStarted | RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
+        }
+    }
+
+    pub fn upload(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.uploads.iter().any(|u| u.path == path && !u.done) {
+            return;
+        }
+        let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
+        let progress = Arc::new(AtomicU32::new(0));
+        self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false });
+        let client = self.medal.client.clone();
+        let privacy = self.settings.upload.privacy.clone();
+        let copy_link = self.settings.upload.auto_copy_links;
+        let comments = self.settings.upload.comments.clone();
+        spawn_job(
+            cx,
+            move || {
+                let c = client.lock().clone();
+                c.upload(&clip.path, &clip.display_title(), &clip.game, &privacy, &comments, progress)
+            },
+            move |this, r: anyhow::Result<medal::Content>, cx| {
+                if let Some(u) = this.uploads.iter_mut().find(|u| u.path == path && !u.done) {
+                    u.done = true;
+                    match &r {
+                        Ok(_) => {}
+                        Err(e) => u.error = Some(format!("{e:#}")),
+                    }
+                }
+                match r {
+                    Ok(content) => {
+                        if let Some(c) = this.library.get_mut(&path) {
+                            c.medal_id = Some(content.id.clone());
+                            c.medal_url = Some(content.url.clone());
+                        }
+                        this.library.save();
+                        if copy_link {
+                            crate::win::copy_text_to_clipboard(&content.url);
+                            this.notify("Uploaded to Medal — link copied", true, cx);
+                        } else {
+                            this.notify("Uploaded to Medal", true, cx);
+                        }
+                    }
+                    Err(e) => this.notify(format!("Upload failed: {e:#}"), false, cx),
+                }
+            },
+        );
+    }
+
+    pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let clip = self.library.clips.iter().find(|c| c.path == path).cloned();
+        if let Some(clip) = clip {
+            if clip.screenshot {
+                crate::win::shell_open(&clip.path.to_string_lossy());
+                return;
+            }
+            self.editor = Some(editor::Editor::open(clip, cx));
+            self.page = Page::Editor;
+            cx.notify();
+        }
+    }
+
+    pub fn upload_state(&self, path: &std::path::Path) -> Option<&Upload> {
+        self.uploads.iter().rev().find(|u| u.path == path)
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = self.recorder.state();
+        let rec = self.recorder.is_recording();
+        let secs = self.recorder.buffered_secs();
+        let mem = self.recorder.ring.lock().memory_bytes();
+        let session = self.recorder.session_running();
+        let label: SharedString = if let (true, Some(d)) = (rec, session) {
+            let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
+            format!("Full recording {what} · {}", duration(d.as_secs_f64())).into()
+        } else if rec {
+            let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
+            format!("Recording {what} · {:.0}s buffered · {} in memory", secs, crate::library::human_size(mem as u64)).into()
+        } else if self.paused {
+            "Recording paused".into()
+        } else if !self.settings.recording.enabled {
+            "Recording is off (Settings → Recorder)".into()
+        } else {
+            "Waiting for a game".into()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(20.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(div().size(px(9.)).rounded(px(9.)).bg(rgb(if rec { RED } else { MUTED })))
+            .child(div().text_size(px(13.)).child(label))
+            .when(rec && !st.encoder.is_empty(), |d| d.child(muted(st.encoder.clone())))
+            .child(div().flex_1())
+            .child(
+                primary("save-now", format!("Save clip ({})", self.settings.hotkeys.save_clip.label()))
+                    .on_click(cx.listener(|this, _, _, cx| this.save_clip("hotkey", this.clip_len(), cx))),
+            )
+            .child(
+                button("session-toggle", if session.is_some() { "Stop full recording" } else { "Full recording" })
+                    .when(session.is_some(), |d| d.text_color(rgb(RED)).border_color(rgb(RED)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
+            )
+            .child(button("rec-toggle", if rec { "Stop" } else { "Record" }).on_click(cx.listener(|this, _, _, cx| this.on_action(Action::ToggleRecording, cx))))
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .text_size(px(14.))
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+                .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
+                .child(label)
+                .children(badge.map(|b| div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(0x0c1a17)).text_size(px(11.)).child(b)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.page = page;
+                    if page == Page::Medal {
+                        this.medal.on_open(cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        let unread = self.medal.unread();
+        div()
+            .w(px(200.))
+            .flex_none()
+            .h_full()
+            .bg(rgb(SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .pb(px(14.))
+                    .child(gpui::img(logo()).size(px(24.)).flex_none())
+                    .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Reel")),
+            )
+            .child(item("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, Some(self.library.clips.len().to_string())))
+            .when(self.editor.is_some(), |d| d.child(item("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
+            .child(item("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
+            .child(item("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(muted(format!("{} clips · {}", self.library.clips.len(), crate::library::human_size(self.library.total_bytes()))))
+                    .child(muted(format!("v{}", env!("CARGO_PKG_VERSION")))),
+            )
+    }
+}
+
+impl Focusable for AppView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.page {
+            Page::Clips => clips::render(self, cx).into_any_element(),
+            Page::Editor => editor::render(self, window, cx),
+            Page::Medal => medal_page::render(self, cx),
+            Page::Settings => settings_page::render(self, cx),
+        };
+        let toast = self.toast.as_ref().map(|(msg, ok, _)| {
+            div()
+                .absolute()
+                .bottom(px(20.))
+                .right(px(20.))
+                .max_w(px(420.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(PANEL_2))
+                .border_1()
+                .border_color(rgb(if *ok { ACCENT } else { RED }))
+                .text_size(px(13.))
+                .child(msg.clone())
+        });
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font_family("Segoe UI")
+            .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .child(self.sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.status_bar(cx))
+                    .child(
+                        div()
+                            .id(match self.page {
+                                Page::Clips => "body-clips",
+                                Page::Editor => "body-editor",
+                                Page::Medal => "body-medal",
+                                Page::Settings => "body-settings",
+                            })
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
+            )
+            .children(toast)
+    }
+}
+
+pub type Shared<T> = Arc<Mutex<T>>;
+
+fn logo() -> Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/reel.png").to_vec()))).clone()
+}

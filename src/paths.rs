@@ -1,0 +1,59 @@
+//! Where Reel keeps its files.
+//!
+//! - `%LOCALAPPDATA%\Reel`: settings, the clip index, thumbnails, logs.
+//! - `%USERPROFILE%\Videos\Reel` (changeable in Settings): the clips themselves.
+
+use std::path::PathBuf;
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("Reel");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn thumbs_dir() -> PathBuf {
+    let dir = data_dir().join("thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn cache_dir() -> PathBuf {
+    let dir = data_dir().join("cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn default_clips_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join("Videos").join("Reel")
+}
+
+/// Appends a line to `%LOCALAPPDATA%\Reel\reel.log` (release builds have no console).
+pub fn log(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let msg = msg.as_ref();
+    eprintln!("{msg}");
+    let path = data_dir().join("reel.log");
+    // Keep the log small: start over past 1 MB.
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {msg}", unix_now());
+    }
+}
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Makes a string safe to use as a file or folder name.
+pub fn sanitize(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
+        .collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() { "Clip".into() } else { s }
+}

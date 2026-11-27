@@ -1,0 +1,193 @@
+//! Small Win32 helpers: keys, windows, processes.
+
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub type Hwnd = isize;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Whether a key (or mouse button) is held right now.
+pub fn key_down(vk: i32) -> bool {
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+pub fn foreground() -> Hwnd {
+    unsafe { GetForegroundWindow() as Hwnd }
+}
+
+pub fn window_pid(h: Hwnd) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h as HWND, &mut pid) };
+    pid
+}
+
+pub fn window_rect(h: Hwnd) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    (unsafe { GetWindowRect(h as HWND, &mut r) } != 0).then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
+
+pub fn is_visible(h: Hwnd) -> bool {
+    unsafe { IsWindowVisible(h as HWND) != 0 && IsIconic(h as HWND) == 0 }
+}
+
+/// A running process: id and exe file name.
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub pid: u32,
+    pub exe: String,
+}
+
+/// Every running process (Toolhelp; no helper processes are spawned).
+pub fn processes() -> Vec<Process> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push(Process { pid: e.th32ProcessID, exe: String::from_utf16_lossy(&e.szExeFile[..len]) });
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// The biggest visible top-level window of a process (its main game window).
+pub fn main_window_of(pid: u32) -> Option<Hwnd> {
+    struct Search {
+        pid: u32,
+        best: Option<(Hwnd, i64)>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: isize) -> i32 {
+        let s = &mut *(lp as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == s.pid && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(h, &mut r);
+            let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+            if area > 200 * 200 && s.best.map(|(_, a)| area > a).unwrap_or(true) {
+                s.best = Some((h as Hwnd, area));
+            }
+        }
+        1
+    }
+    let mut s = Search { pid, best: None };
+    unsafe { EnumWindows(Some(cb), &mut s as *mut Search as isize) };
+    s.best.map(|(h, _)| h)
+}
+
+/// The monitor rectangle a window is on: (x, y, w, h).
+pub fn monitor_rect_of(h: Hwnd) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    unsafe {
+        let m = MonitorFromWindow(h as HWND, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(m, &mut info);
+        let r = info.rcMonitor;
+        (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+}
+
+/// Opens a file or folder with its default app (Explorer for folders).
+pub fn shell_open(path: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let p = wide(path);
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Shows a file selected in Explorer.
+pub fn reveal_in_explorer(path: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let args = wide(&format!("/select,\"{path}\""));
+    let exe = wide("explorer.exe");
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Puts a file on the clipboard (CF_HDROP) so it can be pasted into Discord etc.
+pub fn copy_file_to_clipboard(path: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_HDROP: u32 = 15;
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt: (i32, i32),
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let w: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+    let size = std::mem::size_of::<DropFiles>() + w.len() * 2;
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, size);
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h) as *mut u8;
+        let df = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: (0, 0), f_nc: 0, f_wide: 1 };
+        std::ptr::write_unaligned(p as *mut DropFiles, df);
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(std::mem::size_of::<DropFiles>()), w.len() * 2);
+        GlobalUnlock(h);
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let ok = !SetClipboardData(CF_HDROP, h as _).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(text);
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h) as *mut u16;
+        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+        GlobalUnlock(h);
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let ok = !SetClipboardData(CF_UNICODETEXT, h as _).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Short system sound when a clip is saved.
+pub fn beep_saved() {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    let alias = wide("SystemAsterisk");
+    unsafe {
+        PlaySoundW(alias.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    }
+}

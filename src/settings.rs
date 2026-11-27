@@ -1,0 +1,501 @@
+//! Reel's settings, saved as JSON in %LOCALAPPDATA%\Reel\settings.json.
+//!
+//! They follow Medal's own settings pages (recorder, quality, screen
+//! recording, hotkeys, audio, sound alerts, auto-clipping, custom game
+//! settings, overlay, PC storage, uploads & privacy, notifications, Windows,
+//! voice clipping, advanced), without the premium, quest, cloud, ad and
+//! café-mode ones.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub recording: Recording,
+    pub audio: Audio,
+    pub hotkeys: Hotkeys,
+    pub sounds: SoundAlerts,
+    pub autoclip: AutoClip,
+    pub overlay: Overlay,
+    pub storage: Storage,
+    pub upload: Upload,
+    pub app: App,
+    pub voice: Voice,
+    /// Extra games to record: (exe name, display name).
+    pub custom_games: Vec<(String, String)>,
+    /// Per-game overrides, keyed by game name.
+    pub game_settings: BTreeMap<String, GameSettings>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            recording: Recording::default(),
+            audio: Audio::default(),
+            hotkeys: Hotkeys::default(),
+            sounds: SoundAlerts::default(),
+            autoclip: AutoClip::default(),
+            overlay: Overlay::default(),
+            storage: Storage::default(),
+            upload: Upload::default(),
+            app: App::default(),
+            voice: Voice::default(),
+            custom_games: Vec::new(),
+            game_settings: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn game(&self, name: &str) -> GameSettings {
+        self.game_settings.get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn clips_dir(&self) -> &str {
+        &self.storage.clips_dir
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureMode {
+    /// The game's window when a game is detected, otherwise the monitor.
+    GameWindow,
+    /// The whole monitor the game is on.
+    Monitor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC (H.265)",
+            Codec::Av1 => "AV1",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recording {
+    /// Medal: "Recording enabled" (the replay buffer runs while a game is open).
+    pub enabled: bool,
+    /// Medal: "Screen recording" — also record the desktop when no game is open.
+    pub record_desktop: bool,
+    pub capture: CaptureMode,
+    /// Monitor to record when no game is open ("" = main monitor).
+    pub monitor: String,
+    /// Seconds saved by the clip hotkey.
+    pub clip_seconds: u32,
+    /// Quality preset: "low", "medium", "high", "ultra" or "custom".
+    pub preset: String,
+    /// Output height: 720, 1080, 1440, 2160 or 0 for the source size.
+    pub height: u32,
+    pub fps: u32,
+    /// Video bitrate in Mbit/s.
+    pub bitrate_mbps: u32,
+    /// "original", "16:9", "4:3" or "21:9" (black bars to fit).
+    pub aspect: String,
+    pub codec: Codec,
+    /// Graphics card used to encode ("" = automatic).
+    pub gpu: String,
+    /// Variable frame rate: don't store frames where nothing changed.
+    pub vfr: bool,
+    pub record_cursor: bool,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Recording {
+            enabled: true,
+            record_desktop: false,
+            capture: CaptureMode::Monitor,
+            monitor: String::new(),
+            clip_seconds: 30,
+            preset: "high".into(),
+            height: 1080,
+            fps: 60,
+            bitrate_mbps: 20,
+            aspect: "original".into(),
+            codec: Codec::H264,
+            gpu: String::new(),
+            vfr: false,
+            record_cursor: false,
+        }
+    }
+}
+
+/// Medal's quality presets: (name, height, fps, Mbit/s).
+pub const PRESETS: &[(&str, u32, u32, u32)] = &[("low", 720, 30, 8), ("medium", 1080, 60, 15), ("high", 1080, 60, 25), ("ultra", 1440, 60, 50)];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Audio {
+    pub system_audio: bool,
+    /// Output device id to record ("" = Windows default).
+    pub output_device: String,
+    /// Only the game's own sound (no Discord, music...). Uses process loopback.
+    pub game_audio_only: bool,
+    /// Separate tracks for game/system sound and the mic (off = mixed into one).
+    pub separate_tracks: bool,
+    pub system_volume: f32,
+    pub microphone: bool,
+    /// Microphone device id ("" = Windows default).
+    pub mic_device: String,
+    pub mono_mic: bool,
+    /// Mic gain (1.0 = unchanged).
+    pub mic_volume: f32,
+    pub push_to_talk: bool,
+    pub push_to_talk_vk: u32,
+    pub noise_gate: bool,
+    /// Gate threshold in dBFS (e.g. -45).
+    pub noise_gate_db: f32,
+    pub noise_suppression: bool,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Audio {
+            system_audio: true,
+            output_device: String::new(),
+            game_audio_only: false,
+            separate_tracks: true,
+            system_volume: 1.0,
+            microphone: true,
+            mic_device: String::new(),
+            mono_mic: true,
+            mic_volume: 1.0,
+            push_to_talk: false,
+            push_to_talk_vk: 0,
+            noise_gate: false,
+            noise_gate_db: -45.0,
+            noise_suppression: false,
+        }
+    }
+}
+
+/// A hotkey: Win32 modifier flags (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8) and a virtual key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub const NONE: Hotkey = Hotkey { mods: 0, vk: 0 };
+
+    pub fn label(&self) -> String {
+        if self.vk == 0 {
+            return "Not set".into();
+        }
+        let mut parts = Vec::new();
+        if self.mods & 2 != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if self.mods & 1 != 0 {
+            parts.push("Alt".to_string());
+        }
+        if self.mods & 4 != 0 {
+            parts.push("Shift".to_string());
+        }
+        if self.mods & 8 != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(vk_name(self.vk));
+        parts.join(" + ")
+    }
+}
+
+pub fn vk_name(vk: u32) -> String {
+    match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).map(|c| c.to_string()).unwrap_or_default(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x20 => "Space".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "Page Up".into(),
+        0x22 => "Page Down".into(),
+        0x13 => "Pause".into(),
+        0x91 => "Scroll Lock".into(),
+        0x04 => "Middle mouse".into(),
+        0x05 => "Mouse 4".into(),
+        0x06 => "Mouse 5".into(),
+        0xC0 => "`".into(),
+        0x14 => "Caps Lock".into(),
+        0x09 => "Tab".into(),
+        _ => format!("Key {vk:#x}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub save_clip: Hotkey,
+    /// Medal's "bookmark": marks the moment; the clip is saved once the
+    /// bookmark's after-time has passed (so it includes what came next).
+    pub bookmark: Hotkey,
+    pub screenshot: Hotkey,
+    /// Start / stop a full-length recording (Medal's "segment toggle").
+    pub toggle_session: Hotkey,
+    /// Turn the replay buffer on / off.
+    pub toggle_recording: Hotkey,
+    /// Screen auto-clip: press while a kill notice is on screen to teach it.
+    pub teach: Hotkey,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Hotkeys {
+            save_clip: Hotkey { mods: 0, vk: 0x77 },        // F8
+            bookmark: Hotkey { mods: 1, vk: 0x76 },         // Alt+F7
+            screenshot: Hotkey { mods: 0, vk: 0x79 },       // F10
+            toggle_session: Hotkey { mods: 0, vk: 0x76 },   // F7
+            toggle_recording: Hotkey { mods: 2 | 4, vk: 0x52 }, // Ctrl+Shift+R
+            teach: Hotkey { mods: 2 | 4, vk: 0x4B },        // Ctrl+Shift+K
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundAlerts {
+    /// Master switch.
+    pub enabled: bool,
+    pub clip_saved: bool,
+    pub bookmark: bool,
+    pub session_toggle: bool,
+    pub auto_clip: bool,
+    pub screenshot: bool,
+    pub disk_full: bool,
+    pub notifications: bool,
+    /// 0..=100
+    pub volume: u32,
+    /// A .wav file to play instead of the built-in clip sound ("" = built-in).
+    pub custom_sound: String,
+}
+
+impl Default for SoundAlerts {
+    fn default() -> Self {
+        SoundAlerts {
+            enabled: true,
+            clip_saved: true,
+            bookmark: true,
+            session_toggle: true,
+            auto_clip: true,
+            screenshot: true,
+            disk_full: true,
+            notifications: false,
+            volume: 60,
+            custom_sound: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClip {
+    pub enabled: bool,
+    /// Seconds kept before the event and after it.
+    pub before_secs: u32,
+    pub after_secs: u32,
+    pub kills: bool,
+    pub multi_kills_only: bool,
+    pub deaths: bool,
+    pub assists: bool,
+    pub round_wins: bool,
+    pub objectives: bool,
+    /// Screen-reading detection for games without an API (Valorant, Fortnite, Apex...).
+    pub screen_detection: bool,
+    /// Medal: "Title clips from events" — name auto-clips after what happened.
+    pub title_from_events: bool,
+}
+
+impl Default for AutoClip {
+    fn default() -> Self {
+        AutoClip {
+            enabled: true,
+            before_secs: 15,
+            after_secs: 5,
+            kills: true,
+            multi_kills_only: false,
+            deaths: false,
+            assists: false,
+            round_wins: false,
+            objectives: true,
+            screen_detection: true,
+            title_from_events: true,
+        }
+    }
+}
+
+/// Medal's "Custom game settings": per-game overrides.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameSettings {
+    pub record: bool,
+    pub autoclip: bool,
+    /// Override clip length (0 = use the normal one).
+    pub clip_seconds: u32,
+}
+
+impl Default for GameSettings {
+    fn default() -> Self {
+        GameSettings { record: true, autoclip: true, clip_seconds: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlay {
+    /// Medal "Show overlay": notices like "Clip saved" over the game.
+    pub window_overlay: bool,
+    /// In-game overlay drawn inside the game (DirectX 11). Never used with anti-cheat games.
+    pub injected_overlay: bool,
+    /// Exe names the in-game overlay may be used with (lowercase).
+    pub inject_allow: Vec<String>,
+    /// "top-left", "top-right", "bottom-left", "bottom-right".
+    pub corner: String,
+    /// Show a "Recording" notice when the buffer starts.
+    pub show_recording_start: bool,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Overlay { window_overlay: true, injected_overlay: false, inject_allow: Vec::new(), corner: "top-right".into(), show_recording_start: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Storage {
+    pub clips_dir: String,
+    /// Space clips may use, in GB (0 = no limit).
+    pub limit_gb: u32,
+    /// Delete the oldest clips when over the limit (favorites are never deleted).
+    pub auto_delete: bool,
+    /// Only delete full-length recordings, never clips.
+    pub only_delete_long: bool,
+    /// File name pattern: {game} {date} {time} {event}.
+    pub file_name: String,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Storage {
+            clips_dir: crate::paths::default_clips_dir().to_string_lossy().into_owned(),
+            limit_gb: 0,
+            auto_delete: false,
+            only_delete_long: false,
+            file_name: "{game} {date} {time}".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoUpload {
+    Off,
+    All,
+    AutoClipsOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Upload {
+    pub auto_upload: AutoUpload,
+    /// "public", "unlisted" or "private".
+    pub privacy: String,
+    /// Medal's values: "open", "followers-only", "following-only" or "closed".
+    pub comments: String,
+    /// Copy the share link after an upload.
+    pub auto_copy_links: bool,
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Upload { auto_upload: AutoUpload::Off, privacy: "unlisted".into(), comments: "open".into(), auto_copy_links: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct App {
+    /// Medal "Launch automatically" (with Windows).
+    pub launch_automatically: bool,
+    /// Medal "Start minimized" (to the tray).
+    pub start_minimized: bool,
+    /// Medal "Quit on close" (off = keep running in the tray).
+    pub quit_on_close: bool,
+    /// Medal "Auto focus": bring Reel to the front when the game closes.
+    pub auto_focus: bool,
+    /// Turn off Windows Game Mode.
+    pub disable_game_mode: bool,
+    /// Always run as administrator (needed to record some admin games).
+    pub run_as_admin: bool,
+    /// Hide your account details on screen.
+    pub streamer_mode: bool,
+    /// Windows notifications for new Medal notifications.
+    pub notification_popups: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            launch_automatically: false,
+            start_minimized: true,
+            quit_on_close: false,
+            auto_focus: false,
+            disable_game_mode: false,
+            run_as_admin: false,
+            streamer_mode: false,
+            notification_popups: true,
+        }
+    }
+}
+
+/// Medal AI's voice clipping: say the phrase to save a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Voice {
+    pub enabled: bool,
+    /// What to say (Medal uses "Medal, clip that").
+    pub phrase: String,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice { enabled: false, phrase: "Reel clip that".into() }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::paths::data_dir().join("settings.json")
+}
+
+pub fn load() -> Settings {
+    std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save(s: &Settings) {
+    let p = path();
+    if let Ok(json) = serde_json::to_vec_pretty(s) {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, p);
+        }
+    }
+}
+
+pub fn reset() {
+    let _ = std::fs::remove_file(path());
+}

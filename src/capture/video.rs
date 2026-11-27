@@ -1,0 +1,470 @@
+//! The video thread: grabs the newest captured frame at a fixed frame rate,
+//! converts it to NV12 on the GPU and encodes it to H.264 with the GPU's
+//! encoder (NVENC / AMF / QuickSync through Media Foundation), falling back
+//! to Windows' software encoder. Encoded frames go into the replay buffer.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
+
+use super::d3d::{output_size, texture_size, Capture, Converter, Gpu, Source};
+use super::mf::{self, pack};
+use super::ring::{Packet, Ring, StreamFormat, SEC};
+use crate::settings::Codec;
+
+pub struct VideoConfig {
+    pub source: Source,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub cursor: bool,
+    pub codec: Codec,
+    /// Graphics card to use ("" = automatic).
+    pub gpu: String,
+    /// Variable frame rate: only encode frames when the screen changed.
+    pub vfr: bool,
+    /// "original", "16:9", "4:3", "21:9".
+    pub aspect: String,
+}
+
+/// Media Foundation's subtype for a codec.
+pub fn subtype(c: Codec) -> windows::core::GUID {
+    match c {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Shared with the rest of the app: the latest frame for screen-based
+/// event detection, and some live numbers for the UI.
+#[derive(Default)]
+pub struct VideoShared {
+    pub frames: AtomicU64,
+    pub encoder_name: Mutex<String>,
+    pub size: Mutex<(u32, u32)>,
+    /// When set, the next captured frame is copied here as BGRA (for screenshots).
+    pub want_screenshot: AtomicBool,
+    pub screenshot: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    /// Screen regions (x, y, w, h as fractions of the frame) the event detector wants, read 5 times a second.
+    pub probe_regions: Mutex<Vec<(f32, f32, f32, f32)>>,
+    pub probes: Mutex<Option<ProbeFrame>>,
+}
+
+pub struct ProbeFrame {
+    pub time: i64,
+    pub size: (u32, u32),
+    /// One BGRA image per requested region.
+    pub regions: Vec<((u32, u32, u32, u32), Vec<u8>)>,
+}
+
+enum Mode {
+    /// Hardware, asynchronous MFT working on GPU textures.
+    Async(IMFMediaEventGenerator),
+    /// Software, synchronous MFT working on system memory.
+    Sync,
+}
+
+struct Encoder {
+    codec: Codec,
+    mft: IMFTransform,
+    mode: Mode,
+    provides_samples: bool,
+    out_size: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    seq_header: Vec<u8>,
+}
+
+fn variant_u32(v: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: v },
+            }),
+        },
+    }
+}
+
+impl Encoder {
+    fn new(gpu: &Gpu, manager: &IMFDXGIDeviceManager, codec: Codec, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<(Encoder, String)> {
+        let video_nv12 = (MFMediaType_Video, MFVideoFormat_NV12);
+        // The chosen codec on the GPU first; then H.264 on the GPU; then the software H.264 encoder.
+        let mut tries = vec![(codec, true)];
+        if codec != Codec::H264 {
+            tries.push((Codec::H264, true));
+        }
+        tries.push((Codec::H264, false));
+        for (c, hw) in tries {
+            let out = (MFMediaType_Video, subtype(c));
+            let Ok((mft, name)) = mf::find_mft(MFT_CATEGORY_VIDEO_ENCODER, video_nv12, out, hw, &gpu.vendor) else { continue };
+            match Self::setup(mft, if hw { Some(manager) } else { None }, c, width, height, fps, bitrate) {
+                Ok(e) => {
+                    if c != codec {
+                        crate::paths::log(format!("{} isn't available here; using {}", codec.label(), c.label()));
+                    }
+                    return Ok((e, if hw { name } else { format!("{name} (software)") }));
+                }
+                Err(err) => crate::paths::log(format!("encoder '{name}' failed: {err:#}")),
+            }
+        }
+        Err(anyhow!("no video encoder could be started"))
+    }
+
+    fn setup(mft: IMFTransform, manager: Option<&IMFDXGIDeviceManager>, codec: Codec, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
+        unsafe {
+            let mut is_async = false;
+            if let Ok(attrs) = mft.GetAttributes() {
+                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 1 {
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    is_async = true;
+                }
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            if let Some(m) = manager {
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize).context("set D3D manager")?;
+            }
+            let out = mf::media_type()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            if codec == Codec::H264 {
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            }
+            mft.SetOutputType(0, &out, 0).context("set the encoder's output type")?;
+
+            let inp = mf::media_type()?;
+            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+            inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            mft.SetInputType(0, &inp, 0).context("set NV12 input type")?;
+
+            // Rate control: peak-constrained VBR, a keyframe every second so
+            // clips can start close to where they were asked to.
+            if let Ok(codec) = mft.cast::<ICodecAPI>() {
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate));
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(bitrate.saturating_mul(3) / 2));
+                let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(fps));
+                let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
+                let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &variant_u32(0));
+            }
+
+            let info = mft.GetOutputStreamInfo(0)?;
+            let provides_samples = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32) != 0;
+            let out_size = info.cbSize.max(width * height * 2);
+
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let mode = if is_async { Mode::Async(mft.cast()?) } else { Mode::Sync };
+            Ok(Encoder { codec, mft, mode, provides_samples, out_size, width, height, fps, bitrate, seq_header: Vec::new() })
+        }
+    }
+
+    fn format(&self) -> StreamFormat {
+        StreamFormat::Video { codec: self.codec, width: self.width, height: self.height, fps: self.fps, bitrate: self.bitrate, seq_header: self.seq_header.clone() }
+    }
+
+    /// Pulls every encoded frame that's ready. Returns false when the MFT wants more input.
+    fn drain(&mut self, ring: &Mutex<Ring>) -> Result<()> {
+        loop {
+            let sample = if self.provides_samples { None } else { Some(mf::empty_sample(self.out_size)?) };
+            let mut buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(sample),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let r = unsafe { self.mft.ProcessOutput(0, &mut buf, &mut status) };
+            let [mut out] = buf;
+            let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+            unsafe { std::mem::ManuallyDrop::drop(&mut out.pEvents) };
+            match r {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    unsafe {
+                        let t = self.mft.GetOutputAvailableType(0, 0)?;
+                        self.mft.SetOutputType(0, &t, 0)?;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let Some(sample) = sample else { continue };
+            self.store(&sample, ring)?;
+            if matches!(self.mode, Mode::Async(_)) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn store(&mut self, sample: &IMFSample, ring: &Mutex<Ring>) -> Result<()> {
+        let data = mf::sample_bytes(sample)?;
+        let (time, dur, key) = unsafe {
+            (
+                sample.GetSampleTime().unwrap_or(0),
+                sample.GetSampleDuration().unwrap_or(SEC / self.fps as i64),
+                sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1,
+            )
+        };
+        if self.seq_header.is_empty() {
+            if let Ok(t) = unsafe { self.mft.GetOutputCurrentType(0) } {
+                if let Some(b) = mf::blob(&t.cast().unwrap(), &MF_MT_MPEG_SEQUENCE_HEADER) {
+                    self.seq_header = b;
+                }
+            }
+            if self.seq_header.is_empty() && key && self.codec != Codec::Av1 {
+                self.seq_header = mf::parameter_sets(&data, self.codec == Codec::Hevc);
+            }
+        }
+        let mut ring = ring.lock();
+        if ring.video.format.is_none() && (!self.seq_header.is_empty() || self.codec == Codec::Av1) {
+            ring.video.format = Some(self.format());
+        }
+        // Don't start the buffer on a non-keyframe.
+        if ring.video.packets.is_empty() && !key {
+            return Ok(());
+        }
+        let keep = ring.keep;
+        let p = Packet { data: data.into(), time, dur, key };
+        ring.send_tap(0, &p);
+        ring.video.push(p, keep);
+        Ok(())
+    }
+}
+
+/// System-memory copy of an NV12 texture, for the software encoder.
+fn nv12_to_sample(gpu: &Gpu, staging: &ID3D11Texture2D, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<IMFSample> {
+    unsafe {
+        gpu.context.CopyResource(staging, src);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let size = (w * h * 3 / 2) as usize;
+        let buf = MFCreateMemoryBuffer(size as u32)?;
+        let mut dst = std::ptr::null_mut();
+        buf.Lock(&mut dst, None, None)?;
+        let pitch = map.RowPitch as usize;
+        let base = map.pData as *const u8;
+        for row in 0..h as usize {
+            std::ptr::copy_nonoverlapping(base.add(row * pitch), dst.add(row * w as usize), w as usize);
+        }
+        // The UV plane follows the Y plane at `pitch * height` in the mapped texture.
+        let uv_src = base.add(pitch * h as usize);
+        let uv_dst = dst.add((w * h) as usize);
+        for row in 0..(h / 2) as usize {
+            std::ptr::copy_nonoverlapping(uv_src.add(row * pitch), uv_dst.add(row * w as usize), w as usize);
+        }
+        buf.Unlock()?;
+        buf.SetCurrentLength(size as u32)?;
+        gpu.context.Unmap(staging, 0);
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buf)?;
+        Ok(s)
+    }
+}
+
+/// Runs until `running` is cleared. Errors end the thread (the recorder restarts it).
+pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, running: Arc<AtomicBool>, clock: Instant) -> Result<()> {
+    mf::init_thread();
+    let gpu = Gpu::new(&cfg.gpu)?;
+    let mut capture = Capture::new(&gpu, cfg.source, cfg.cursor)?;
+
+    // Wait for the first frame to learn the source size.
+    let mut frame_tex: Option<ID3D11Texture2D> = None;
+    let start_wait = Instant::now();
+    while !capture.latest(&gpu, &mut frame_tex)? {
+        if !running.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if start_wait.elapsed() > Duration::from_secs(10) {
+            return Err(anyhow!("no frames from the screen capture"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let src_size = texture_size(frame_tex.as_ref().unwrap());
+    let (w, h) = output_size(src_size, cfg.height, &cfg.aspect);
+    *shared.size.lock() = (w, h);
+
+    let mut reset_token = 0u32;
+    let mut manager = None;
+    unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)? };
+    let manager = manager.ok_or_else(|| anyhow!("no DXGI device manager"))?;
+    unsafe { manager.ResetDevice(&gpu.device, reset_token)? };
+
+    let (mut enc, name) = Encoder::new(&gpu, &manager, cfg.codec, w, h, cfg.fps, cfg.bitrate)?;
+    crate::paths::log(format!("recording {w}x{h}@{} with {name}", cfg.fps));
+    *shared.encoder_name.lock() = name;
+
+    let mut conv = Converter::new(&gpu, src_size, (w, h), cfg.fps)?;
+    // A few NV12 surfaces in rotation so the encoder can still read one while we fill the next.
+    let mut surfaces = Vec::new();
+    for _ in 0..6 {
+        surfaces.push(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)?);
+    }
+    let staging = if matches!(enc.mode, Mode::Sync) { Some(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_FLAG(0), true)?) } else { None };
+
+    let frame_dur = SEC / cfg.fps as i64;
+    // Frame times follow the shared clock so audio and video line up.
+    let first_index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+    let mut index = first_index;
+    let mut surface_i = 0usize;
+    let mut last_probe = Instant::now() - Duration::from_secs(1);
+
+    let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
+        // Wait for this frame's moment, then take whatever the screen shows now.
+        let due = Duration::from_nanos((*index * frame_dur * 100) as u64);
+        let now = clock.elapsed();
+        if due > now {
+            std::thread::sleep(due - now);
+        } else if now - due > Duration::from_millis(250) {
+            // Fell far behind (system stall): skip ahead instead of rushing frames.
+            *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+        }
+        let mut fresh = capture.latest(&gpu, frame_tex)?;
+        if cfg.vfr {
+            // Variable frame rate: wait (up to a second) until the screen changes.
+            let waited = Instant::now();
+            while !fresh && waited.elapsed() < Duration::from_secs(1) && running.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+                fresh = capture.latest(&gpu, frame_tex)?;
+            }
+            *index = (*index).max((clock.elapsed().as_nanos() as i64 / 100) / frame_dur);
+        }
+        let src = frame_tex.as_ref().unwrap();
+        let size = texture_size(src);
+        if size != conv.in_size() {
+            *conv = Converter::new(&gpu, size, conv.out_size(), cfg.fps)?;
+        }
+        let surf = &surfaces[surface_i % surfaces.len()];
+        surface_i += 1;
+        conv.convert(src, surf)?;
+        side_jobs(&gpu, src, &shared, &mut last_probe, clock)?;
+
+        let sample = match &staging {
+            Some(st) => nv12_to_sample(&gpu, st, surf, w, h)?,
+            None => unsafe {
+                let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf, 0, false)?;
+                if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                    let len = b2.GetContiguousLength()?;
+                    buf.SetCurrentLength(len)?;
+                }
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                s
+            },
+        };
+        unsafe {
+            sample.SetSampleTime(*index * frame_dur)?;
+            sample.SetSampleDuration(frame_dur)?;
+            enc.mft.ProcessInput(0, &sample, 0)?;
+        }
+        *index += 1;
+        shared.frames.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+
+    let result = (|| -> Result<()> {
+        match enc.mode {
+            Mode::Async(ref gen) => {
+                let gen = gen.clone();
+                while running.load(Ordering::Relaxed) {
+                    let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+                    let kind = unsafe { ev.GetType()? };
+                    if kind == METransformNeedInput.0 as u32 {
+                        submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
+                    } else if kind == METransformHaveOutput.0 as u32 {
+                        enc.drain(&ring)?;
+                    }
+                }
+            }
+            Mode::Sync => {
+                while running.load(Ordering::Relaxed) {
+                    submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
+                    enc.drain(&ring)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        if let Ok(s) = enc.mft.cast::<IMFShutdown>() {
+            let _ = s.Shutdown();
+        }
+    }
+    result
+}
+
+/// Screenshots and the event detector's screen probes, read from the BGRA frame.
+fn side_jobs(gpu: &Gpu, src: &ID3D11Texture2D, shared: &VideoShared, last_probe: &mut Instant, clock: Instant) -> Result<()> {
+    let (sw, sh) = texture_size(src);
+    if shared.want_screenshot.swap(false, Ordering::Relaxed) {
+        let pixels = read_region(gpu, src, (0, 0, sw, sh))?;
+        *shared.screenshot.lock() = Some((sw, sh, pixels));
+    }
+    if last_probe.elapsed() >= Duration::from_millis(200) {
+        let regions = shared.probe_regions.lock().clone();
+        if !regions.is_empty() {
+            *last_probe = Instant::now();
+            let mut out = Vec::new();
+            for f in regions {
+                let x = ((f.0.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - 1);
+                let y = ((f.1.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - 1);
+                let w = ((f.2.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - x);
+                let h = ((f.3.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - y);
+                let r = (x, y, w, h);
+                if r.2 == 0 || r.3 == 0 {
+                    continue;
+                }
+                out.push((r, read_region(gpu, src, r)?));
+            }
+            *shared.probes.lock() = Some(ProbeFrame { time: clock.elapsed().as_nanos() as i64 / 100, size: (sw, sh), regions: out });
+        }
+    }
+    Ok(())
+}
+
+/// Copies a region of a BGRA texture to the CPU (tightly packed rows).
+pub fn read_region(gpu: &Gpu, src: &ID3D11Texture2D, (x, y, w, h): (u32, u32, u32, u32)) -> Result<Vec<u8>> {
+    let staging = gpu.texture(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_FLAG(0), true)?;
+    unsafe {
+        let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        gpu.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&bx));
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h as usize {
+            std::ptr::copy_nonoverlapping(
+                (map.pData as *const u8).add(row * map.RowPitch as usize),
+                out.as_mut_ptr().add(row * w as usize * 4),
+                w as usize * 4,
+            );
+        }
+        gpu.context.Unmap(&staging, 0);
+        Ok(out)
+    }
+}

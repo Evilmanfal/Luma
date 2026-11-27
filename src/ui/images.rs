@@ -1,0 +1,105 @@
+//! Pictures in the UI: local thumbnails (made in the background) and
+//! remote images from Medal (downloaded once into the cache folder).
+//! Both end up as files that GPUI's `img(path)` draws.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use gpui::{div, img, prelude::*, px, AnyElement, App, Global, ObjectFit};
+
+use super::theme::*;
+
+#[derive(Default)]
+struct Images {
+    /// None = still being made / downloaded, or failed.
+    files: HashMap<String, Option<PathBuf>>,
+}
+
+impl Global for Images {}
+
+fn state(cx: &mut App) -> &mut Images {
+    if !cx.has_global::<Images>() {
+        cx.set_global(Images::default());
+    }
+    cx.global_mut::<Images>()
+}
+
+fn hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn request(key: String, cx: &mut App, make: impl FnOnce() -> Option<PathBuf> + Send + 'static) -> Option<PathBuf> {
+    if let Some(s) = state(cx).files.get(&key) {
+        return s.clone();
+    }
+    state(cx).files.insert(key.clone(), None);
+    cx.spawn(async move |cx| {
+        let path = cx.background_executor().spawn(async move { make() }).await;
+        let _ = cx.update(|cx| {
+            if path.is_some() {
+                state(cx).files.insert(key, path);
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+    None
+}
+
+/// A clip's thumbnail file (made in the background the first time).
+pub fn clip_thumb(clip: &Path, screenshot: bool, cx: &mut App) -> Option<PathBuf> {
+    let key = format!("clip:{}", clip.display());
+    let clip = clip.to_path_buf();
+    request(key, cx, move || {
+        crate::capture::mf::init_thread();
+        crate::media::thumbnail(&clip, screenshot).ok()
+    })
+}
+
+/// Forgets a clip's thumbnail (after an edit).
+pub fn forget_thumb(clip: &Path, cx: &mut App) {
+    state(cx).files.remove(&format!("clip:{}", clip.display()));
+}
+
+/// A remote image, cached on disk.
+pub fn remote(url: &str, cx: &mut App) -> Option<PathBuf> {
+    if url.is_empty() {
+        return None;
+    }
+    let key = format!("url:{url}");
+    let url = url.to_string();
+    request(key, cx, move || {
+        let out = crate::paths::cache_dir().join(format!("{:016x}.jpg", hash(&url)));
+        if out.exists() {
+            return Some(out);
+        }
+        let bytes = reqwest::blocking::get(&url).ok()?.bytes().ok()?;
+        // Shrink to what the page shows (≤ 480 px wide) so drawing stays fast,
+        // and store as JPEG (Medal serves webp/png too).
+        let img = image::load_from_memory(&bytes).ok()?;
+        let img = if img.width() > 480 { img.resize(480, 480 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle) } else { img };
+        img.to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).ok()?;
+        Some(out)
+    })
+}
+
+/// A picture filling a box, with a dark placeholder while it loads.
+pub fn picture(path: Option<PathBuf>, w: f32, h: f32, radius: f32) -> AnyElement {
+    match path {
+        Some(p) => img(p).w(px(w)).h(px(h)).object_fit(ObjectFit::Cover).rounded(px(radius)).flex_none().into_any_element(),
+        None => div().w(px(w)).h(px(h)).rounded(px(radius)).bg(rgb(PANEL_2)).flex_none().into_any_element(),
+    }
+}
+
+pub fn avatar(url: &str, size: f32, cx: &mut App) -> AnyElement {
+    let p = remote(url, cx);
+    match p {
+        Some(p) => img(p).size(px(size)).rounded(px(size)).flex_none().into_any_element(),
+        None => div().size(px(size)).rounded(px(size)).bg(rgb(PANEL_2)).flex_none().into_any_element(),
+    }
+}

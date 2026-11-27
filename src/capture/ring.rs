@@ -1,0 +1,198 @@
+//! The replay buffer: the last N seconds of encoded video and audio, kept
+//! in memory. Saving a clip copies a time range out of it (no re-encoding).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// 100-nanosecond units, Media Foundation's time base.
+pub const SEC: i64 = 10_000_000;
+
+#[derive(Clone)]
+pub struct Packet {
+    pub data: Arc<[u8]>,
+    /// Presentation time since the recorder started (100 ns).
+    pub time: i64,
+    pub dur: i64,
+    /// Video: a keyframe (a clip can start here). Audio: always true.
+    pub key: bool,
+}
+
+/// One elementary stream (video, system audio or microphone).
+#[derive(Default)]
+pub struct Track {
+    pub packets: VecDeque<Packet>,
+    /// The encoder's output media type, serialized so a muxer can be
+    /// set up for this stream later (see `mux.rs`).
+    pub format: Option<StreamFormat>,
+    bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum StreamFormat {
+    Video { codec: crate::settings::Codec, width: u32, height: u32, fps: u32, bitrate: u32, seq_header: Vec<u8> },
+    Aac { rate: u32, channels: u32, bitrate: u32, user_data: Vec<u8> },
+}
+
+impl Track {
+    pub fn push(&mut self, p: Packet, keep: i64) {
+        self.bytes += p.data.len();
+        self.packets.push_back(p);
+        let newest = self.packets.back().map(|p| p.time).unwrap_or(0);
+        // Drop whole old packets but always keep a keyframe at the front.
+        while let Some(front) = self.packets.front() {
+            if newest - front.time <= keep {
+                break;
+            }
+            // For video, only drop up to the next keyframe that is still old enough.
+            let next_key_ok = self
+                .packets
+                .iter()
+                .skip(1)
+                .find(|p| p.key)
+                .map(|k| newest - k.time >= keep)
+                .unwrap_or(false);
+            if !front.key || next_key_ok {
+                let p = self.packets.pop_front().unwrap();
+                self.bytes -= p.data.len();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn newest_time(&self) -> Option<i64> {
+        self.packets.back().map(|p| p.time + p.dur)
+    }
+
+    /// Packets in `[from, to)`; video starts at the last keyframe at or before `from`.
+    pub fn range(&self, from: i64, to: i64, need_key: bool) -> Vec<Packet> {
+        let mut start = 0;
+        for (i, p) in self.packets.iter().enumerate() {
+            if p.time > from {
+                break;
+            }
+            if !need_key || p.key {
+                start = i;
+            }
+        }
+        // If nothing is at or before `from`, start at the first usable packet.
+        if self.packets.get(start).map(|p| p.time > from).unwrap_or(false) && need_key {
+            start = self.packets.iter().position(|p| p.key).unwrap_or(0);
+        }
+        self.packets.iter().skip(start).take_while(|p| p.time < to).cloned().collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+}
+
+#[derive(Default)]
+pub struct Ring {
+    pub video: Track,
+    pub system: Track,
+    pub mic: Track,
+    /// How much to keep (100 ns).
+    pub keep: i64,
+    /// While a full-length recording runs, every new packet is also sent here
+    /// (0 = video, 1 = system audio, 2 = mic).
+    pub tap: Option<std::sync::mpsc::Sender<(u8, Packet)>>,
+}
+
+impl Ring {
+    pub fn send_tap(&mut self, kind: u8, p: &Packet) {
+        if let Some(t) = &self.tap {
+            if t.send((kind, p.clone())).is_err() {
+                self.tap = None;
+            }
+        }
+    }
+}
+
+impl Ring {
+    pub fn new(keep_secs: u32) -> Self {
+        // Keep a little more than asked so a clip can start on a keyframe.
+        Ring { keep: (keep_secs as i64 + 3) * SEC, ..Default::default() }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.video.bytes() + self.system.bytes() + self.mic.bytes()
+    }
+
+    pub fn clear(&mut self) {
+        self.video.clear();
+        self.system.clear();
+        self.mic.clear();
+    }
+}
+
+/// What a saved clip needs: each stream's format plus its packets, with
+/// times rebased so the clip starts at 0.
+pub struct ClipData {
+    pub video: (StreamFormat, Vec<Packet>),
+    pub audio: Vec<(StreamFormat, Vec<Packet>)>,
+    pub duration: i64,
+}
+
+impl Ring {
+    /// Copies `[from, to)` out of the buffer. `None` if there's no video yet.
+    pub fn snapshot(&self, from: i64, to: i64) -> Option<ClipData> {
+        let vfmt = self.video.format.clone()?;
+        let mut video = self.video.range(from, to, true);
+        let t0 = video.first()?.time;
+        for p in &mut video {
+            p.time -= t0;
+        }
+        let end = video.last().map(|p| p.time + p.dur).unwrap_or(0);
+        let mut audio = Vec::new();
+        for track in [&self.system, &self.mic] {
+            if let Some(fmt) = track.format.clone() {
+                let mut packets: Vec<Packet> =
+                    track.range(t0, t0 + end, false).into_iter().filter(|p| p.time >= t0).collect();
+                for p in &mut packets {
+                    p.time -= t0;
+                }
+                if !packets.is_empty() {
+                    audio.push((fmt, packets));
+                }
+            }
+        }
+        Some(ClipData { video: (vfmt, video), audio, duration: end })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkt(t: i64, key: bool) -> Packet {
+        Packet { data: Arc::from(vec![0u8; 10]), time: t, dur: SEC / 60, key }
+    }
+
+    #[test]
+    fn keeps_a_keyframe_at_the_front() {
+        let mut t = Track::default();
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i % 60 == 0), 5 * SEC);
+        }
+        assert!(t.packets.front().unwrap().key);
+        let span = t.packets.back().unwrap().time - t.packets.front().unwrap().time;
+        assert!(span >= 5 * SEC && span <= 6 * SEC + SEC / 60, "span {span}");
+    }
+
+    #[test]
+    fn range_starts_on_keyframe() {
+        let mut t = Track::default();
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i % 60 == 0), 100 * SEC);
+        }
+        let r = t.range(3 * SEC + SEC / 2, 5 * SEC, true);
+        assert!(r[0].key);
+        assert_eq!(r[0].time, 3 * SEC);
+    }
+}

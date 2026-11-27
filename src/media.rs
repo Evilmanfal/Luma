@@ -1,0 +1,501 @@
+//! Reading clips back: length/size, thumbnails, frames for the editor's
+//! player, audio for playback, and exporting an edited clip (trim, cuts,
+//! track volumes, resolution) with Media Foundation.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+use windows::core::{Interface, HSTRING};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+
+use crate::capture::mf::{self, pack, unpack};
+use crate::capture::ring::SEC;
+
+const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
+
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// Number of audio tracks (system, mic...).
+    pub audio_tracks: u32,
+}
+
+fn reader(path: &Path, rgb: bool) -> Result<IMFSourceReader> {
+    unsafe {
+        let mut a = None;
+        MFCreateAttributes(&mut a, 2)?;
+        let a = a.unwrap();
+        if rgb {
+            a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        } else {
+            a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        }
+        Ok(MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &a).context("open clip")?)
+    }
+}
+
+fn duration_of(r: &IMFSourceReader) -> f64 {
+    unsafe {
+        r.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|v: PROPVARIANT| u64::try_from(&v).ok())
+            .map(|d| d as f64 / SEC as f64)
+            .unwrap_or(0.0)
+    }
+}
+
+/// Indices of the reader's audio streams.
+fn audio_streams(r: &IMFSourceReader) -> Vec<u32> {
+    let mut out = Vec::new();
+    for i in 0..16u32 {
+        let t = unsafe { r.GetNativeMediaType(i, 0) };
+        match t {
+            Ok(t) => {
+                if unsafe { t.GetGUID(&MF_MT_MAJOR_TYPE) }.map(|g| g == MFMediaType_Audio).unwrap_or(false) {
+                    out.push(i);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn info(path: &Path) -> Result<Info> {
+    mf::init_thread();
+    let r = reader(path, true)?;
+    let mut info = Info { duration: duration_of(&r), ..Default::default() };
+    unsafe {
+        if let Ok(t) = r.GetNativeMediaType(FIRST_VIDEO, 0) {
+            let (w, h) = unpack(t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
+            let (n, d) = unpack(t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0));
+            info.width = w;
+            info.height = h;
+            info.fps = if d > 0 { n as f64 / d as f64 } else { 0.0 };
+        }
+    }
+    info.audio_tracks = audio_streams(&r).len() as u32;
+    Ok(info)
+}
+
+/// Video frames as BGRA for the player and thumbnails.
+pub struct FrameReader {
+    r: IMFSourceReader,
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
+    stride: i32,
+}
+
+pub struct Frame {
+    pub time: f64,
+    pub width: u32,
+    pub height: u32,
+    /// BGRA, tightly packed.
+    pub bgra: Vec<u8>,
+}
+
+impl FrameReader {
+    pub fn open(path: &Path) -> Result<FrameReader> {
+        mf::init_thread();
+        let r = reader(path, true)?;
+        unsafe {
+            r.SetStreamSelection(ANY_STREAM, false)?;
+            r.SetStreamSelection(FIRST_VIDEO, true)?;
+            let t = mf::media_type()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            r.SetCurrentMediaType(FIRST_VIDEO, None, &t)?;
+            let cur = r.GetCurrentMediaType(FIRST_VIDEO)?;
+            let (w, h) = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
+            let duration = duration_of(&r);
+            Ok(FrameReader { r, width: w, height: h, duration, stride })
+        }
+    }
+
+    pub fn seek(&self, secs: f64) -> Result<()> {
+        let v = PROPVARIANT::from((secs.max(0.0) * SEC as f64) as i64);
+        unsafe { self.r.SetCurrentPosition(&windows::core::GUID::zeroed(), &v)? };
+        Ok(())
+    }
+
+    /// The next frame, or None at the end.
+    pub fn next(&self) -> Result<Option<Frame>> {
+        unsafe {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample = None;
+            self.r.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(None);
+            }
+            let Some(sample) = sample else { return Ok(Some(Frame { time: ts as f64 / SEC as f64, width: 0, height: 0, bgra: Vec::new() })) };
+            let buf = sample.ConvertToContiguousBuffer()?;
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            buf.Lock(&mut ptr, None, Some(&mut len))?;
+            let (w, h) = (self.width as usize, self.height as usize);
+            let stride = self.stride.unsigned_abs() as usize;
+            let mut out = vec![0u8; w * h * 4];
+            for row in 0..h {
+                // A negative stride means the rows are stored bottom-up.
+                let src_row = if self.stride < 0 { h - 1 - row } else { row };
+                let off = src_row * stride;
+                if off + w * 4 <= len as usize {
+                    std::ptr::copy_nonoverlapping(ptr.add(off), out.as_mut_ptr().add(row * w * 4), w * 4);
+                }
+            }
+            buf.Unlock()?;
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            Ok(Some(Frame { time: ts as f64 / SEC as f64, width: self.width, height: self.height, bgra: out }))
+        }
+    }
+
+    /// The first frame at or after `secs`.
+    pub fn frame_at(&self, secs: f64) -> Result<Option<Frame>> {
+        self.seek(secs)?;
+        for _ in 0..600 {
+            match self.next()? {
+                Some(f) if f.bgra.is_empty() => continue,
+                Some(f) if f.time + 0.02 >= secs => return Ok(Some(f)),
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn thumb_path(clip: &Path) -> PathBuf {
+    let h = blake3_like(clip.to_string_lossy().as_bytes());
+    crate::paths::thumbs_dir().join(format!("{h:016x}.jpg"))
+}
+
+fn blake3_like(b: &[u8]) -> u64 {
+    // FNV-1a: only needs to be stable, not secure.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Makes (or reuses) a 320-px-wide JPEG thumbnail for a clip or screenshot.
+pub fn thumbnail(clip: &Path, screenshot: bool) -> Result<PathBuf> {
+    let out = thumb_path(clip);
+    if out.exists() {
+        return Ok(out);
+    }
+    let img = if screenshot {
+        image::open(clip)?.to_rgb8()
+    } else {
+        let fr = FrameReader::open(clip)?;
+        let at = (fr.duration * 0.3).min(2.0);
+        let f = fr.frame_at(at)?.or(fr.frame_at(0.0)?).ok_or_else(|| anyhow!("no frames"))?;
+        let mut rgb = Vec::with_capacity((f.width * f.height * 3) as usize);
+        for px in f.bgra.chunks_exact(4) {
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        image::RgbImage::from_raw(f.width, f.height, rgb).ok_or_else(|| anyhow!("bad frame"))?
+    };
+    let w = 320u32;
+    let h = ((img.height() as u64 * w as u64) / img.width().max(1) as u64).max(1) as u32;
+    let small = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+    small.save_with_format(&out, image::ImageFormat::Jpeg)?;
+    Ok(out)
+}
+
+/// All audio of a clip, per track, as 48 kHz stereo f32 (for the editor's waveform and playback).
+pub fn read_audio(path: &Path) -> Result<Vec<Vec<[f32; 2]>>> {
+    mf::init_thread();
+    let r = reader(path, false)?;
+    let streams = audio_streams(&r);
+    let mut tracks = vec![Vec::new(); streams.len()];
+    if streams.is_empty() {
+        return Ok(tracks);
+    }
+    unsafe {
+        r.SetStreamSelection(ANY_STREAM, false)?;
+        for &s in &streams {
+            r.SetStreamSelection(s, true)?;
+            let t = pcm_type()?;
+            r.SetCurrentMediaType(s, None, &t)?;
+        }
+        loop {
+            let mut idx = 0u32;
+            let mut flags = 0u32;
+            let mut sample = None;
+            r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), None, Some(&mut sample))?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
+                // One stream ended; keep going until all have.
+                if let Some(pos) = streams.iter().position(|&s| s == idx) {
+                    r.SetStreamSelection(streams[pos], false)?;
+                }
+                let any_left = streams.iter().any(|&s| r.GetStreamSelection(s).map(|b| b.as_bool()).unwrap_or(false));
+                if !any_left {
+                    break;
+                }
+                continue;
+            }
+            let Some(sample) = sample else { continue };
+            let Some(t) = streams.iter().position(|&s| s == idx) else { continue };
+            let bytes = mf::sample_bytes(&sample)?;
+            let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
+            tracks[t].extend(floats.chunks_exact(2).map(|c| [c[0], c[1]]));
+        }
+    }
+    Ok(tracks)
+}
+
+fn pcm_type() -> Result<IMFMediaType> {
+    let t = mf::media_type()?;
+    unsafe {
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
+        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)?;
+        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 8)?;
+    }
+    Ok(t)
+}
+
+/// What the editor asks for.
+#[derive(Clone, Debug)]
+pub struct ExportJob {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    /// Parts of the clip to keep, in order (seconds).
+    pub keep: Vec<(f64, f64)>,
+    /// Volume per audio track (0 mutes it). Tracks are mixed into one.
+    pub volumes: Vec<f32>,
+    /// Output height (0 = same as the clip).
+    pub height: u32,
+    pub bitrate_mbps: u32,
+}
+
+/// Re-encodes the kept parts into a new MP4. `progress` goes 0..=1000.
+pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
+    mf::init_thread();
+    let src = info(&job.input)?;
+    let r = reader(&job.input, false)?;
+    let streams = audio_streams(&r);
+    let (w, h) = crate::capture::d3d::output_size((src.width, src.height), job.height, "original");
+    let fps = if src.fps > 1.0 { src.fps.round() as u32 } else { 60 };
+    let frame_dur = SEC / fps as i64;
+    unsafe {
+        r.SetStreamSelection(ANY_STREAM, false)?;
+        r.SetStreamSelection(FIRST_VIDEO, true)?;
+        let vt = mf::media_type()?;
+        vt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        vt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        if (w, h) != (src.width, src.height) {
+            vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+        }
+        r.SetCurrentMediaType(FIRST_VIDEO, None, &vt).context("decode video as NV12")?;
+        for &s in &streams {
+            r.SetStreamSelection(s, true)?;
+            r.SetCurrentMediaType(s, None, &pcm_type()?).context("decode audio as PCM")?;
+        }
+        let cur_v = r.GetCurrentMediaType(FIRST_VIDEO)?;
+        let (rw, rh) = unpack(cur_v.GetUINT64(&MF_MT_FRAME_SIZE)?);
+
+        let tmp = job.output.with_extension("part.mp4");
+        let mut a = None;
+        MFCreateAttributes(&mut a, 2)?;
+        let a = a.unwrap();
+        a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create writer")?;
+
+        let out_v = mf::media_type()?;
+        out_v.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out_v.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out_v.SetUINT32(&MF_MT_AVG_BITRATE, job.bitrate_mbps.clamp(2, 100) * 1_000_000)?;
+        out_v.SetUINT64(&MF_MT_FRAME_SIZE, pack(rw, rh))?;
+        out_v.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+        out_v.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+        out_v.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        out_v.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        let vs = writer.AddStream(&out_v).context("add H.264 stream")?;
+        let in_v = mf::media_type()?;
+        in_v.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        in_v.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        in_v.SetUINT64(&MF_MT_FRAME_SIZE, pack(rw, rh))?;
+        in_v.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+        in_v.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+        in_v.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        writer.SetInputMediaType(vs, &in_v, None).context("video encoder input")?;
+
+        let has_audio = !streams.is_empty();
+        let as_ = if has_audio {
+            let out_a = mf::media_type()?;
+            out_a.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            out_a.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            out_a.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            out_a.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            out_a.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            out_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            let s = writer.AddStream(&out_a).context("add AAC stream")?;
+            let in_a = mf::media_type()?;
+            in_a.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            in_a.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            in_a.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            in_a.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            in_a.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            in_a.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            in_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192_000)?;
+            writer.SetInputMediaType(s, &in_a, None).context("audio encoder input")?;
+            Some(s)
+        } else {
+            None
+        };
+        writer.BeginWriting().context("begin writing")?;
+
+        let total: f64 = job.keep.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>().max(0.001);
+        let mut out_t: i64 = 0; // where the current part starts in the output
+        let mut done = 0.0;
+        for &(start, end) in &job.keep {
+            let end = end.min(src.duration);
+            if end <= start + 0.01 {
+                continue;
+            }
+            // Streams were switched off at the end of the last part: on again before seeking.
+            for &s in &streams {
+                r.SetStreamSelection(s, true)?;
+            }
+            r.SetStreamSelection(FIRST_VIDEO, true)?;
+            let pos = PROPVARIANT::from((start * SEC as f64) as i64);
+            r.SetCurrentPosition(&windows::core::GUID::zeroed(), &pos).context("seek")?;
+            let (s0, s1) = ((start * SEC as f64) as i64, (end * SEC as f64) as i64);
+            let mut mix: Vec<Vec<[f32; 2]>> = vec![Vec::new(); streams.len()];
+            let mut audio_start: Vec<Option<i64>> = vec![None; streams.len()];
+            let mut video_frames = 0i64;
+            let mut active: Vec<u32> = streams.iter().copied().chain([FIRST_VIDEO]).collect();
+            while !active.is_empty() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = writer.Finalize();
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(anyhow!("cancelled"));
+                }
+                let mut idx = 0u32;
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample = None;
+                r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)).context("read")?;
+                let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+                let is_video = streams.iter().all(|&s| s != idx);
+                if ended || ts >= s1 {
+                    if let Some(p) = active.iter().position(|&s| s == idx || (is_video && s == FIRST_VIDEO)) {
+                        let s = active.remove(p);
+                        r.SetStreamSelection(s, false)?;
+                    }
+                    continue;
+                }
+                let Some(sample) = sample else { continue };
+                if is_video {
+                    if ts + frame_dur <= s0 {
+                        continue; // decoded from the keyframe before the cut
+                    }
+                    let t = out_t + video_frames * frame_dur;
+                    sample.SetSampleTime(t)?;
+                    sample.SetSampleDuration(frame_dur)?;
+                    writer.WriteSample(vs, &sample).context("write video")?;
+                    video_frames += 1;
+                    done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
+                    progress.store(((done / total) * 1000.0).min(999.0) as u32, Ordering::Relaxed);
+                } else if let Some(k) = streams.iter().position(|&s| s == idx) {
+                    let bytes = mf::sample_bytes(&sample)?;
+                    let f = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
+                    let mut frames: Vec<[f32; 2]> = f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+                    // Drop audio before the cut point.
+                    if ts < s0 {
+                        let skip = (((s0 - ts) as f64 / SEC as f64) * 48_000.0) as usize;
+                        frames.drain(..skip.min(frames.len()));
+                    }
+                    if audio_start[k].is_none() {
+                        audio_start[k] = Some(ts.max(s0));
+                    }
+                    mix[k].extend(frames);
+                }
+            }
+            let part_len = (end - start).min(src.duration - start).max(0.0);
+            let part_frames = (part_len * 48_000.0) as usize;
+            if let Some(as_) = as_ {
+                let mut pcm = Vec::with_capacity(part_frames * 2);
+                for i in 0..part_frames {
+                    let (mut l, mut rr) = (0f32, 0f32);
+                    for (k, tr) in mix.iter().enumerate() {
+                        let offset = audio_start[k].map(|t| (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize).unwrap_or(0);
+                        let v = job.volumes.get(k).copied().unwrap_or(1.0);
+                        if i >= offset {
+                            if let Some(s) = tr.get(i - offset) {
+                                l += s[0] * v;
+                                rr += s[1] * v;
+                            }
+                        }
+                    }
+                    pcm.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    pcm.push((rr.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+                for (n, chunk) in pcm.chunks(48_000 / 10 * 2).enumerate() {
+                    let bytes = std::slice::from_raw_parts(chunk.as_ptr() as *const u8, chunk.len() * 2);
+                    let t = out_t + (n as i64) * SEC / 10;
+                    let d = (chunk.len() as i64 / 2) * SEC / 48_000;
+                    writer.WriteSample(as_, &mf::sample_from_bytes(bytes, t, d)?)?;
+                }
+            }
+            out_t += video_frames.max((part_len * fps as f64) as i64) * frame_dur;
+        }
+        writer.Finalize().context("finish file")?;
+        std::fs::rename(&tmp, &job.output)?;
+    }
+    progress.store(1000, Ordering::Relaxed);
+    Ok(())
+}
+
+/// A background export the UI can watch.
+pub struct ExportTask {
+    pub progress: Arc<AtomicU32>,
+    pub cancel: Arc<AtomicBool>,
+    pub result: Arc<parking_lot::Mutex<Option<Result<PathBuf, String>>>>,
+}
+
+pub fn spawn_export(job: ExportJob) -> ExportTask {
+    let t = ExportTask { progress: Arc::default(), cancel: Arc::default(), result: Arc::default() };
+    let (p, c, res) = (t.progress.clone(), t.cancel.clone(), t.result.clone());
+    std::thread::spawn(move || {
+        let r = export(&job, &p, &c).map(|_| job.output.clone()).map_err(|e| format!("{e:#}"));
+        *res.lock() = Some(r);
+    });
+    t
+}
+
+/// Writes the frame under the player to a PNG.
+pub fn save_frame(frame: &Frame, path: &Path) -> Result<()> {
+    let mut rgba = frame.bgra.clone();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    image::save_buffer(path, &rgba, frame.width, frame.height, image::ColorType::Rgba8)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn _assert_send() {
+    fn is_send<T: Send>() {}
+    is_send::<ExportJob>();
+    let _ = IMFSample::IID;
+}
