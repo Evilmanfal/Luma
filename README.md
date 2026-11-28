@@ -2,8 +2,8 @@
 
 <img src="assets/luma.png" width="96" alt="Luma's icon: a sparkle star">
 
-> **Pre-release.** Things will change and break. Download `luma.exe` and
-> `luma_hook.dll` from the latest release and keep them in the same folder.
+> **Pre-release.** Things will change and break. Download `luma.exe` from the
+> latest release and run it. That's the whole app, and it updates itself.
 
 A lightweight game clipping app for Windows, written in Rust with GPUI.
 It keeps the last seconds of your game in a replay buffer, and a hotkey or a
@@ -51,8 +51,11 @@ library and Medal sign-in over by itself.
   original size, 1080p or 720p.
 - **Overlay:** a "Clip saved" notice appears in a click-through window that
   never takes focus. You can also turn on an in-game DirectX 11 overlay
-  (`luma_hook.dll`). It's only loaded into games you tick, never into games
-  with anti-cheat, and never while an anti-cheat process is running.
+  (`luma_hook.dll`, built into luma.exe and written to Luma's data folder
+  when needed). It's only loaded into games you tick, never into games with
+  anti-cheat, and never while an anti-cheat process is running.
+- **Updates:** Luma checks its GitHub releases, downloads new versions in the
+  background, verifies their Ed25519 signature, and installs them on restart.
 - **Medal:**
   - Sign in with Google, Discord, Steam, Riot, Xbox, Twitch and the rest of
     Medal's options: Luma opens Medal's page in your browser and comes back
@@ -74,7 +77,7 @@ library and Medal sign-in over by itself.
 ## Building
 
 ```powershell
-./build.ps1 build -Release           # target\release\luma.exe + luma_hook.dll
+./build.ps1 build -Release           # target\release\luma.exe (with the overlay DLL inside)
 ./build.ps1 build -Release -Low      # same, at low priority (while gaming)
 ./build.ps1 test                     # unit tests
 ```

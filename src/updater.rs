@@ -1,7 +1,7 @@
 //! Automatic updates from Luma's GitHub releases.
 //!
 //! - `check()` looks for a release newer than this build (pre-releases count).
-//! - `download()` fetches its `luma.exe` / `luma_hook.dll` into
+//! - `download()` fetches its `luma.exe` into
 //!   `%LOCALAPPDATA%\Luma\update\<version>` and checks each file's Ed25519
 //!   signature (`<file>.sig`) against the public key below. Only releases
 //!   signed with Luma's private key (kept on the developer's PC, never in the
@@ -23,8 +23,10 @@ use serde_json::Value;
 /// Where releases are published.
 pub const REPO: &str = "Evilmanfal/Luma";
 
-/// The files an update replaces (each comes with `<name>.sig`).
-const FILES: &[&str] = &["luma.exe", "luma_hook.dll"];
+/// The files an update replaces (each comes with `<name>.sig`). Since 0.2.2
+/// the overlay DLL is inside luma.exe; releases still attach luma_hook.dll
+/// (and its .sig) because 0.2.1's updater won't take a release without it.
+const FILES: &[&str] = &["luma.exe"];
 
 /// Luma's release-signing public key (Ed25519). The matching private key
 /// signs each release with `luma --sign-release`.

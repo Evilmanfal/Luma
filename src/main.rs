@@ -218,6 +218,12 @@ fn main() {
         let _ = std::fs::write(key.with_extension("sign.txt"), format!("{r:?}"));
         return;
     }
+    // `luma --extract-hook <out.txt>`: writes the built-in overlay DLL out, as the in-game overlay would.
+    if args.get(1).map(|s| s.as_str()) == Some("--extract-hook") {
+        let r = overlay::hook_dll_path();
+        let _ = std::fs::write(args.get(2).cloned().unwrap_or_else(|| "hook.txt".into()), format!("{r:?}"));
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--record-test") {
         record_test(&args);
         return;

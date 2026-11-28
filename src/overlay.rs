@@ -378,7 +378,42 @@ pub fn inject_blocked(game: &crate::games::RunningGame, allow: &[String]) -> Opt
 
 static INJECTED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
 
-/// Loads luma_hook.dll (next to luma.exe) into the game with LoadLibraryW.
+/// The in-game overlay DLL, built into luma.exe (see build.rs).
+static HOOK_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/luma_hook.dll"));
+
+/// Writes the built-in overlay DLL to Luma's data folder (once per version:
+/// the name has the version in it, so a game still holding an older one
+/// never gets in the way) and returns where it is.
+pub fn hook_dll_path() -> anyhow::Result<std::path::PathBuf> {
+    if HOOK_DLL.is_empty() {
+        anyhow::bail!("this build of Luma has no in-game overlay");
+    }
+    let path = crate::paths::data_dir().join(format!("luma_hook-{}.dll", env!("CARGO_PKG_VERSION")));
+    let current = std::fs::metadata(&path).map(|m| m.len() == HOOK_DLL.len() as u64).unwrap_or(false) && std::fs::read(&path).map(|b| b == HOOK_DLL).unwrap_or(false);
+    if !current {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, HOOK_DLL)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            // In use by a game that's still running it: that copy is fine to keep using.
+            if !path.exists() {
+                return Err(e.into());
+            }
+        }
+    }
+    // Older versions' copies, no longer used (skipped if a game still has one open).
+    if let Ok(list) = std::fs::read_dir(crate::paths::data_dir()) {
+        for e in list.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("luma_hook-") && name.ends_with(".dll") && e.path() != path {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// Loads the overlay DLL into the game with LoadLibraryW.
 pub fn inject(pid: u32) -> anyhow::Result<()> {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -386,10 +421,7 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
     if INJECTED.lock().contains(&pid) {
         return Ok(());
     }
-    let dll = std::env::current_exe()?.with_file_name("luma_hook.dll");
-    if !dll.exists() {
-        anyhow::bail!("luma_hook.dll is missing next to luma.exe");
-    }
+    let dll = hook_dll_path()?;
     let path = wide(&dll.to_string_lossy());
     unsafe {
         let proc_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, 0, pid);

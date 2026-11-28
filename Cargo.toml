@@ -1,6 +1,6 @@
 [package]
 name = "luma"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.90"
 description = "Luma: a lightweight game clipping app for Windows."
@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [workspace]
 members = [".", "hook"]
-# `cargo build` builds luma.exe and luma_hook.dll together.
-default-members = [".", "hook"]
+# luma.exe carries luma_hook.dll inside it: build.rs builds the hook first.
+default-members = ["."]
 
 [dependencies]
 gpui = "0.2.2"
