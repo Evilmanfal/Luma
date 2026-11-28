@@ -282,11 +282,14 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("Recorder", "How Luma records your games.")
         .child(
             group("")
-                .child(switch("rec-on", "Recording enabled", "Keep a replay buffer running while you play, so you can clip any moment", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
-                .child(setting_row("Capture method", "Game window records only the game; Monitor records the whole screen the game is on").child(choices(
+                .child(switch("rec-on", "Recording enabled", "Starts by itself when a game opens, and stops when it closes", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
+                .child(switch("rec-unknown", "Record games Luma doesn't know", "Any full-screen program counts as a game, except browsers, video players, Discord and the like", r.record_unknown_games, cx, |t| {
+                    t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
+                }))
+                .child(setting_row("What to record", "Just the game: only the game's window, even when other windows or pop-ups are on top or you alt-tab. Whole monitor: everything on the screen the game is on").child(choices(
                     "capture",
                     r.capture,
-                    &[("Monitor", CaptureMode::Monitor), ("Game window", CaptureMode::GameWindow)],
+                    &[("Just the game", CaptureMode::GameWindow), ("Whole monitor", CaptureMode::Monitor)],
                     cx,
                     |t, v| t.settings.recording.capture = v,
                 )))

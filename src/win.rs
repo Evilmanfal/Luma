@@ -32,6 +32,25 @@ pub fn window_rect(h: Hwnd) -> Option<(i32, i32, i32, i32)> {
     (unsafe { GetWindowRect(h as HWND, &mut r) } != 0).then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
 }
 
+/// The window still exists and is shown (not closed, hidden or minimized away).
+pub fn window_alive(h: Hwnd) -> bool {
+    unsafe { IsWindow(h as HWND) != 0 && IsWindowVisible(h as HWND) != 0 }
+}
+
+/// The window fills its whole monitor (full screen or borderless full screen).
+pub fn covers_monitor(h: Hwnd) -> bool {
+    let Some((x, y, w, hh)) = window_rect(h) else { return false };
+    let (mx, my, mw, mh) = monitor_rect_of(h);
+    x <= mx && y <= my && x + w >= mx + mw && y + hh >= my + mh
+}
+
+/// A window's title text.
+pub fn window_title(h: Hwnd) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
+}
+
 pub fn is_visible(h: Hwnd) -> bool {
     unsafe { IsWindowVisible(h as HWND) != 0 && IsIconic(h as HWND) == 0 }
 }

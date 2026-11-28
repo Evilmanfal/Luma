@@ -87,6 +87,10 @@ pub struct Editor {
     pub watch: Option<Watch>,
     /// Playing from this web address instead of a file (Medal clips in the Medal tab).
     stream: Option<String>,
+    /// The clip's sound, opened and partly decoded ahead (see `audio_feed`),
+    /// and which of its tracks it plays.
+    feed: mpsc::Sender<FeedCmd>,
+    feed_track: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
 
@@ -129,6 +133,14 @@ impl Editor {
             std::thread::spawn(move || decoder(path, rx, latest, seq, stop));
         }
         let _ = tx.send(Cmd::Seek(0.0));
+        // The sound, opened now (not when Play is pressed) so it starts with the picture.
+        let (feed, feed_rx) = mpsc::channel();
+        let feed_track = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
+            let (track, stop) = (feed_track.clone(), stop.clone());
+            std::thread::spawn(move || audio_feed(path, feed_rx, track, stop));
+        }
         let tracks = info.audio_tracks.max(1) as usize;
         let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
         let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
@@ -199,6 +211,8 @@ impl Editor {
             title_input: None,
             watch: None,
             stream,
+            feed,
+            feed_track,
             stop,
         }
     }
@@ -214,6 +228,8 @@ impl Editor {
             self.seek_play(t);
         } else {
             let _ = self.cmd.send(Cmd::Seek(t));
+            // Get the sound there ready too, so Play has it at once.
+            let _ = self.feed.send(FeedCmd::Prepare(t));
         }
     }
 
@@ -242,6 +258,7 @@ impl Editor {
             self.seek_play(p);
         } else {
             let _ = self.cmd.send(Cmd::Seek(self.position));
+            let _ = self.feed.send(FeedCmd::Prepare(self.position));
         }
     }
 
@@ -275,14 +292,21 @@ impl Editor {
         *self.audio_vol.lock() = self.volumes.clone();
         let (audio, vol) = (self.audio.clone(), self.audio_vol.clone());
         let started = Instant::now();
-        if let Some(url) = self.stream.clone() {
+        // Sound straight away from the feed: always for a Medal stream, and for a
+        // file until its full audio (every track, for the volume sliders) is loaded.
+        if self.stream.is_some() || self.audio.lock().is_none() {
+            let (feed, track) = (self.feed.clone(), self.feed_track.clone());
             std::thread::spawn(move || {
-                let _ = play_audio_stream(url, vol, from, started, stop);
+                if let Err(e) = play_audio_stream(feed, track, vol, from, started, stop) {
+                    crate::paths::log(format!("sound (feed) stopped: {e:#}"));
+                }
             });
             return;
         }
         std::thread::spawn(move || {
-            let _ = play_audio(audio, vol, from, started, stop);
+            if let Err(e) = play_audio(audio, vol, from, started, stop) {
+                crate::paths::log(format!("sound (full mix) stopped: {e:#}"));
+            }
         });
     }
 
@@ -449,6 +473,7 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
         // Start where the picture is now, not where it was when Play was pressed.
         let mut pos = ((from + started.elapsed().as_secs_f64()) * 48_000.0) as usize;
         let len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
+        let mut first_sound = false;
         client.Start()?;
         while !stop.load(Ordering::Relaxed) && pos < len {
             let pad = client.GetCurrentPadding()?;
@@ -470,6 +495,12 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
                 }
                 *data.add(i * 2) = soft_limit(l);
                 *data.add(i * 2 + 1) = soft_limit(r);
+                if !first_sound && (l != 0.0 || r != 0.0) {
+                    first_sound = true;
+                    if std::env::var_os("LUMA_PERF").is_some() {
+                        crate::paths::log(format!("perf audio: first sound {:.0} ms after Play (full mix)", started.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
             }
             render.ReleaseBuffer(free, 0)?;
             pos += free as usize;
@@ -483,17 +514,117 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
 /// arrives. A second thread fetches it; here it goes to the speakers. Sound
 /// that arrives late is skipped so it stays in step with the picture, and a
 /// stall plays silence rather than falling behind.
-fn play_audio_stream(url: String, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+/// Asks a clip's audio feed for sound from a time on.
+pub enum FeedCmd {
+    Play(f64, mpsc::SyncSender<(f64, Vec<f32>)>),
+    /// The picture moved here while paused: decode a little from here, so Play has sound at once.
+    Prepare(f64),
+}
+
+/// How much sound the feed decodes ahead, before Play is pressed.
+const FEED_HEAD_SECS: f64 = 3.0;
+
+/// A clip's sound, ready before Play: opened as soon as the clip opens (a
+/// file, or a Medal clip's web address), with the first seconds already
+/// decoded. Play from the start gets sound at once; anywhere else, a jump
+/// in an already-open reader is quick. Runs until the clip closes.
+fn audio_feed(path: PathBuf, rx: mpsc::Receiver<FeedCmd>, track: Arc<std::sync::atomic::AtomicUsize>, stop: Arc<AtomicBool>) {
+    let mut r = match media::AudioReader::open(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::paths::log(format!("audio feed couldn't open the sound: {e:#}"));
+            return;
+        }
+    };
+    track.store(r.track, Ordering::Relaxed);
+    let end_of = |t: f64, s: &Vec<f32>| t + s.len() as f64 / 2.0 / 48_000.0;
+    // A few seconds decoded ahead: the start at first, later wherever the
+    // picture was moved to while paused.
+    let fill = |r: &mut media::AudioReader, from: f64, stop: &AtomicBool| {
+        let mut head: Vec<(f64, Vec<f32>)> = Vec::new();
+        let (mut start, mut end) = (from, from);
+        while end - start < FEED_HEAD_SECS && !stop.load(Ordering::Relaxed) {
+            match r.next() {
+                Ok(Some((t, s))) => {
+                    if head.is_empty() {
+                        start = t.min(from);
+                    }
+                    end = end_of(t, &s);
+                    head.push((t, s));
+                }
+                _ => break,
+            }
+        }
+        (head, start, end)
+    };
+    let (mut head, mut head_start, mut head_end) = fill(&mut r, 0.0, &stop);
+    head_start = head_start.min(0.0);
+    // Where the reader is (it continues right after the head at first).
+    let mut reader_at = head_end;
+    let mut out: Option<mpsc::SyncSender<(f64, Vec<f32>)>> = None;
+    // What's been sent in the current play (so pieces never overlap after a jump).
+    let mut sent_to = 0.0f64;
+    while !stop.load(Ordering::Relaxed) {
+        let cmd = if out.is_some() { rx.try_recv().ok() } else { rx.recv_timeout(Duration::from_millis(100)).ok() };
+        if let Some(FeedCmd::Prepare(at)) = cmd {
+            if out.is_none() && !(at >= head_start - 0.05 && at < head_end - 0.5) && r.seek(at).is_ok() {
+                (head, head_start, head_end) = fill(&mut r, at, &stop);
+                reader_at = head_end;
+            }
+            continue;
+        }
+        if let Some(FeedCmd::Play(from, tx)) = cmd {
+            sent_to = from - 0.05;
+            if from >= head_start - 0.05 && from < head_end - 0.05 && !head.is_empty() {
+                // From the decoded head: no waiting.
+                for (t, s) in &head {
+                    if end_of(*t, s) > from - 0.05 && tx.send((*t, s.clone())).is_ok() {
+                        sent_to = end_of(*t, s);
+                    }
+                }
+                if (reader_at - head_end).abs() > 0.01 && r.seek(head_end).is_ok() {
+                    reader_at = head_end;
+                }
+            } else if r.seek(from).is_ok() {
+                reader_at = from;
+            }
+            out = Some(tx);
+        }
+        let Some(tx) = out.as_ref() else { continue };
+        match r.next() {
+            Ok(Some((t, mut s))) => {
+                let end = end_of(t, &s);
+                reader_at = end;
+                if end <= sent_to + 0.001 {
+                    continue; // already sent
+                }
+                // Trim the part that overlaps what was already sent.
+                let t = if t < sent_to {
+                    let cut = (((sent_to - t) * 48_000.0) as usize * 2).min(s.len()) & !1;
+                    s.drain(..cut);
+                    sent_to
+                } else {
+                    t
+                };
+                sent_to = end;
+                if tx.send((t, s)).is_err() {
+                    out = None; // that play stopped
+                }
+            }
+            _ => out = None, // the end
+        }
+    }
+}
+
+fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::AtomicUsize>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use std::collections::VecDeque;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     const RATE: f64 = 48_000.0;
+    // The clip's feed (already open, the first seconds already decoded) sends the sound from `from`.
     let (tx, rx) = mpsc::sync_channel::<(f64, Vec<f32>)>(64);
-    {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let _ = media::stream_audio(&url, from, &stop, |ts, s| tx.send((ts, s)).is_ok());
-        });
+    if feed.send(FeedCmd::Play(from, tx)).is_err() {
+        return Ok(());
     }
     crate::capture::mf::init_thread();
     // Where the picture is now.
@@ -510,6 +641,7 @@ fn play_audio_stream(url: String, vol: Arc<Mutex<Vec<f32>>>, from: f64, started:
         let mut queue: VecDeque<f32> = VecDeque::new();
         let mut head = 0.0f64;
         let mut ended = false;
+        let mut first_sound = false;
         client.Start()?;
         while !stop.load(Ordering::Relaxed) {
             // Take whatever has arrived.
@@ -544,7 +676,8 @@ fn play_audio_stream(url: String, vol: Arc<Mutex<Vec<f32>>>, from: f64, started:
                 continue;
             }
             let data = render.GetBuffer(free)? as *mut f32;
-            let g = vol.lock().first().copied().unwrap_or(1.0);
+            // The volume of the track the feed plays ("All Audio" on Medal's clips).
+            let g = vol.lock().get(track.load(Ordering::Relaxed)).copied().unwrap_or(1.0);
             // Sound that starts a little in the future: wait for it with silence.
             let wait = if head > now() + 0.01 { (((head - now()) * RATE) as usize).min(free as usize) } else { 0 };
             for i in 0..free as usize {
@@ -558,6 +691,12 @@ fn play_audio_stream(url: String, vol: Arc<Mutex<Vec<f32>>>, from: f64, started:
                 };
                 *data.add(i * 2) = soft_limit(l * g);
                 *data.add(i * 2 + 1) = soft_limit(r * g);
+                if !first_sound && (l != 0.0 || r != 0.0) {
+                    first_sound = true;
+                    if std::env::var_os("LUMA_PERF").is_some() {
+                        crate::paths::log(format!("perf audio: first sound {:.0} ms after Play (feed)", started.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
             }
             render.ReleaseBuffer(free, 0)?;
         }

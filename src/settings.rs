@@ -110,6 +110,9 @@ pub struct Recording {
     /// Variable frame rate: don't store frames where nothing changed.
     pub vfr: bool,
     pub record_cursor: bool,
+    /// Also record games Luma doesn't know: any full-screen program that
+    /// isn't a browser, video player and the like.
+    pub record_unknown_games: bool,
 }
 
 impl Default for Recording {
@@ -117,7 +120,8 @@ impl Default for Recording {
         Recording {
             enabled: true,
             record_desktop: false,
-            capture: CaptureMode::Monitor,
+            // Just the game's window, like Medal (never the rest of the screen).
+            capture: CaptureMode::GameWindow,
             monitor: String::new(),
             clip_seconds: 30,
             preset: "high".into(),
@@ -129,6 +133,7 @@ impl Default for Recording {
             gpu: String::new(),
             vfr: false,
             record_cursor: false,
+            record_unknown_games: true,
         }
     }
 }

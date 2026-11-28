@@ -50,20 +50,27 @@ impl Scroller {
 
     /// Which grid rows (each `row_h` tall plus `gap`) are on screen, give or
     /// take a margin. None until the grid has been laid out once.
-    pub fn visible_rows(&self, row_h: f32, gap: f32, rows: usize) -> Option<std::ops::Range<usize>> {
+    pub fn visible_items(&self, heights: &[f32], gap: f32) -> Option<std::ops::Range<usize>> {
         let top = self.grid_top.get()?;
         let view = self.handle.bounds();
         let (vt, vh) = (f32::from(view.origin.y), f32::from(view.size.height));
         if vh <= 0.0 {
             return None;
         }
-        // Where the grid starts on screen now.
+        // The part of the grid on screen (plus a margin), in grid coordinates.
         let grid_y = top + f32::from(self.handle.offset().y);
         let margin = 400.0;
-        let step = row_h + gap;
-        let first = ((vt - margin - grid_y - row_h) / step).ceil().max(0.0) as usize;
-        let last = ((vt + vh + margin - grid_y) / step).floor().max(0.0) as usize + 1;
-        Some(first.min(rows)..last.min(rows))
+        let (lo, hi) = (vt - margin - grid_y, vt + vh + margin - grid_y);
+        let (mut first, mut last) = (heights.len(), 0);
+        let mut y = 0.0;
+        for (i, h) in heights.iter().enumerate() {
+            if y + h >= lo && y <= hi {
+                first = first.min(i);
+                last = i + 1;
+            }
+            y += h + gap;
+        }
+        Some(if first < last { first..last } else { 0..0 })
     }
 
     /// Thumb height and top within a track `track_h` tall.

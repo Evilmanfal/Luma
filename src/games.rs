@@ -84,7 +84,9 @@ pub struct RunningGame {
 }
 
 /// User-added games (exe → display name), kept in settings.
-pub fn detect(custom: &[(String, String)]) -> Option<RunningGame> {
+/// The game being played: a known one, one you added, or (with `unknown`)
+/// any full-screen program that isn't a browser, player or the like.
+pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame> {
     let procs = win::processes();
     let fg = win::foreground();
     let fg_pid = win::window_pid(fg);
@@ -107,7 +109,53 @@ pub fn detect(custom: &[(String, String)]) -> Option<RunningGame> {
     }
     // Prefer the game in front.
     found.sort_by_key(|g| if g.pid == fg_pid { 0 } else { 1 });
-    found.into_iter().next()
+    if let Some(g) = found.into_iter().next() {
+        *UNKNOWN.lock() = None;
+        return Some(g);
+    }
+    if unknown {
+        return detect_unknown(&procs);
+    }
+    None
+}
+
+/// A game Luma doesn't know, spotted full screen; remembered while it runs
+/// (so alt-tabbing out doesn't stop the recording): (pid, exe, name).
+static UNKNOWN: parking_lot::Mutex<Option<(u32, String, String)>> = parking_lot::Mutex::new(None);
+
+/// Programs that go full screen but aren't games.
+const NOT_GAMES: &[&str] = &[
+    "explorer.exe", "luma.exe", "medal.exe", "medalencoder.exe", "discord.exe", "discordptb.exe", "discordcanary.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe", "vivaldi.exe", "arc.exe", "iexplore.exe",
+    "vlc.exe", "mpc-hc.exe", "mpc-hc64.exe", "mpc-be64.exe", "potplayermini64.exe", "wmplayer.exe", "video.ui.exe", "microsoft.media.player.exe", "mpv.exe", "kodi.exe",
+    "spotify.exe", "obs64.exe", "obs32.exe", "streamlabs obs.exe", "steamwebhelper.exe", "steam.exe", "epicgameslauncher.exe", "battle.net.exe", "riotclientux.exe", "riotclientservices.exe",
+    "powerpnt.exe", "winword.exe", "excel.exe", "acrord32.exe", "acrobat.exe", "zoom.exe", "teams.exe", "ms-teams.exe", "slack.exe",
+    "applicationframehost.exe", "lockapp.exe", "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "textinputhost.exe",
+    "screenclippinghost.exe", "snippingtool.exe", "taskmgr.exe", "mstsc.exe", "code.exe", "devenv.exe", "photos.exe", "microsoft.photos.exe", "nvidia app.exe", "nvcplui.exe",
+    "claude.exe", "windowsterminal.exe", "powershell.exe", "cmd.exe",
+];
+
+fn detect_unknown(procs: &[win::Process]) -> Option<RunningGame> {
+    let mut seen = UNKNOWN.lock();
+    // Still running: keep recording it, in front or not.
+    if let Some((pid, exe, name)) = seen.clone() {
+        if procs.iter().any(|p| p.pid == pid) {
+            return Some(RunningGame { name, exe, pid, window: win::main_window_of(pid), anti_cheat: true, events: EventSource::None });
+        }
+        *seen = None;
+    }
+    let (pid, hwnd) = fullscreen_foreground()?;
+    let exe = procs.iter().find(|p| p.pid == pid)?.exe.to_ascii_lowercase();
+    if NOT_GAMES.contains(&exe.as_str()) {
+        return None;
+    }
+    // Named after its window ("Hollow Knight"), else its exe.
+    let title = win::window_title(hwnd);
+    let name = if title.is_empty() || title.len() > 60 { exe.trim_end_matches(".exe").to_string() } else { title };
+    crate::paths::log(format!("recording an unknown game: {name} ({exe})"));
+    *seen = Some((pid, exe.clone(), name.clone()));
+    // Anti-cheat isn't known for these: the in-game overlay is never used with them.
+    Some(RunningGame { name, exe, pid, window: Some(hwnd), anti_cheat: true, events: EventSource::None })
 }
 
 pub fn anti_cheat_running() -> Option<String> {

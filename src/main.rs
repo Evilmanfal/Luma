@@ -44,9 +44,23 @@ fn record_test(args: &[String]) {
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let dir = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
     let s = settings::load();
+    // `--window <pid>`: record just that program's main window (as "Just the game" does).
+    let source = match args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
+        Some(pid) => match win::main_window_of(pid) {
+            Some(h) => {
+                println!("recording window {h:#x} of pid {pid}, rect {:?}", win::window_rect(h));
+                capture::d3d::Source::Window(h)
+            }
+            None => {
+                println!("no window for pid {pid}");
+                return;
+            }
+        },
+        None => capture::d3d::Source::PrimaryMonitor,
+    };
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
-    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::PrimaryMonitor, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
     std::thread::sleep(std::time::Duration::from_secs(secs));
     rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
     while let Ok(ev) = rx.recv_blocking() {

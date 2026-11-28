@@ -60,7 +60,8 @@ fn small_tag(text: impl Into<SharedString>) -> Div {
     div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgba(0x000000b3)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
 }
 
-pub fn render(this: &mut AppView, _window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+    let viewport_h = f32::from(window.viewport_size().height);
     let query = this.search.read(cx).text().to_lowercase();
     let shown: Vec<Clip> = this
         .library
@@ -102,7 +103,7 @@ pub fn render(this: &mut AppView, _window: &mut Window, cx: &mut Context<AppView
                 .child(featured(this, selected.as_ref(), cx))
                 .child(tonight(this, selected.as_ref(), cx)),
         )
-        .child(filters(this, cx))
+        .child(filters(this, viewport_h, cx))
         .child(strip(this, &shown, selected.as_ref(), cx))
         .children(context_menu)
         .into_any_element()
@@ -571,30 +572,61 @@ fn select(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
 }
 
 /// Game filter pills (with counts) and quiet folder actions.
-fn filters(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let total = this.library.clips.len();
+fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> AnyElement {
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
-    let mut row = div().flex().flex_wrap().items_center().gap(px(8.)).child(
-        chip("g-all", format!("All {total}"), this.filter_game.is_none() && !this.favorites_only).on_click(cx.listener(|this, _, _, cx| {
-            this.filter_game = None;
-            this.favorites_only = false;
+    // One "Games" button (like Medal's filter) instead of a chip per game.
+    let open = this.games_open;
+    let label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    let games_btn = div()
+        .id("games-filter")
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .when(this.filter_game.is_some() || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
+        .when(this.filter_game.is_none() && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
+        .child(caps("GAMES").text_color(if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
+        .child(label)
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.games_open = !this.games_open;
+            if this.games_open {
+                this.games_search.update(cx, |i, cx| i.clear(cx));
+                this.games_search.read(cx).focus_handle(cx).focus(window);
+            }
             cx.notify();
-        })),
-    );
-    for (g, n) in this.library.games() {
-        let on = this.filter_game.as_deref() == Some(g.as_str()) && !this.favorites_only;
-        let g2 = g.clone();
-        row = row.child(chip(SharedString::from(format!("g-{g}")), format!("{g} {n}"), on).on_click(cx.listener(move |this, _, _, cx| {
-            this.filter_game = Some(g2.clone());
-            this.favorites_only = false;
+        }));
+    let bounds = this.games_btn.clone();
+    let mut games = div()
+        .relative()
+        .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+        .child(games_btn);
+    if open {
+        let panel = games_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.games_open = false;
+            cx.notify();
+        }));
+        // Below the button, like Medal; above it when there's no room below.
+        let room_below = this.games_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
+        let holder = div().absolute().left_0();
+        let holder = if room_below < GAMES_PANEL_H + 16.0 { holder.bottom(px(44.)) } else { holder.top(px(44.)) };
+        games = games.child(holder.child(deferred(panel).with_priority(1)));
+    }
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(games)
+        .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).on_click(cx.listener(|this, _, _, cx| {
+            this.favorites_only = !this.favorites_only;
             cx.notify();
         })));
-    }
-    row = row.child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).on_click(cx.listener(|this, _, _, cx| {
-        this.favorites_only = !this.favorites_only;
-        this.filter_game = None;
-        cx.notify();
-    })));
     let quiet = |id: &'static str, ic: &'static str, label: &'static str| {
         div()
             .id(id)
@@ -630,20 +662,116 @@ fn filters(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
-/// Every clip as a picture, six to a row; click one to show it big.
+/// The Games dropdown's tallest height (search box + a list that scrolls past this).
+const GAMES_PANEL_H: f32 = 330.;
+
+/// The Games dropdown: a search box, "All games", and each game with its clip
+/// count. Picking one filters the clips and closes it.
+fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let query = this.games_search.read(cx).text().trim().to_lowercase();
+    let total = this.library.clips.len();
+    let current = this.filter_game.clone();
+    let pick = |id: SharedString, label: String, n: usize, on: bool| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(36.))
+            .px(px(14.))
+            .rounded(px(99.))
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .border_1()
+            .when(on, |d| d.border_color(rgb(ACCENT)).bg(rgba(0xff5a3c1f)))
+            .when(!on, |d| d.border_color(rgb(BORDER_2)).bg(rgb(PANEL_2)).hover(|s| s.bg(rgb(BORDER))))
+            .child(label)
+            .child(div().text_color(rgb(MUTED)).font_weight(gpui::FontWeight::MEDIUM).child(n.to_string()))
+    };
+    let mut chips = div().flex().flex_wrap().gap(px(8.));
+    if query.is_empty() || "all games".contains(&query) {
+        chips = chips.child(pick("gp-all".into(), "All games".into(), total, current.is_none()).on_click(cx.listener(|this, _, _, cx| {
+            this.filter_game = None;
+            this.games_open = false;
+            cx.notify();
+        })));
+    }
+    let mut any = false;
+    for (g, n) in this.library.games() {
+        if !query.is_empty() && !g.to_lowercase().contains(&query) {
+            continue;
+        }
+        any = true;
+        let on = current.as_deref() == Some(g.as_str());
+        let g2 = g.clone();
+        chips = chips.child(pick(SharedString::from(format!("gp-{g}")), g, n, on).on_click(cx.listener(move |this, _, _, cx| {
+            this.filter_game = Some(g2.clone());
+            this.games_open = false;
+            cx.notify();
+        })));
+    }
+    if !any && !query.is_empty() {
+        chips = chips.child(muted("No game matches."));
+    }
+    div()
+        .id("games-panel")
+        .w(px(460.))
+        .p(px(12.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(field(this.games_search.clone()))
+        .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
+}
+
+/// Every clip as a picture, six to a row, under a heading for the month it
+/// was clipped in (like Medal); click one to show it big.
 fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
     }
     const ROW_H: f32 = 112.;
+    const HEAD_H: f32 = 34.;
     const GAP: f32 = 14.;
-    let rows = shown.len().div_ceil(6);
-    // Only the rows on screen (and a little either side) are built; the rest
+    enum Item {
+        Month(String, usize),
+        Row(std::ops::Range<usize>),
+    }
+    // Clips are newest first: a heading each time the month changes, then its rows.
+    let mut items: Vec<Item> = Vec::new();
+    let mut i = 0;
+    while i < shown.len() {
+        let (y, m, _) = local_date(shown[i].created);
+        let mut j = i;
+        while j < shown.len() && { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) } {
+            j += 1;
+        }
+        items.push(Item::Month(month_label(y, m), j - i));
+        let mut k = i;
+        while k < j {
+            let end = (k + 6).min(j);
+            items.push(Item::Row(k..end));
+            k = end;
+        }
+        i = j;
+    }
+    let heights: Vec<f32> = items.iter().map(|it| if matches!(it, Item::Month(..)) { HEAD_H } else { ROW_H }).collect();
+    // Only the items on screen (and a little either side) are built; the rest
     // are empty space of the same height. Hundreds of tiles otherwise make
-    // every scroll frame slow. Until the grid's place is known: the first rows.
-    let visible = this.scroll.visible_rows(ROW_H, GAP, rows).unwrap_or(0..rows.min(8));
-    let spacer = |n: usize| div().flex_none().h(px(n as f32 * ROW_H + (n.saturating_sub(1)) as f32 * GAP));
+    // every scroll frame slow. Until the grid's place is known: the first few.
+    let visible = this.scroll.visible_items(&heights, GAP).unwrap_or(0..items.len().min(10));
+    let space = |r: std::ops::Range<usize>| {
+        let n = r.len();
+        let h: f32 = heights[r].iter().sum::<f32>() + n.saturating_sub(1) as f32 * GAP;
+        div().flex_none().h(px(h))
+    };
     // Remember where the grid sits on the page (in page coordinates, so scrolling doesn't change it).
     let (top_cell, handle) = (this.scroll.grid_top.clone(), this.scroll.handle.clone());
     let mut col = div()
@@ -653,9 +781,26 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
         .gap(px(GAP))
         .child(canvas(move |b, _, _| top_cell.set(Some(f32::from(b.origin.y) - f32::from(handle.offset().y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)));
     if visible.start > 0 {
-        col = col.child(spacer(visible.start));
+        col = col.child(space(0..visible.start));
     }
-    for row in shown.chunks(6).skip(visible.start).take(visible.end - visible.start) {
+    for item in items.iter().skip(visible.start).take(visible.end - visible.start) {
+        let range = match item {
+            Item::Month(label, n) => {
+                col = col.child(
+                    div()
+                        .flex_none()
+                        .h(px(HEAD_H))
+                        .flex()
+                        .items_end()
+                        .gap(px(10.))
+                        .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
+                        .child(div().pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") })),
+                );
+                continue;
+            }
+            Item::Row(r) => r.clone(),
+        };
+        let row = &shown[range];
         let mut r = div().flex().gap(px(14.));
         for c in row {
             let is_sel = selected.map(|s| s.path == c.path).unwrap_or(false);
@@ -685,7 +830,19 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
                             .h(px(56.))
                             .bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.0), linear_color_stop(rgba(0x000000c0), 1.0))),
                     )
-                    .child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(6.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                    // Title on the left, the date it was clipped on the right.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(8.))
+                            .right(px(8.))
+                            .bottom(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                            .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
+                    )
                     .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.duration)))))
                     .child(star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -696,14 +853,14 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
             );
         }
-        // Keep the last row's tiles the same width as the others.
+        // Keep a short row's tiles the same width as the others.
         for _ in row.len()..6 {
             r = r.child(div().flex_1().min_w(px(0.)));
         }
         col = col.child(r.h(px(ROW_H)).flex_none());
     }
-    if visible.end < rows {
-        col = col.child(spacer(rows - visible.end));
+    if visible.end < items.len() {
+        col = col.child(space(visible.end..items.len()));
     }
     col.into_any_element()
 }

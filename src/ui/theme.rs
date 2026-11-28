@@ -186,6 +186,38 @@ pub fn field(input: impl IntoElement) -> Div {
     div().flex().items_center().h(px(38.)).px(px(12.)).rounded(px(10.)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)).child(input)
 }
 
+/// A unix time as a local calendar date (year, month 1-12, day), daylight
+/// saving included (Windows does the conversion).
+pub fn local_date(unix: i64) -> (i32, u32, u32) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return (1970, 1, 1);
+        }
+    }
+    (local.wYear as i32, local.wMonth as u32, local.wDay as u32)
+}
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// "November 2026".
+pub fn month_label(year: i32, month: u32) -> String {
+    format!("{} {year}", MONTHS[(month.clamp(1, 12) - 1) as usize])
+}
+
+/// "Nov 13", or "Nov 13, 2025" when it isn't this year.
+pub fn short_date(unix: i64) -> String {
+    let (y, m, d) = local_date(unix);
+    let this_year = local_date(crate::paths::unix_now()).0;
+    let mon = &MONTHS[(m.clamp(1, 12) - 1) as usize][..3];
+    if y == this_year { format!("{mon} {d}") } else { format!("{mon} {d}, {y}") }
+}
+
 pub fn time_ago(unix: i64) -> String {
     let s = (crate::paths::unix_now() - unix).max(0);
     match s {

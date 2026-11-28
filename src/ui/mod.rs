@@ -20,6 +20,7 @@ use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseBu
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
+use crate::win;
 use crate::capture::{ClipRequest, Recorder, RecorderEvent, StartConfig};
 use crate::events::{AutoClipper, GameEvent};
 use crate::games::{self, RunningGame};
@@ -86,6 +87,11 @@ pub struct AppView {
     pub filter_game: Option<String>,
     pub favorites_only: bool,
     pub search: Entity<TextInput>,
+    /// The Clips page's Games filter dropdown: open or not, and its search box.
+    pub games_open: bool,
+    pub games_search: Entity<TextInput>,
+    /// Where the Games button is on screen (to open its dropdown above it when there's no room below).
+    pub games_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
@@ -97,6 +103,8 @@ pub struct AppView {
     pub scroll: scroller::Scroller,
     /// Luma's own updates (from GitHub releases).
     pub update: UpdateState,
+    /// The game (pid) whose window couldn't be captured; its screen is used if it's full screen.
+    window_capture_failed: Option<u32>,
     /// The clip shown big on the Clips page.
     pub selected: Option<PathBuf>,
     /// The "…" menu under the big clip is open.
@@ -154,6 +162,9 @@ impl AppView {
         let overlay = Overlay::start(settings.overlay.window_overlay, overlay::corner_index(&settings.overlay.corner));
         let (event_tx, event_rx) = async_channel::unbounded();
 
+        // The Games filter's search box (filters the game list as you type).
+        let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
+        cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -192,12 +203,16 @@ impl AppView {
             filter_game: None,
             favorites_only: false,
             search,
+            games_open: false,
+            games_search,
+            games_btn: Default::default(),
             rename: None,
             custom_edit: None,
             vol_drag: None,
             vol_bounds: Default::default(),
             scroll: Default::default(),
             update: UpdateState::Idle,
+            window_capture_failed: None,
             selected: None,
             more_open: false,
             context_menu: None,
@@ -543,7 +558,7 @@ impl AppView {
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
         let custom: Vec<(String, String)> = self.settings.custom_games.clone();
-        let game = games::detect(&custom);
+        let game = games::detect(&custom, self.settings.recording.record_unknown_games);
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
         crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
@@ -553,6 +568,9 @@ impl AppView {
                 stop.store(true, Ordering::Relaxed);
             }
             if let Some(g) = &game {
+                // A game opened: record it, like Medal, even if recording was
+                // paused earlier with the hotkey.
+                self.paused = false;
                 let stop = Arc::new(AtomicBool::new(false));
                 if self.settings.autoclip.screen_detection || g.events != games::EventSource::Screen {
                     crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
@@ -566,21 +584,46 @@ impl AppView {
                 }
             }
             self.game = game.clone();
+            self.window_capture_failed = None;
+        }
+        // The game's window can change while it runs (a splash screen closes,
+        // the game recreates its window when going full screen): follow it.
+        if let Some(g) = self.game.as_mut() {
+            if !g.window.map(win::window_alive).unwrap_or(false) {
+                let found = win::main_window_of(g.pid);
+                if found != g.window {
+                    crate::paths::log(format!("{}: now recording window {:?}", g.name, found));
+                }
+                g.window = found;
+            }
         }
 
         let r = &self.settings.recording;
         let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
         let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
-        if want {
-            let source = match (&self.game, r.capture) {
-                (Some(g), CaptureMode::GameWindow) if game_allowed => g.window.map(Source::Window).unwrap_or(Source::PrimaryMonitor),
-                (Some(g), _) if game_allowed => g.window.map(Source::MonitorOf).unwrap_or(Source::PrimaryMonitor),
-                _ => crate::capture::d3d::monitors()
+        // What to record. With "Just the game" it's the game's own window and
+        // nothing else: no fallback to the whole screen while its window
+        // isn't up yet (Luma waits for it instead).
+        let source: Option<Source> = match (&self.game, r.capture) {
+            (Some(g), CaptureMode::GameWindow) if game_allowed => g.window.map(|h| {
+                // Some exclusive-full-screen games can't be captured by window: when
+                // that failed and the game fills its screen, that screen is just the game.
+                if self.window_capture_failed == Some(g.pid) && win::covers_monitor(h) {
+                    Source::MonitorOf(h)
+                } else {
+                    Source::Window(h)
+                }
+            }),
+            (Some(g), _) if game_allowed => Some(g.window.map(Source::MonitorOf).unwrap_or(Source::PrimaryMonitor)),
+            _ => Some(
+                crate::capture::d3d::monitors()
                     .into_iter()
                     .find(|(_, name, _)| !r.monitor.is_empty() && name == &r.monitor)
                     .map(|(h, _, _)| Source::Monitor(h))
                     .unwrap_or(Source::PrimaryMonitor),
-            };
+            ),
+        };
+        if let (true, Some(source)) = (want, source) {
             let was = self.recorder.is_recording();
             // Enough for a clip and for an auto-clip's "seconds before".
             let a = &self.settings.autoclip;
@@ -600,7 +643,8 @@ impl AppView {
                     self.overlay.toast("Luma is recording", format!("{} to save a clip", self.settings.hotkeys.save_clip.label()));
                 }
             }
-        } else if self.recorder.is_recording() {
+        } else if self.recorder.is_recording() && !(want && source.is_none() && self.recorder.session_running().is_some()) {
+            // Not wanted, or the game's window went away (a new one is picked up next time).
             self.recorder.stop();
             self.overlay.send(overlay::Command::Recording(false));
         }
@@ -831,6 +875,14 @@ impl AppView {
                 cx.notify();
             }
             RecorderEvent::Error(e) => {
+                // Capturing the game's window didn't work (some exclusive-full-screen
+                // games): if it fills its screen, record that screen instead (next tick).
+                if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
+                    if self.window_capture_failed != Some(g.pid) {
+                        crate::paths::log(format!("{}: window capture failed ({e}); using its screen if it's full screen", g.name));
+                        self.window_capture_failed = Some(g.pid);
+                    }
+                }
                 self.overlay.toast("Luma", e.clone());
                 self.notify(e, false, cx);
             }
@@ -1021,19 +1073,21 @@ impl AppView {
             .bg(rgb(PANEL_2))
             .text_size(px(13.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(BORDER)))
             .child(dot)
             .child(pill_text)
+            // Just the status: recording starts by itself when a game opens, like Medal.
             .tooltip({
                 let tip = if rec {
-                    format!("{} · {} in memory · click to pause", st.encoder, crate::library::human_size(mem as u64))
+                    format!("{} · {} in memory", st.encoder, crate::library::human_size(mem as u64))
+                } else if self.paused {
+                    format!("Paused with {}. Starts again when a game opens", self.settings.hotkeys.toggle_recording.label())
+                } else if !self.settings.recording.enabled {
+                    "Recording is off in Settings → Recorder".to_string()
                 } else {
-                    "Click to start recording".to_string()
+                    "Recording starts by itself when a game opens".to_string()
                 };
                 move |_, cx| cx.new(|_| Tip(tip.clone())).into()
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.on_action(Action::ToggleRecording, cx)));
+            });
 
         let search = div()
             .flex()

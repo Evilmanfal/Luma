@@ -88,41 +88,73 @@ pub fn audio_track_names(path: &Path) -> Vec<String> {
 /// (like the editor), else the first one. For watching Medal clips without
 /// downloading them first.
 pub fn stream_audio(url: &str, from: f64, stop: &AtomicBool, mut out: impl FnMut(f64, Vec<f32>) -> bool) -> Result<()> {
-    mf::init_thread();
-    let r = reader(Path::new(url), false)?;
-    let streams = audio_streams(&r);
-    if streams.is_empty() {
-        return Ok(());
+    let mut r = AudioReader::open(Path::new(url))?;
+    if from > 0.05 {
+        r.seek(from)?;
     }
-    let names = stream_names(&r, &streams);
-    let pick = names.iter().position(|n| n.eq_ignore_ascii_case("all audio")).unwrap_or(0);
-    let s = streams[pick];
-    unsafe {
-        r.SetStreamSelection(ANY_STREAM, false)?;
-        r.SetStreamSelection(s, true)?;
-        r.SetCurrentMediaType(s, None, &pcm_type()?)?;
-        if from > 0.05 {
-            r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((from * SEC as f64) as i64))?;
-        }
-        while !stop.load(Ordering::Relaxed) {
-            let mut flags = 0u32;
-            let mut ts = 0i64;
-            let mut sample = None;
-            if r.ReadSample(s, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                break;
-            }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
-            }
-            let Some(sample) = sample else { continue };
-            let bytes = mf::sample_bytes(&sample)?;
-            let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4).to_vec();
-            if !out(ts as f64 / SEC as f64, floats) {
-                break;
-            }
+    while !stop.load(Ordering::Relaxed) {
+        let Some((t, s)) = r.next()? else { break };
+        if !out(t, s) {
+            break;
         }
     }
     Ok(())
+}
+
+/// Reads one audio track of a clip (a file or a web address) as 48 kHz
+/// stereo float, piece by piece, and can jump to any time. Picks "All Audio"
+/// when the clip has several tracks (like the editor), else the first.
+pub struct AudioReader {
+    r: IMFSourceReader,
+    stream: u32,
+    /// Which of the clip's audio tracks this is (as `read_audio` numbers them).
+    pub track: usize,
+}
+
+impl AudioReader {
+    pub fn open(path: &Path) -> Result<AudioReader> {
+        mf::init_thread();
+        let r = reader(path, false)?;
+        let streams = audio_streams(&r);
+        if streams.is_empty() {
+            return Err(anyhow!("no sound in this clip"));
+        }
+        let names = stream_names(&r, &streams);
+        let track = names.iter().position(|n| n.eq_ignore_ascii_case("all audio")).unwrap_or(0);
+        let stream = streams[track];
+        unsafe {
+            r.SetStreamSelection(ANY_STREAM, false)?;
+            r.SetStreamSelection(stream, true)?;
+            r.SetCurrentMediaType(stream, None, &pcm_type()?)?;
+        }
+        Ok(AudioReader { r, stream, track })
+    }
+
+    pub fn seek(&mut self, secs: f64) -> Result<()> {
+        unsafe { self.r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((secs.max(0.0) * SEC as f64) as i64))? };
+        Ok(())
+    }
+
+    /// The next piece: (time in seconds, interleaved stereo samples). None at the end.
+    pub fn next(&mut self) -> Result<Option<(f64, Vec<f32>)>> {
+        unsafe {
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample = None;
+                if self.r.ReadSample(self.stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
+                    return Ok(None); // Medal clips can end with an error instead of "end of stream"
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    return Ok(None);
+                }
+                let Some(sample) = sample else { continue };
+                let bytes = mf::sample_bytes(&sample)?;
+                let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4).to_vec();
+                return Ok(Some((ts as f64 / SEC as f64, floats)));
+            }
+        }
+    }
 }
 
 /// Each of `streams`' name, as Media Foundation reports it.

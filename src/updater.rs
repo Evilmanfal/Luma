@@ -175,6 +175,11 @@ pub fn cleanup() {
         for f in FILES {
             let _ = std::fs::remove_file(home.join(format!("{f}.old")));
         }
+        // Up to 0.2.1 the overlay DLL sat next to luma.exe (and an update left
+        // a .old copy). It's inside luma.exe now, so both can go. (If a game
+        // still has the old one loaded, this fails quietly and tries next time.)
+        let _ = std::fs::remove_file(home.join("luma_hook.dll.old"));
+        let _ = std::fs::remove_file(home.join("luma_hook.dll"));
     }
     if let Ok(list) = std::fs::read_dir(update_root()) {
         for e in list.flatten() {
