@@ -1,0 +1,234 @@
+//! Automatic updates from Luma's GitHub releases.
+//!
+//! - `check()` looks for a release newer than this build (pre-releases count).
+//! - `download()` fetches its `luma.exe` / `luma_hook.dll` into
+//!   `%LOCALAPPDATA%\Luma\update\<version>` and checks each file's Ed25519
+//!   signature (`<file>.sig`) against the public key below. Only releases
+//!   signed with Luma's private key (kept on the developer's PC, never in the
+//!   repo) are accepted, so a swapped or tampered file is refused.
+//! - `apply()` swaps the files in next to the running exe (a running exe or
+//!   DLL can be renamed, so the old ones become `*.old` and are deleted on the
+//!   next start) and starts the new Luma.
+//!
+//! Nothing restarts on its own while you play: a ready update waits for the
+//! "Restart to update" button or the next time Luma starts.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+/// Where releases are published.
+pub const REPO: &str = "Evilmanfal/Luma";
+
+/// The files an update replaces (each comes with `<name>.sig`).
+const FILES: &[&str] = &["luma.exe", "luma_hook.dll"];
+
+/// Luma's release-signing public key (Ed25519). The matching private key
+/// signs each release with `luma --sign-release`.
+const PUBLIC_KEY: [u8; 32] = include!("release_key.pub.in");
+
+pub fn current() -> (u32, u32, u32) {
+    parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
+}
+
+/// "v0.2.1" / "0.2.1" → (0, 2, 1).
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let core = s.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+pub fn version_string(v: (u32, u32, u32)) -> String {
+    format!("{}.{}.{}", v.0, v.1, v.2)
+}
+
+/// A newer release, and where to download each file and its signature.
+#[derive(Clone, Debug)]
+pub struct Available {
+    pub version: (u32, u32, u32),
+    pub notes: String,
+    /// (file name, file URL, signature URL)
+    files: Vec<(String, String, String)>,
+}
+
+fn http(timeout: Option<Duration>) -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder().user_agent(concat!("Luma/", env!("CARGO_PKG_VERSION"), " (updater)")).timeout(timeout).build()?)
+}
+
+/// The newest release that's newer than this build, if any.
+pub fn check() -> Result<Option<Available>> {
+    let v: Value = http(Some(Duration::from_secs(20)))?
+        .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .context("couldn't reach GitHub")?
+        .error_for_status()?
+        .json()?;
+    let mut best: Option<Available> = None;
+    for r in v.as_array().into_iter().flatten() {
+        if r["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(ver) = r["tag_name"].as_str().and_then(parse_version) else { continue };
+        if ver <= current() || best.as_ref().map(|b| ver <= b.version).unwrap_or(false) {
+            continue;
+        }
+        let assets = r["assets"].as_array().cloned().unwrap_or_default();
+        let url_of = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| a["browser_download_url"].as_str()).map(String::from);
+        // Only releases that carry every file and its signature (older releases had none).
+        let files: Option<Vec<_>> = FILES.iter().map(|f| Some((f.to_string(), url_of(f)?, url_of(&format!("{f}.sig"))?))).collect();
+        let Some(files) = files else { continue };
+        best = Some(Available { version: ver, notes: r["body"].as_str().unwrap_or("").to_string(), files });
+    }
+    Ok(best)
+}
+
+fn update_root() -> PathBuf {
+    crate::paths::data_dir().join("update")
+}
+
+fn stage_dir(v: (u32, u32, u32)) -> PathBuf {
+    update_root().join(version_string(v))
+}
+
+/// Downloads and checks an update; `progress` goes 0..=1000. Returns the
+/// folder it's ready in.
+pub fn download(av: &Available, progress: &AtomicU32) -> Result<PathBuf> {
+    let dir = stage_dir(av.version);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let client = http(Some(Duration::from_secs(900)))?;
+    let n = av.files.len() as u32;
+    for (i, (name, url, sig_url)) in av.files.iter().enumerate() {
+        let bytes = client.get(url).send()?.error_for_status()?.bytes()?.to_vec();
+        let sig = client.get(sig_url).send()?.error_for_status()?.bytes()?.to_vec();
+        verify(&bytes, &sig).with_context(|| format!("{name} isn't signed by Luma; not installing it"))?;
+        std::fs::write(dir.join(name), &bytes)?;
+        progress.store((i as u32 + 1) * 1000 / n, Ordering::Relaxed);
+    }
+    // Written last: the folder is only used once everything in it checked out.
+    std::fs::write(dir.join("ready"), version_string(av.version))?;
+    Ok(dir)
+}
+
+fn verify(data: &[u8], sig: &[u8]) -> Result<()> {
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    UnparsedPublicKey::new(&ED25519, &PUBLIC_KEY).verify(data, sig).map_err(|_| anyhow!("bad signature"))
+}
+
+/// A downloaded, checked update newer than this build, if one is waiting.
+pub fn staged() -> Option<((u32, u32, u32), PathBuf)> {
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
+    for e in std::fs::read_dir(update_root()).ok()?.flatten() {
+        let dir = e.path();
+        let Some(v) = std::fs::read_to_string(dir.join("ready")).ok().and_then(|s| parse_version(&s)) else { continue };
+        if v > current() && best.as_ref().map(|b| v > b.0).unwrap_or(true) && FILES.iter().all(|f| dir.join(f).exists()) {
+            best = Some((v, dir));
+        }
+    }
+    best
+}
+
+/// Puts the update's files in place of the running ones and starts the new
+/// Luma with `args`. The caller then quits.
+pub fn apply(dir: &Path, args: &[String]) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let home = exe.parent().ok_or_else(|| anyhow!("no exe folder"))?.to_path_buf();
+    if !FILES.iter().all(|f| dir.join(f).exists()) {
+        bail!("the update is incomplete");
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for f in FILES {
+        let target = home.join(f);
+        let old = home.join(format!("{f}.old"));
+        let _ = std::fs::remove_file(&old);
+        if target.exists() {
+            std::fs::rename(&target, &old).with_context(|| format!("couldn't move the old {f} aside"))?;
+            moved.push((old.clone(), target.clone()));
+        }
+        if let Err(e) = std::fs::copy(dir.join(f), &target) {
+            // Put everything back as it was.
+            for (old, target) in moved.iter().rev() {
+                let _ = std::fs::remove_file(target);
+                let _ = std::fs::rename(old, target);
+            }
+            return Err(anyhow::Error::from(e).context(format!("couldn't install the new {f}")));
+        }
+    }
+    let _ = std::fs::remove_dir_all(update_root());
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args.iter().filter(|a| *a != "--updated")).arg("--updated");
+    cmd.spawn().context("couldn't start the new Luma")?;
+    crate::paths::log(format!("updated to {}", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    Ok(())
+}
+
+/// After an update: removes the old files it left behind, and stale downloads.
+pub fn cleanup() {
+    if let Some(home) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        for f in FILES {
+            let _ = std::fs::remove_file(home.join(format!("{f}.old")));
+        }
+    }
+    if let Ok(list) = std::fs::read_dir(update_root()) {
+        for e in list.flatten() {
+            let stale = std::fs::read_to_string(e.path().join("ready")).ok().and_then(|s| parse_version(&s)).map(|v| v <= current()).unwrap_or(true);
+            if stale {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+// ---- release signing (for publishing; not used by the app itself) ----
+
+/// `luma --new-release-key <key file>`: makes the signing key (once) and
+/// prints the public key to build into Luma.
+pub fn new_key(path: &Path) -> Result<String> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    if path.exists() {
+        bail!("{} already exists; not replacing a signing key", path.display());
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("couldn't make a key"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, pkcs8.as_ref())?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| anyhow!("bad key"))?;
+    Ok(pair.public_key().as_ref().iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", "))
+}
+
+/// `luma --sign-release <key file> <files…>`: writes `<file>.sig` next to each.
+pub fn sign_files(key: &Path, files: &[PathBuf]) -> Result<()> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(key)?).map_err(|_| anyhow!("bad key file"))?;
+    if pair.public_key().as_ref() != PUBLIC_KEY {
+        bail!("this key doesn't match the public key built into Luma");
+    }
+    for f in files {
+        let data = std::fs::read(f)?;
+        let sig = pair.sign(&data);
+        verify(&data, sig.as_ref())?;
+        std::fs::write(f.with_file_name(format!("{}.sig", f.file_name().unwrap_or_default().to_string_lossy())), sig.as_ref())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("v0.2.1"), Some((0, 2, 1)));
+        assert_eq!(parse_version("0.3"), Some((0, 3, 0)));
+        assert_eq!(parse_version("v1.0.0-beta"), Some((1, 0, 0)));
+        assert_eq!(parse_version("latest"), None);
+        assert!((0, 2, 10) > (0, 2, 9));
+    }
+}

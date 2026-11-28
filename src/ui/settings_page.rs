@@ -708,7 +708,24 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             inj = inj.child(muted(n.clone()));
         }
     }
-    page("Overlay", "").child(g).child(inj).into_any_element()
+    let mut kbm = group("Keyboard & mouse overlay").child(switch(
+        "ov-kbm",
+        "Show my keys and clicks in clips",
+        "Draws the keys and mouse buttons you press into your recordings, like Medal. Safe with anti-cheat",
+        ov.input_overlay,
+        cx,
+        |t| t.settings.overlay.input_overlay = !t.settings.overlay.input_overlay,
+    ));
+    if ov.input_overlay {
+        kbm = kbm.child(setting_row("Position", "Corner of the video").child(choices(
+            "kbm-corner",
+            crate::overlay::corner_index(&ov.input_corner),
+            &[("Top left", 0), ("Top right", 1), ("Bottom left", 2), ("Bottom right", 3)],
+            cx,
+            |t, v| t.settings.overlay.input_corner = ["top-left", "top-right", "bottom-left", "bottom-right"][v as usize].into(),
+        )));
+    }
+    page("Overlay", "").child(g).child(kbm).child(inj).into_any_element()
 }
 
 fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -775,21 +792,21 @@ fn uploads(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("Uploads & privacy", if this.medal.signed_in() { "" } else { "Sign in on the Medal page to upload." })
         .child(
             group("")
-                .child(setting_row("Upload automatically", "").child(choices(
+                .child(setting_row("Make a Medal share link", "Uploads the clip to Medal so it has a medal.tv link you can send. Goes slower while you're in a game").child(choices(
                     "autoup",
                     u.auto_upload,
-                    &[("Off", AutoUpload::Off), ("All clips", AutoUpload::All), ("Auto-clips only", AutoUpload::AutoClipsOnly)],
+                    &[("Only when I ask", AutoUpload::Off), ("For every clip", AutoUpload::All), ("For auto-clips", AutoUpload::AutoClipsOnly)],
                     cx,
                     |t, v| t.settings.upload.auto_upload = v,
                 )))
-                .child(setting_row("Default privacy", "Who can see clips you upload").child(choices(
+                .child(setting_row("New links are", "Link only: just people you send it to can watch. You can post any clip to your profile later").child(choices(
                     "priv",
                     match u.privacy.as_str() {
                         "public" => "public",
                         "private" => "private",
                         _ => "unlisted",
                     },
-                    &[("Public", "public"), ("Unlisted", "unlisted"), ("Private", "private")],
+                    &[("Link only", "unlisted"), ("On my profile", "public"), ("Private", "private")],
                     cx,
                     |t, v| t.settings.upload.privacy = v.to_string(),
                 )))
@@ -805,7 +822,7 @@ fn uploads(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     cx,
                     |t, v| t.settings.upload.comments = v.to_string(),
                 )))
-                .child(switch("copylink", "Copy link after uploading", "", u.auto_copy_links, cx, |t| t.settings.upload.auto_copy_links = !t.settings.upload.auto_copy_links)),
+                .child(switch("copylink", "Copy the share link when it's ready", "", u.auto_copy_links, cx, |t| t.settings.upload.auto_copy_links = !t.settings.upload.auto_copy_links)),
         )
         .child(
             group("Account privacy").child(muted("Profile privacy, blocked users and sessions are managed on medal.tv.")).child(
@@ -836,7 +853,7 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     .child(danger("acct-out", "Sign out").on_click(cx.listener(|this, _, _, cx| {
                         let client = this.medal.client.clone();
                         std::thread::spawn(move || {
-                            let mut c = client.lock().clone();
+                            let mut c = crate::medal::Client::snapshot(&client);
                             c.logout();
                             client.lock().session = None;
                         });
@@ -910,7 +927,36 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                     |t| t.settings.app.run_as_admin = !t.settings.app.run_as_admin,
                 )),
         )
+        .child(updates_group(this, cx))
         .into_any_element()
+}
+
+/// Luma's own updates: automatic or not, the version, and check / restart.
+fn updates_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    use super::UpdateState;
+    let on = this.settings.app.auto_update;
+    let ver = |v: (u32, u32, u32)| crate::updater::version_string(v);
+    let status = match &this.update {
+        UpdateState::Idle => String::new(),
+        UpdateState::Checking => "Checking…".into(),
+        UpdateState::UpToDate => "You have the newest version".into(),
+        UpdateState::Downloading(v, p) => format!("Downloading {}… {}%", ver(*v), p.load(std::sync::atomic::Ordering::Relaxed) / 10),
+        UpdateState::Ready(v) => format!("Luma {} is downloaded and checked: restart to install it", ver(*v)),
+        UpdateState::Failed(e) => format!("Last check failed: {e}"),
+    };
+    let ready = matches!(this.update, UpdateState::Ready(_));
+    let label = format!("Luma {}", env!("CARGO_PKG_VERSION"));
+    group("Updates")
+        .child(switch("autoupdate", "Update automatically", "Download new versions of Luma from GitHub. They're checked against Luma's signature and installed when Luma restarts, never in the middle of a game", on, cx, |t| {
+            t.settings.app.auto_update = !t.settings.app.auto_update
+        }))
+        .child(
+            setting_row(label, &status).child(if ready {
+                primary("upd-restart", "Restart to update").on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)))
+            } else {
+                button("upd-check", "Check for updates").on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx)))
+            }),
+        )
 }
 
 fn voice(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {

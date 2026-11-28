@@ -42,6 +42,18 @@ pub enum Page {
 }
 
 /// An upload to Medal in progress (or finished).
+/// Where Luma's own update stands.
+#[derive(Clone)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading((u32, u32, u32), Arc<AtomicU32>),
+    /// Downloaded and checked; installs on restart.
+    Ready((u32, u32, u32)),
+    Failed(String),
+}
+
 pub struct Upload {
     pub path: PathBuf,
     pub progress: Arc<AtomicU32>,
@@ -83,6 +95,8 @@ pub struct AppView {
     pub vol_bounds: [std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 2],
     /// The Clips page's scroll position, slider and middle-mouse autoscroll.
     pub scroll: scroller::Scroller,
+    /// Luma's own updates (from GitHub releases).
+    pub update: UpdateState,
     /// The clip shown big on the Clips page.
     pub selected: Option<PathBuf>,
     /// The "…" menu under the big clip is open.
@@ -183,6 +197,7 @@ impl AppView {
             vol_drag: None,
             vol_bounds: Default::default(),
             scroll: Default::default(),
+            update: UpdateState::Idle,
             selected: None,
             more_open: false,
             context_menu: None,
@@ -206,6 +221,26 @@ impl AppView {
             ticks: 0,
         };
         this.setup_tray(cx);
+        // Updates: one may already be downloaded; otherwise look soon after
+        // starting, then every 6 hours.
+        if let Some((v, _)) = crate::updater::staged() {
+            this.update = UpdateState::Ready(v);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            loop {
+                let go_on = this.update(cx, |this, cx| {
+                    if this.settings.app.auto_update {
+                        this.check_for_update(false, cx);
+                    }
+                });
+                if go_on.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
+            }
+        })
+        .detach();
         this.sync_medal_clips(cx);
         this.push_to_medal(cx);
         this.apply_system_settings();
@@ -295,9 +330,72 @@ impl AppView {
         }
     }
 
+    /// Looks for a newer Luma on GitHub and downloads it (it installs on
+    /// restart). `manual`: asked from Settings, so say when there's nothing new.
+    pub fn check_for_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Ready(_)) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        spawn_job(cx, crate::updater::check, move |this, r, cx| match r {
+            Ok(None) => {
+                this.update = UpdateState::UpToDate;
+                if manual {
+                    this.notify("Luma is up to date", true, cx);
+                }
+            }
+            Ok(Some(av)) => {
+                let progress = Arc::new(AtomicU32::new(0));
+                this.update = UpdateState::Downloading(av.version, progress.clone());
+                let v = av.version;
+                spawn_job(cx, move || crate::updater::download(&av, &progress), move |this, r, cx| match r {
+                    Ok(_) => {
+                        this.update = UpdateState::Ready(v);
+                        this.notify(format!("Luma {} is ready: restart to update", crate::updater::version_string(v)), true, cx);
+                    }
+                    Err(e) => {
+                        crate::paths::log(format!("update download failed: {e:#}"));
+                        this.update = UpdateState::Failed(format!("{e:#}"));
+                        if manual {
+                            this.notify(format!("Update failed: {e:#}"), false, cx);
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                this.update = UpdateState::Failed(format!("{e:#}"));
+                if manual {
+                    this.notify(format!("Couldn't check for updates: {e:#}"), false, cx);
+                }
+            }
+        });
+    }
+
+    /// Installs the downloaded update and starts the new Luma.
+    pub fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let Some((_, dir)) = crate::updater::staged() else {
+            self.update = UpdateState::Idle;
+            self.notify("The update isn't there any more; checking again", false, cx);
+            self.check_for_update(true, cx);
+            return;
+        };
+        self.recorder.stop();
+        match crate::updater::apply(&dir, &[]) {
+            Ok(()) => cx.quit(),
+            Err(e) => self.notify(format!("Couldn't install the update: {e:#}"), false, cx),
+        }
+    }
+
     /// Hides into the tray instead of closing, if that's on.
     pub fn on_close(&mut self) -> bool {
         if !self.settings.app.quit_on_close && self.tray.is_some() {
+            // Going to the tray: stop the clip in the editor, it can't be seen.
+            if let Some(ed) = self.editor.as_mut() {
+                if ed.playing {
+                    ed.pause();
+                }
+            }
             if let Some(h) = self.hwnd {
                 crate::tray::hide_window(h);
                 return false;
@@ -331,6 +429,8 @@ impl AppView {
     }
 
     fn apply_system_settings(&self) {
+        // The keyboard & mouse overlay in recordings (picked up live by the video thread).
+        self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
         let a = &self.settings.app;
         crate::system::set_autostart(a.launch_automatically, a.start_minimized);
         if a.disable_game_mode {
@@ -444,6 +544,8 @@ impl AppView {
         self.ticks += 1;
         let custom: Vec<(String, String)> = self.settings.custom_games.clone();
         let game = games::detect(&custom);
+        // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
+        crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
         if changed {
             // New game (or the game closed): restart its event source.
@@ -745,13 +847,25 @@ impl AppView {
         self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false });
         let client = self.medal.client.clone();
         let privacy = self.settings.upload.privacy.clone();
+        let public = privacy == "public";
         let copy_link = self.settings.upload.auto_copy_links;
         let comments = self.settings.upload.comments.clone();
         spawn_job(
             cx,
             move || {
-                let c = client.lock().clone();
-                c.upload(&clip.path, &clip.display_title(), &clip.game, &privacy, &comments, progress)
+                let c = crate::medal::Client::snapshot(&client);
+                let thumb = crate::media::thumb_path(&clip.path);
+                let req = crate::medal::UploadClip {
+                    path: clip.path.clone(),
+                    title: clip.display_title(),
+                    category_id: crate::medal_local::category_id(&clip.game).unwrap_or_default(),
+                    duration: clip.duration,
+                    privacy,
+                    comments,
+                    auto: !matches!(clip.trigger.as_str(), "hotkey" | "bookmark" | "voice" | ""),
+                    thumbnail: thumb.exists().then_some(thumb),
+                };
+                c.upload(&req, progress)
             },
             move |this, r: anyhow::Result<medal::Content>, cx| {
                 if let Some(u) = this.uploads.iter_mut().find(|u| u.path == path && !u.done) {
@@ -766,19 +880,45 @@ impl AppView {
                         if let Some(c) = this.library.get_mut(&path) {
                             c.medal_id = Some(content.id.clone());
                             c.medal_url = Some(content.url.clone());
+                            c.medal_public = public;
                         }
                         this.library.save();
+                        let what = if public { "Posted to your Medal profile" } else { "Medal share link ready" };
                         if copy_link {
                             crate::win::copy_text_to_clipboard(&content.url);
-                            this.notify("Uploaded to Medal — link copied", true, cx);
+                            this.notify(format!("{what} — link copied"), true, cx);
+                            this.overlay.toast("Share link copied", content.url.clone());
                         } else {
-                            this.notify("Uploaded to Medal", true, cx);
+                            this.notify(what, true, cx);
                         }
                     }
                     Err(e) => this.notify(format!("Upload failed: {e:#}"), false, cx),
                 }
             },
         );
+    }
+
+    /// Puts an uploaded clip on your Medal profile, or takes it off (it keeps
+    /// its share link either way), like Medal's "Show on profile".
+    pub fn set_on_profile(&mut self, path: PathBuf, on: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.medal_id.clone()) else { return };
+        // Show it straight away; put it back if Medal says no.
+        if let Some(c) = self.library.get_mut(&path) {
+            c.medal_public = on;
+        }
+        self.library.save();
+        let client = self.medal.client.clone();
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).set_on_profile(&id, on), move |this, r, cx| match r {
+            Ok(()) => this.notify(if on { "Posted to your Medal profile" } else { "Taken off your profile (the link still works)" }, true, cx),
+            Err(e) => {
+                if let Some(c) = this.library.get_mut(&path) {
+                    c.medal_public = !on;
+                }
+                this.library.save();
+                this.notify(format!("Couldn't change it on Medal: {e:#}"), false, cx);
+            }
+        });
+        cx.notify();
     }
 
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -792,6 +932,23 @@ impl AppView {
             self.page = Page::Editor;
             cx.notify();
         }
+    }
+
+    /// Plays a clip someone posted on Medal in the player, streamed from
+    /// Medal (nothing downloaded), without the editing tools.
+    pub fn open_watch(&mut self, c: crate::medal::Content, cx: &mut Context<Self>) {
+        let clip = crate::library::Clip {
+            path: PathBuf::from(&c.id),
+            title: if c.title.is_empty() { "Untitled".into() } else { c.title.clone() },
+            game: c.game.clone(),
+            duration: c.duration,
+            ..Default::default()
+        };
+        let mut ed = editor::Editor::open_stream(clip, c.video_url.clone(), c.duration, cx);
+        ed.watch = Some(editor::Watch { author: c.author.clone(), author_id: c.author_id.clone(), views: c.views, url: c.url.clone() });
+        self.editor = Some(ed);
+        self.page = Page::Editor;
+        cx.notify();
     }
 
     pub fn upload_state(&self, path: &std::path::Path) -> Option<&Upload> {
@@ -941,11 +1098,38 @@ impl AppView {
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
-                    .when(self.editor.is_some(), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
+                    .when(self.editor.is_some(), |d| {
+                        let label = if self.editor.as_ref().map(|e| e.watch.is_some()).unwrap_or(false) { "Player" } else { "Editor" };
+                        d.child(tab("nav-editor", label, Page::Editor, self.page == Page::Editor, None))
+                    })
                     .child(tab("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
                     .child(tab("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None)),
             )
             .child(div().flex_1())
+            // A downloaded update: one click installs it and restarts Luma.
+            .when_some(if let UpdateState::Ready(v) = &self.update { Some(*v) } else { None }, |d, v| {
+                d.child(
+                    div()
+                        .id("update-ready")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(36.))
+                        .px(px(12.))
+                        .rounded(px(10.))
+                        .bg(rgba(0xff5a3c26))
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xff5a3c40)))
+                        .child(icons::icon("refresh", 15., rgb(ACCENT)))
+                        .child(format!("Restart to update ({})", crate::updater::version_string(v)))
+                        .tooltip(|_, cx| cx.new(|_| Tip("Installs the new Luma and opens it again".into())).into())
+                        .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),
+                )
+            })
             .child(search)
             .child(
                 div()
@@ -993,6 +1177,14 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Left the editor (another tab, a link to the Medal page...): stop the clip.
+        if self.page != Page::Editor {
+            if let Some(ed) = self.editor.as_mut() {
+                if ed.playing {
+                    ed.pause();
+                }
+            }
+        }
         let body = match self.page {
             Page::Clips => {
                 let t0 = std::time::Instant::now();
@@ -1080,8 +1272,10 @@ impl Render for AppView {
                         cx.notify();
                     }
                     "escape" => {
-                        // Back to the clips (the editor stays open in its tab).
-                        this.page = Page::Clips;
+                        // Back to the clips (the editor stays open in its tab),
+                        // or to the Medal tab when watching someone's clip.
+                        let watching = this.editor.as_ref().map(|e| e.watch.is_some()).unwrap_or(false);
+                        this.page = if watching { Page::Medal } else { Page::Clips };
                         if let Some(ed) = this.editor.as_mut() {
                             ed.pause();
                         }

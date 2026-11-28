@@ -114,6 +114,13 @@ impl Client {
         self.session.is_some()
     }
 
+    /// A copy of the shared client to make requests with. The lock is let go
+    /// right away; `shared.lock().clone().request()` would instead hold it for
+    /// the whole request (and freeze anything else waiting for it).
+    pub fn snapshot(shared: &parking_lot::Mutex<Client>) -> Client {
+        shared.lock().clone()
+    }
+
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{BASE}/{}", path.trim_start_matches('/')) };
         let mut r = self.http.request(method, url).header("content-type", "application/json").header("X-Medal-Client-ID", &self.device_id);
@@ -258,9 +265,19 @@ impl Client {
     /// The signed-in user's uploaded clips, newest first.
     pub fn my_clips(&self, limit: u32, offset: u32) -> Result<Vec<Content>> {
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
-        let v = self.get(&format!("content?userId={id}&limit={limit}&offset={offset}&sortDirection=DESC"))?;
+        self.user_clips(&id, limit, offset)
+    }
+
+    /// Anyone's posted clips (what their profile shows), newest first.
+    pub fn user_clips(&self, user_id: &str, limit: u32, offset: u32) -> Result<Vec<Content>> {
+        let v = self.get(&format!("content?userId={user_id}&limit={limit}&offset={offset}&sortDirection=DESC"))?;
         Ok(list(&v).iter().map(Content::from).collect())
     }
+
+    pub fn my_id(&self) -> Option<String> {
+        self.session.as_ref().map(|s| s.user_id.clone())
+    }
+
 
     /// Clips from people the user follows ("Following" feed). Medal groups
     /// them per person: each item has the person and their recent clips.
@@ -313,7 +330,16 @@ impl Client {
     }
 
     pub fn mark_notifications_read(&self) -> Result<()> {
-        self.send(self.req(reqwest::Method::PATCH, "notifications/all").body(json!({"state": "read"}).to_string()))?;
+        self.mark_notifications(None, "read")
+    }
+
+    /// Sets notifications' state the way Medal's app does: `PATCH
+    /// notifications?notificationIds=<ids or "all">` with `{state}`. Medal
+    /// uses "read" (marked as read) and "clicked" (opened).
+    pub fn mark_notifications(&self, ids: Option<&[String]>, state: &str) -> Result<()> {
+        let which = ids.map(|i| i.join(",")).unwrap_or_else(|| "all".into());
+        let path = format!("notifications?notificationIds={}", which.replace(',', "%2C"));
+        self.send(self.req(reqwest::Method::PATCH, &path).body(json!({ "state": state }).to_string()))?;
         Ok(())
     }
 
@@ -365,63 +391,187 @@ impl Client {
         Ok(())
     }
 
+    /// Shows a clip on your Medal profile (public) or keeps it link-only
+    /// (unlisted), like Medal's "Show on profile" / "Hide from profile".
+    pub fn set_on_profile(&self, content_id: &str, on: bool) -> Result<()> {
+        self.post(&format!("content/{content_id}"), json!({ "privacy": if on { 0 } else { 1 } }))?;
+        Ok(())
+    }
+
     // ---- uploading ----
 
-    /// Uploads a clip. Flow seen in Medal's app: create the content entry,
-    /// ask `POST uploads/<kind>?contentId=` for a signed Google Cloud Storage
-    /// URL, PUT the file there, then publish. NOT YET VERIFIED against live
-    /// traffic; errors are reported as they come.
-    pub fn upload(&self, path: &std::path::Path, title: &str, game: &str, privacy: &str, comments: &str, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
+    /// Uploads a clip the way Medal's own app does:
+    /// 1. `POST users/@me/content` creates the clip (kept in the library at first);
+    /// 2. `POST content/:id` sets how it was published and who can comment;
+    /// 3. `POST uploads/content?contentId=` gives a Google Cloud Storage
+    ///    address, a resumable session is started there and the file is PUT;
+    /// 4. `POST content/:id` sets the real privacy (unlisted = a share link
+    ///    only, public = on your profile) and the clip's length;
+    /// 5. the thumbnail goes up the same way (`uploads/contentThumbnail`).
+    pub fn upload(&self, u: &UploadClip, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
         use std::sync::atomic::Ordering;
-        let size = std::fs::metadata(path)?.len();
+        let size = std::fs::metadata(&u.path)?.len();
+        let local = u.path.to_string_lossy().to_string();
         let created = self.post(
-            "content",
+            "users/@me/content",
             json!({
-                "contentTitle": title,
-                "privacy": privacy_code(privacy),
-                "commentPermissions": comments,
-                "categoryName": game,
+                "categoryId": if u.category_id.is_empty() { "3_6Tqqmcd" } else { u.category_id.as_str() },
+                "videoLengthSeconds": u.duration,
+                "localContentUrl": local,
+                "contentTitle": if u.title.is_empty() { "Untitled" } else { u.title.as_str() },
                 "contentType": 15,
-                "fileSize": size,
-                "source": "desktop",
+                "clientId": self.device_id,
+                "tags": [],
+                "userTags": [],
+                "userSaved": 0,
+                "risk": 0,
+                "metadata": { "triggerType": if u.auto { "Auto" } else { "Keyboard" } },
+                "privacy": 3, // saved to library until the file is up
             }),
         )?;
         let id = created["contentId"].as_str().map(String::from).or_else(|| created["contentId"].as_i64().map(|n| n.to_string())).ok_or_else(|| anyhow!("Medal didn't create the clip"))?;
+        progress.store(30, Ordering::Relaxed);
+        let _ = self.post(&format!("content/{id}"), json!({ "publishType": if u.auto { "auto" } else { "manual" }, "commentPermission": u.comments }));
+
+        // The video: a resumable Google Cloud Storage upload, sent in one go.
+        let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" }))?;
+        let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("Medal gave no upload address"))?;
+        let gcs = reqwest::blocking::Client::builder().timeout(None).build()?;
+        let start = gcs.post(signed).header("content-length", "0").header("content-type", "video/mp4").header("x-goog-resumable", "start").send().context("couldn't start the upload")?;
+        let session = start.headers().get("location").and_then(|v| v.to_str().ok()).map(String::from).ok_or_else(|| anyhow!("the upload didn't start ({})", start.status()))?;
         progress.store(50, Ordering::Relaxed);
-        let res = self.post(
-            &format!("uploads/video?contentId={id}"),
-            json!({"resumable": false, "contentLength": size, "contentType": "video/mp4"}),
-        )?;
-        let url = res["signedUrl"].as_str().ok_or_else(|| anyhow!("no upload URL from Medal"))?;
-        let file = std::fs::File::open(path)?;
-        let body = reqwest::blocking::Body::sized(ProgressReader { inner: file, done: 0, total: size, progress: progress.clone() }, size);
-        let up = reqwest::blocking::Client::builder().timeout(None).build()?.put(url).header("content-type", "video/mp4").body(body).send()?;
+        let file = std::fs::File::open(&u.path)?;
+        let body = reqwest::blocking::Body::sized(ProgressReader { inner: file, done: 0, total: size, progress: progress.clone(), window: std::time::Instant::now(), window_bytes: 0 }, size);
+        let up = gcs.put(&session).header("content-length", size.to_string()).header("content-type", "video/mp4").body(body).send().context("the upload stopped")?;
         if !up.status().is_success() {
-            bail!("upload failed ({})", up.status());
+            bail!("the upload failed ({})", up.status());
         }
-        progress.store(990, Ordering::Relaxed);
-        let _ = self.post("content/batchUpload", json!({"contentIds": [id]}));
-        let _ = self.post(&format!("content/{id}"), json!({"commentPermissions": comments}));
-        let v = self.get(&format!("content/{id}")).unwrap_or(json!({"contentId": id}));
+        progress.store(980, Ordering::Relaxed);
+
+        // Now it's up: its real privacy and details.
+        self.post(&format!("content/{id}"), json!({ "privacy": privacy_code(&u.privacy), "localContentUrl": local, "videoLengthSeconds": u.duration }))?;
+        if let Some(thumb) = u.thumbnail.as_ref().filter(|t| t.exists()) {
+            if let Err(e) = self.upload_thumbnail(&id, thumb) {
+                crate::paths::log(format!("thumbnail upload failed: {e:#}"));
+            }
+        }
+        let v = self.get(&format!("content/{id}")).unwrap_or(json!({ "contentId": id }));
         progress.store(1000, Ordering::Relaxed);
         Ok(Content::from(&v))
     }
+
+    /// The clip's picture: a simple (non-resumable) upload checked with CRC32C, like Medal's.
+    fn upload_thumbnail(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        let crc = base64_4(crc32c(&bytes).to_be_bytes());
+        let res = self.post(&format!("uploads/contentThumbnail?contentId={id}"), json!({ "resumable": false, "contentLength": bytes.len(), "contentType": "image/jpeg", "crc32c": crc }))?;
+        let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("no thumbnail upload address"))?;
+        let up = reqwest::blocking::Client::new()
+            .put(signed)
+            .header("content-type", "image/jpeg")
+            .header("content-length", bytes.len().to_string())
+            .header("x-goog-hash", format!("crc32c={crc}"))
+            .body(bytes)
+            .send()?;
+        if !up.status().is_success() {
+            bail!("thumbnail upload failed ({})", up.status());
+        }
+        Ok(())
+    }
 }
+
+/// What to upload.
+#[derive(Clone, Debug, Default)]
+pub struct UploadClip {
+    pub path: std::path::PathBuf,
+    pub title: String,
+    /// Medal's id for the game ("fW3AZxHf_c" is Valorant); empty = Medal's catch-all.
+    pub category_id: String,
+    pub duration: f64,
+    /// "public" (on your profile), "unlisted" (share link only) or "private".
+    pub privacy: String,
+    pub comments: String,
+    /// Saved by auto-clipping rather than the hotkey.
+    pub auto: bool,
+    pub thumbnail: Option<std::path::PathBuf>,
+}
+
+/// Upload speed limit in bytes per second (0 = none). Set lower while a game
+/// is being played, so uploads don't eat the game's bandwidth (Medal does the same).
+pub static UPLOAD_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct ProgressReader {
     inner: std::fs::File,
     done: u64,
     total: u64,
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    window: std::time::Instant,
+    window_bytes: u64,
 }
 
 impl std::io::Read for ProgressReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        // Keep to the speed limit (checked every chunk, so it can change mid-upload).
+        let rate = UPLOAD_RATE.load(std::sync::atomic::Ordering::Relaxed);
+        if rate > 0 {
+            let allowed = self.window.elapsed().as_secs_f64() * rate as f64;
+            if self.window_bytes as f64 > allowed {
+                std::thread::sleep(Duration::from_secs_f64(((self.window_bytes as f64 - allowed) / rate as f64).min(1.0)));
+            }
+            if self.window.elapsed() > Duration::from_secs(5) {
+                self.window = std::time::Instant::now();
+                self.window_bytes = 0;
+            }
+        }
+        let len = buf.len().min(256 * 1024);
+        let n = self.inner.read(&mut buf[..len])?;
         self.done += n as u64;
+        self.window_bytes += n as u64;
         let p = 50 + (self.done as f64 / self.total.max(1) as f64 * 930.0) as u32;
         self.progress.store(p, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
+    }
+}
+
+/// CRC-32C (Castagnoli), which Google Cloud Storage checks uploads with.
+fn crc32c(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0x82F6_3B78 ^ (c >> 1) } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    });
+    let mut crc = !0u32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Base64 of four bytes (how the checksum is sent).
+fn base64_4(b: [u8; 4]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let n = u32::from_be_bytes(b);
+    let c = |shift: u32| A[((n >> shift) & 63) as usize] as char;
+    // 32 bits → 6 characters plus "==" (the last one holds the final 2 bits).
+    let last = A[((b[3] as u32 & 0x03) << 4) as usize] as char;
+    format!("{}{}{}{}{}{}==", c(26), c(20), c(14), c(8), c(2), last)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crc32c_and_base64() {
+        // The standard check value for "123456789".
+        assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
+        // Base64 of bytes E3 06 92 83.
+        assert_eq!(super::base64_4([0xE3, 0x06, 0x92, 0x83]), "4waSgw==");
     }
 }
 
@@ -471,6 +621,10 @@ pub struct User {
     pub followers: i64,
     pub following: i64,
     pub clips: i64,
+    /// You follow them.
+    pub is_following: bool,
+    /// Their profile's short bio.
+    pub slogan: String,
 }
 
 impl From<&Value> for User {
@@ -484,6 +638,8 @@ impl From<&Value> for User {
             followers: n(v, &["followers", "followerCount"]),
             following: n(v, &["following", "followingCount"]),
             clips: n(v, &["contentCount", "clipCount"]),
+            is_following: v["isFollowing"].as_bool().unwrap_or(false),
+            slogan: s(v, &["slogan"]),
         }
     }
 }
@@ -616,7 +772,11 @@ impl From<&Value> for Notification {
             avatar: s(user, &["thumbnail", "avatar"]),
             image: s(v, &["imageUrl"]),
             follow,
-            read: v["state"].as_str() == Some("read") || v["read"].as_bool() == Some(true),
+            // Medal's states: "unread", "read", "clicked" (opened). Only "unread" is unread.
+            read: match v["state"].as_str() {
+                Some(st) => st != "unread",
+                None => v["read"].as_bool() == Some(true),
+            },
             created: n(v, &["created", "createdAt"]) / 1000,
         }
     }

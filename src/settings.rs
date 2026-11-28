@@ -368,11 +368,34 @@ pub struct Overlay {
     pub corner: String,
     /// Show a "Recording" notice when the buffer starts.
     pub show_recording_start: bool,
+    /// Medal's keyboard & mouse overlay: the keys and mouse buttons you press, drawn into your clips.
+    pub input_overlay: bool,
+    /// Where it goes: "top-left", "top-right", "bottom-left", "bottom-right".
+    pub input_corner: String,
 }
 
 impl Default for Overlay {
     fn default() -> Self {
-        Overlay { window_overlay: true, injected_overlay: false, inject_allow: Vec::new(), corner: "top-right".into(), show_recording_start: true }
+        Overlay {
+            window_overlay: true,
+            injected_overlay: false,
+            inject_allow: Vec::new(),
+            corner: "top-right".into(),
+            show_recording_start: true,
+            input_overlay: true,
+            input_corner: "bottom-left".into(),
+        }
+    }
+}
+
+impl Overlay {
+    /// The value the video thread reads: 0 = off, else 1 + corner index.
+    pub fn input_overlay_code(&self) -> u8 {
+        if self.input_overlay {
+            1 + crate::overlay::corner_index(&self.input_corner) as u8
+        } else {
+            0
+        }
     }
 }
 
@@ -452,6 +475,8 @@ pub struct App {
     pub streamer_mode: bool,
     /// Windows notifications for new Medal notifications.
     pub notification_popups: bool,
+    /// Download new versions of Luma from GitHub and install them on restart.
+    pub auto_update: bool,
 }
 
 impl Default for App {
@@ -465,6 +490,7 @@ impl Default for App {
             run_as_admin: false,
             streamer_mode: false,
             notification_popups: true,
+            auto_update: true,
         }
     }
 }

@@ -28,6 +28,8 @@ pub struct Clip {
     /// Medal content id once uploaded, and its share link.
     pub medal_id: Option<String>,
     pub medal_url: Option<String>,
+    /// On your Medal profile (public). Off = only people with the link can see it.
+    pub medal_public: bool,
     /// Edited copies point back at their source.
     pub edited_from: Option<PathBuf>,
     /// "" for Luma's own clips, "medal" for clips from the Medal app's library.

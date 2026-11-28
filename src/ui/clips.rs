@@ -183,19 +183,49 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     }
 
     // Upload button: upload, progress, or copy the Medal link once it's up.
-    let upload_btn = match (&c.medal_url, &upload) {
+    let upload_btn: AnyElement = match (&c.medal_url, &upload) {
         (Some(url), _) => {
             let url = url.clone();
-            icon_button("f-link", "link", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
-                crate::win::copy_text_to_clipboard(&url);
-                this.notify("Medal link copied", true, cx);
-            }))
+            let public = c.medal_public;
+            // The share link, and Medal's "Show on profile" switch.
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(icon_button("f-link", "link", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal share link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+                    crate::win::copy_text_to_clipboard(&url);
+                    this.notify("Medal share link copied", true, cx);
+                })))
+                .child(
+                    div()
+                        .id("f-profile")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(44.))
+                        .px(px(14.))
+                        .rounded(px(10.))
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .cursor_pointer()
+                        .when(public, |d| d.bg(rgba(0xff5a3c33)).text_color(rgb(TEXT)).border_1().border_color(rgb(ACCENT)))
+                        .when(!public, |d| d.bg(rgba(0x0a0a0bb0)).text_color(rgb(TEXT)).hover(|s| s.bg(rgba(0x0a0a0bd8))))
+                        .child(icon(if public { "check" } else { "upload" }, 16., rgb(TEXT)))
+                        .child(if public { "On profile" } else { "Post to profile" })
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| Tip(if public { "On your Medal profile. Click to take it off (the share link keeps working)".into() } else { "Only people with the link can see it. Click to show it on your Medal profile".into() })).into()
+                        })
+                        .on_click(cx.listener({
+                            let path = path.clone();
+                            move |this, _, _, cx| this.set_on_profile(path.clone(), !public, cx)
+                        })),
+                )
+                .into_any_element()
         }
         (None, Some((p, false, _))) => {
             let p = *p;
-            icon_button("f-up", "upload", 44.).bg(rgba(0xff5a3c40)).tooltip(move |_, cx| cx.new(|_| Tip(format!("Uploading… {}%", p / 10))).into())
+            icon_button("f-up", "upload", 44.).bg(rgba(0xff5a3c40)).tooltip(move |_, cx| cx.new(|_| Tip(format!("Making a share link… {}%", p / 10))).into()).into_any_element()
         }
-        _ => icon_button("f-up", "upload", 44.).tooltip(|_, cx| cx.new(|_| Tip("Upload to Medal".into())).into()).on_click(cx.listener({
+        _ => icon_button("f-up", "upload", 44.).tooltip(|_, cx| cx.new(|_| Tip("Get a Medal share link".into())).into()).on_click(cx.listener({
             let path = path.clone();
             move |this, _, _, cx| {
                 if !this.medal.signed_in() {
@@ -207,7 +237,7 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
                 this.upload(path.clone(), cx);
                 cx.notify();
             }
-        })),
+        })).into_any_element(),
     };
 
     let actions = div()
@@ -337,6 +367,41 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
             .child(label)
     };
     let title = c.display_title();
+    // Medal sharing: the share link (made on first use) and "Post to profile".
+    let share: Vec<Stateful<Div>> = if c.screenshot {
+        Vec::new()
+    } else if let Some(url) = c.medal_url.clone() {
+        let public = c.medal_public;
+        vec![
+            item("m-link", "link", "Copy Medal share link".into(), TEXT).on_click(cx.listener(move |this, _, _, cx| {
+                crate::win::copy_text_to_clipboard(&url);
+                close_menus(this);
+                this.notify("Medal share link copied", true, cx);
+            })),
+            item("m-profile", if public { "x" } else { "upload" }, if public { "Take off my profile".into() } else { "Post to my profile".into() }, TEXT).on_click(cx.listener({
+                let path = path.clone();
+                move |this, _, _, cx| {
+                    close_menus(this);
+                    this.set_on_profile(path.clone(), !public, cx);
+                }
+            })),
+        ]
+    } else {
+        vec![item("m-share", "link", "Get Medal share link".into(), TEXT).on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, _, cx| {
+                close_menus(this);
+                if !this.medal.signed_in() {
+                    this.page = super::Page::Medal;
+                    this.medal.on_open(cx);
+                    this.notify("Sign in to Medal first", false, cx);
+                    return;
+                }
+                this.upload(path.clone(), cx);
+                cx.notify();
+            }
+        }))]
+    };
     div()
         .id("clip-menu")
         .w(px(220.))
@@ -368,6 +433,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 cx.notify();
             }
         })))
+        .children(share)
         .child(item("m-show", "folder", "Show in folder".into(), TEXT).on_click(cx.listener({
             let path = path.clone();
             move |this, _, _, cx| {

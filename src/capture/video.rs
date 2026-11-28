@@ -57,6 +57,9 @@ pub struct VideoShared {
     /// Screen regions (x, y, w, h as fractions of the frame) the event detector wants, read 5 times a second.
     pub probe_regions: Mutex<Vec<(f32, f32, f32, f32)>>,
     pub probes: Mutex<Option<ProbeFrame>>,
+    /// Keyboard & mouse overlay in the video: 0 = off, else 1 + corner
+    /// (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right). Changes apply live.
+    pub input_overlay: std::sync::atomic::AtomicU8,
 }
 
 pub struct ProbeFrame {
@@ -332,6 +335,11 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     let mut index = first_index;
     let mut surface_i = 0usize;
     let mut last_probe = Instant::now() - Duration::from_secs(1);
+    // Keyboard & mouse overlay: drawn on a copy of the frame, so frames that
+    // repeat (nothing new on screen) don't get it drawn twice.
+    let mut kbm: Option<super::kbm::KbmOverlay> = None;
+    let mut kbm_failed = false;
+    let mut composite: Option<ID3D11Texture2D> = None;
 
     let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
         // Wait for this frame's moment, then take whatever the screen shows now.
@@ -360,8 +368,33 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         }
         let surf = &surfaces[surface_i % surfaces.len()];
         surface_i += 1;
-        conv.convert(src, surf)?;
+        // Screenshots and the kill detector see the game without the overlay.
         side_jobs(&gpu, src, &shared, &mut last_probe, clock)?;
+        let overlay = shared.input_overlay.load(Ordering::Relaxed);
+        let mut drawn = false;
+        if overlay > 0 && !kbm_failed {
+            let r = (|| -> Result<()> {
+                if kbm.is_none() {
+                    kbm = Some(super::kbm::KbmOverlay::new(&gpu)?);
+                }
+                if composite.as_ref().map(|c| texture_size(c) != size).unwrap_or(true) {
+                    composite = Some(gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, false)?);
+                }
+                let c = composite.as_ref().unwrap();
+                unsafe { gpu.context.CopyResource(c, src) };
+                kbm.as_mut().unwrap().draw(c, overlay - 1)?;
+                Ok(())
+            })();
+            match r {
+                Ok(()) => drawn = true,
+                Err(e) => {
+                    // Never let the overlay stop a recording.
+                    crate::paths::log(format!("keyboard & mouse overlay off: {e:#}"));
+                    kbm_failed = true;
+                }
+            }
+        }
+        conv.convert(if drawn { composite.as_ref().unwrap() } else { src }, surf)?;
 
         let sample = match &staging {
             Some(st) => nv12_to_sample(&gpu, st, surf, w, h)?,

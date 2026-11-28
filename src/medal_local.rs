@@ -221,6 +221,13 @@ fn game_from_file(stem: &str) -> Option<String> {
 }
 
 /// Medal's id for a game, learned from clips already in its library.
+/// Medal's category id for a game ("fW3AZxHf_c" for Valorant), learned from
+/// Medal's own library on this PC. None if Medal hasn't seen the game.
+pub fn category_id(game: &str) -> Option<String> {
+    let c = open(true).ok()?;
+    category_for(&c, game)
+}
+
 fn category_for(c: &Connection, game: &str) -> Option<String> {
     let by_name: Option<String> = c
         .query_row(

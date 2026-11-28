@@ -21,6 +21,7 @@ mod system;
 mod text_input;
 mod tray;
 mod ui;
+mod updater;
 mod voice;
 mod win;
 
@@ -44,6 +45,7 @@ fn record_test(args: &[String]) {
     let dir = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
     let s = settings::load();
     let (rec, rx) = capture::Recorder::new(&s.audio);
+    rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
     rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::PrimaryMonitor, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
     std::thread::sleep(std::time::Duration::from_secs(secs));
     rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
@@ -177,14 +179,18 @@ fn probe(args: &[String]) {
         Err(e) => println!("audio failed: {e:#}"),
     }
     let out = p.with_extension("export.mp4");
-    let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height: 720, bitrate_mbps: 10 };
-    let (prog, cancel) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicBool::new(false));
-    match media::export(&job, &prog, &cancel) {
-        Ok(()) => match media::info(&out) {
-            Ok(i) => println!("export: {:.2}s {}x{} audio_tracks={}", i.duration, i.width, i.height, i.audio_tracks),
-            Err(e) => println!("export written but unreadable: {e:#}"),
-        },
-        Err(e) => println!("export failed: {e:#}"),
+    // The editor's three export sizes: original, 1080p, 720p.
+    for height in [0u32, 1080, 720] {
+        let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height, bitrate_mbps: 10 };
+        let (prog, cancel) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicBool::new(false));
+        let label = if height == 0 { "original".to_string() } else { format!("{height}p") };
+        match media::export(&job, &prog, &cancel) {
+            Ok(()) => match media::info(&out) {
+                Ok(i) => println!("export ({label}): {:.2}s {}x{} audio_tracks={}", i.duration, i.width, i.height, i.audio_tracks),
+                Err(e) => println!("export ({label}) written but unreadable: {e:#}"),
+            },
+            Err(e) => println!("export ({label}) failed: {e:#}"),
+        }
     }
 }
 
@@ -194,6 +200,24 @@ fn main() {
         paths::log(msg);
     }));
     let args: Vec<String> = std::env::args().collect();
+    // Release signing (for publishing updates): `--new-release-key <key file>` once,
+    // then `--sign-release <key file> <files…>` for each release. Output goes to <key file>.txt.
+    if args.get(1).map(|s| s.as_str()) == Some("--new-release-key") {
+        let key = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        let out = match updater::new_key(&key) {
+            Ok(public) => format!("[{public}]\n"),
+            Err(e) => format!("error: {e:#}"),
+        };
+        let _ = std::fs::write(key.with_extension("pub.txt"), out);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--sign-release") {
+        let key = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        let files: Vec<std::path::PathBuf> = args.iter().skip(3).map(std::path::PathBuf::from).collect();
+        let r = updater::sign_files(&key, &files);
+        let _ = std::fs::write(key.with_extension("sign.txt"), format!("{r:?}"));
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--record-test") {
         record_test(&args);
         return;
@@ -207,6 +231,37 @@ fn main() {
             Err(e) => format!("error: {e:#}"),
         };
         let _ = std::fs::write(args.get(3).cloned().unwrap_or_else(|| "medal.json".into()), text);
+        return;
+    }
+    // `luma --stream-audio-test <url> <from secs> <out.txt>`: streams a clip's sound for 3 s and
+    // writes how much arrived (checks Medal-tab playback without speakers).
+    if args.get(1).map(|s| s.as_str()) == Some("--stream-audio-test") {
+        let url = args.get(2).cloned().unwrap_or_default();
+        let from: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let (mut first_ts, mut secs, mut first_at, mut peak) = (None, 0.0f64, None, 0f32);
+        let r = media::stream_audio(&url, from, &stop, |ts, s| {
+            first_ts.get_or_insert(ts);
+            first_at.get_or_insert(t0.elapsed().as_secs_f64());
+            secs += s.len() as f64 / 2.0 / 48_000.0;
+            peak = s.iter().fold(peak, |p, v| p.max(v.abs()));
+            t0.elapsed().as_secs_f64() < 3.0
+        });
+        let _ = std::fs::write(
+            args.get(4).cloned().unwrap_or_else(|| "stream-test.txt".into()),
+            format!("result {r:?}; first sound after {first_at:?} s at clip time {first_ts:?}; {secs:.1} s of sound in 3 s; loudest {peak:.3}"),
+        );
+        return;
+    }
+    // `luma --medal-mark <notification id|all> <read|clicked> <out.txt>`: sets notification state on Medal (debugging).
+    if args.get(1).map(|s| s.as_str()) == Some("--medal-mark") {
+        let c = medal::Client::new();
+        let id = args.get(2).cloned().unwrap_or_default();
+        let state = args.get(3).cloned().unwrap_or_else(|| "read".into());
+        let ids = vec![id.clone()];
+        let r = c.mark_notifications(if id == "all" { None } else { Some(&ids) }, &state);
+        let _ = std::fs::write(args.get(4).cloned().unwrap_or_else(|| "medal-mark.txt".into()), format!("{r:?}"));
         return;
     }
     // `luma --medal-sync-test`: reads Medal's library and adds Luma's clips to it
@@ -270,6 +325,17 @@ fn main() {
         let rest: Vec<String> = args.iter().skip(1).cloned().collect();
         if system::relaunch_as_admin(&format!("{} --no-elevate", rest.join(" "))) {
             return;
+        }
+    }
+    // Updates: tidy up after one, and install a downloaded one before starting.
+    updater::cleanup();
+    if settings::load().app.auto_update && !args.iter().any(|a| a == "--updated") {
+        if let Some((v, dir)) = updater::staged() {
+            let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+            match updater::apply(&dir, &rest) {
+                Ok(()) => return, // the new Luma is starting
+                Err(e) => paths::log(format!("couldn't install update {}: {e:#}", updater::version_string(v))),
+            }
         }
     }
     if !single_instance() {

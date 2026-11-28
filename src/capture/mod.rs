@@ -3,6 +3,8 @@
 
 pub mod audio;
 pub mod d3d;
+pub mod inputs;
+pub mod kbm;
 pub mod mf;
 pub mod mux;
 pub mod ring;

@@ -59,6 +59,17 @@ pub struct MedalState {
     pub notes_open: bool,
     comments: Option<(String, Load<Vec<medal::Comment>>, Entity<TextInput>)>,
     conns: Option<Vec<(String, String)>>,
+    /// Someone's profile opened inside Luma (shown instead of the tabs).
+    profile: Option<ProfileView>,
+    /// A clip being downloaded to watch: (content id, progress 0..=1000).
+    watching: Option<(String, std::sync::Arc<std::sync::atomic::AtomicU32>)>,
+}
+
+/// A Medal profile shown in Luma: the person and their posted clips.
+pub struct ProfileView {
+    id: String,
+    user: Load<User>,
+    clips: Load<Vec<Content>>,
 }
 
 impl MedalState {
@@ -92,6 +103,8 @@ impl MedalState {
             notes_open: false,
             comments: None,
             conns: None,
+            profile: None,
+            watching: None,
         }
     }
 
@@ -127,7 +140,7 @@ impl MedalState {
         if !self.signed_in() && !self.providers_loaded {
             self.providers_loaded = true;
             let client = self.client.clone();
-            spawn_job(cx, move || Ok(client.lock().clone().auth_providers()), |this, r: anyhow::Result<Vec<String>>, _| {
+            spawn_job(cx, move || Ok(crate::medal::Client::snapshot(&client).auth_providers()), |this, r: anyhow::Result<Vec<String>>, _| {
                 if let Ok(p) = r {
                     if !p.is_empty() {
                         this.medal.providers = p;
@@ -151,14 +164,14 @@ impl MedalState {
             return;
         }
         let client = self.client.clone();
-        spawn_job(cx, move || client.lock().clone().connections(), |this, r, _| this.medal.conns = Some(r.unwrap_or_default()));
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).connections(), |this, r, _| this.medal.conns = Some(r.unwrap_or_default()));
     }
 }
 
 /// Runs a call that may sign in or out on a copy of the client (so the
 /// shared one is never locked during a request), then stores the session back.
 fn with_session<T>(client: &Arc<Mutex<Client>>, f: impl FnOnce(&mut Client) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let mut c = client.lock().clone();
+    let mut c = crate::medal::Client::snapshot(&client);
     let r = f(&mut c);
     client.lock().session = c.session.clone();
     r
@@ -166,7 +179,7 @@ fn with_session<T>(client: &Arc<Mutex<Client>>, f: impl FnOnce(&mut Client) -> a
 
 fn load_profile(m: &MedalState, cx: &mut Context<AppView>) {
     let client = m.client.clone();
-    spawn_job(cx, move || client.lock().clone().me(), |this, r, _| match r {
+    spawn_job(cx, move || crate::medal::Client::snapshot(&client).me(), |this, r, _| match r {
         Ok(u) => this.medal.user = Some(u),
         Err(e) => {
             let msg = format!("{e:#}");
@@ -189,26 +202,26 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
             if !matches!(m.feed, Load::Ready(_)) {
                 m.feed = Load::Loading;
             }
-            spawn_job(cx, move || client.lock().clone().following_feed(30), move |this, r, _| this.medal.feed = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).following_feed(30), move |this, r, _| this.medal.feed = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
         Tab::Mine => {
             if !matches!(m.mine, Load::Ready(_)) {
                 m.mine = Load::Loading;
             }
-            spawn_job(cx, move || client.lock().clone().my_clips(50, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).my_clips(50, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
         Tab::Friends => {
             if !matches!(m.friends, Load::Ready(_)) {
                 m.friends = Load::Loading;
             }
-            spawn_job(cx, move || client.lock().clone().friends(), move |this, r, _| this.medal.friends = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).friends(), move |this, r, _| this.medal.friends = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
         Tab::Notifications => {
             // Keep showing the old list while refreshing.
             if !matches!(m.notes, Load::Ready(_)) {
                 m.notes = Load::Loading;
             }
-            spawn_job(cx, move || client.lock().clone().notifications(), move |this, r, _| this.medal.notes = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).notifications(), move |this, r, _| this.medal.notes = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
     }
 }
@@ -242,7 +255,7 @@ impl AppView {
         let gen = self.medal.browser_gen;
         let client = self.medal.client.clone();
         let p = provider.clone();
-        spawn_job(cx, move || client.lock().clone().start_browser_login(&p), move |this, r, cx| {
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).start_browser_login(&p), move |this, r, cx| {
             this.medal.busy = false;
             match r {
                 Ok(login) => {
@@ -352,6 +365,7 @@ impl AppView {
 
     fn medal_set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.medal.tab = tab;
+        self.medal.profile = None;
         // Switch right away; only fetch again if it's been a minute.
         let fresh = self.medal.loaded_at[tab as usize].map(|t| t.elapsed().as_secs() < 60).unwrap_or(false);
         if !fresh {
@@ -369,9 +383,17 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let m = &this.medal;
     let profile = match &m.user {
         Some(u) => div()
+            .id("my-profile")
             .flex()
             .items_center()
             .gap(px(12.))
+            .cursor_pointer()
+            .rounded(px(10.))
+            .hover(|s| s.opacity(0.85))
+            .on_click(cx.listener({
+                let id = u.id.clone();
+                move |this, _, _, cx| open_profile(this, id.clone(), cx)
+            }))
             .child(images::avatar(&u.avatar, 44., cx))
             .child(
                 div()
@@ -415,6 +437,18 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             this.notify("Signed out of Medal", true, cx);
         })));
 
+    // Someone's profile is open: it takes the place of the tabs.
+    if this.medal.profile.is_some() {
+        let view = profile_view(this, cx);
+        return div()
+            .px(px(28.)).py(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(header)
+            .child(view)
+            .into_any_element();
+    }
     let body: AnyElement = match this.medal.tab {
         Tab::Following => content_grid(this, true, cx),
         Tab::Mine => content_grid(this, false, cx),
@@ -551,9 +585,17 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
     if list.is_empty() {
         return muted(if feed { "Nothing from people you follow yet." } else { "You haven't uploaded anything yet." }).into_any_element();
     }
+    clip_cards(this, list, feed, cx)
+}
+
+/// Clip cards (thumbnail, title, who/what, like, comments, watch, copy link).
+/// Click the thumbnail or Watch to play it in Luma; click the poster's name for their profile.
+fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mut Context<AppView>) -> AnyElement {
+    let feed = show_author;
     let mut grid = div().flex().flex_wrap().gap(px(14.));
     for c in list {
         let thumb = images::remote(&c.thumbnail, cx);
+        let loading = this.medal.watching.as_ref().filter(|(w, _)| w == &c.id).map(|(_, p)| p.load(std::sync::atomic::Ordering::Relaxed));
         let id = c.id.clone();
         let url = c.url.clone();
         let liked = c.liked;
@@ -570,7 +612,8 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
                         let client = this.medal.client.clone();
                         let id2 = id.clone();
                         // Flip it right away; the request follows.
-                        for list in [&mut this.medal.feed, &mut this.medal.mine] {
+                        let profile_clips = this.medal.profile.as_mut().map(|p| &mut p.clips);
+                        for list in [Some(&mut this.medal.feed), Some(&mut this.medal.mine), profile_clips].into_iter().flatten() {
                             if let Load::Ready(v) = list {
                                 if let Some(c) = v.iter_mut().find(|c| c.id == id) {
                                     c.liked = !c.liked;
@@ -578,7 +621,7 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
                                 }
                             }
                         }
-                        spawn_job(cx, move || client.lock().clone().like(&id2, !liked), |this, r, cx| {
+                        spawn_job(cx, move || crate::medal::Client::snapshot(&client).like(&id2, !liked), |this, r, cx| {
                             if let Err(e) = r {
                                 this.notify(format!("Like failed: {e:#}"), false, cx);
                             }
@@ -593,10 +636,19 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
                 move |this, _, _, cx| open_comments(this, id.clone(), cx)
             })),
         );
-        actions = actions.child(button(SharedString::from(format!("open-{id}")), "Watch").px(px(8.)).py(px(4.)).text_size(px(12.)).on_click(cx.listener({
-            let url = url.clone();
-            move |_, _, _, _| crate::win::shell_open(&url)
-        })));
+        actions = actions.child(
+            button(SharedString::from(format!("open-{id}")), match loading {
+                Some(p) => format!("Loading {}%", p / 10),
+                None => "▶ Watch".to_string(),
+            })
+            .px(px(8.))
+            .py(px(4.))
+            .text_size(px(12.))
+            .on_click(cx.listener({
+                let c = c.clone();
+                move |this, _, _, cx| watch(this, c.clone(), cx)
+            })),
+        );
         actions = actions.child(button(SharedString::from(format!("lnk-{id}")), "Copy link").px(px(8.)).py(px(4.)).text_size(px(12.)).on_click(cx.listener({
             let url = url.clone();
             move |this, _, _, cx| {
@@ -614,9 +666,64 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(images::picture(thumb, 280., 158., 8.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("th-{id}")))
+                        .relative()
+                        .cursor_pointer()
+                        .child(images::picture(thumb, 280., 158., 8.))
+                        // A play sign (or the download progress) over the thumbnail.
+                        .child(
+                            div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
+                                div()
+                                    .min_w(px(44.))
+                                    .h(px(44.))
+                                    .px(px(10.))
+                                    .rounded(px(22.))
+                                    .bg(rgba(0x0a0a0bb0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(match loading {
+                                        Some(p) => div().child(format!("{}%", p / 10)).into_any_element(),
+                                        None => icon("play", 18., rgb(TEXT)).into_any_element(),
+                                    }),
+                            ),
+                        )
+                        .on_click(cx.listener({
+                            let c = c.clone();
+                            move |this, _, _, cx| watch(this, c.clone(), cx)
+                        })),
+                )
                 .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(if c.title.is_empty() { "Untitled".to_string() } else { c.title.clone() }))
-                .child(muted(format!("{}{} · {} views", if feed && !c.author.is_empty() { format!("{} · ", c.author) } else { String::new() }, c.game, count(c.views))))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .when(feed && !c.author.is_empty(), |d| {
+                            let author_id = c.author_id.clone();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("au-{id}")))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(SOFT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(ACCENT)))
+                                    .child(c.author.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !author_id.is_empty() {
+                                            open_profile(this, author_id.clone(), cx);
+                                        }
+                                    })),
+                            )
+                            .child("·")
+                        })
+                        .child(format!("{} · {} views", c.game, count(c.views))),
+                )
                 .child(actions)
                 .children(comments_open.map(|(list, loading, input)| {
                     div()
@@ -653,7 +760,7 @@ fn open_comments(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
             let client = this.medal.client.clone();
             let id2 = id.clone();
             spawn_job(cx, move || {
-                let c = client.lock().clone();
+                let c = crate::medal::Client::snapshot(&client);
                 c.comment(&id2, &text)?;
                 c.comments(&id2)
             }, move |this, r, cx| match r {
@@ -669,7 +776,7 @@ fn open_comments(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
     }
     this.medal.comments = Some((id.clone(), Load::Loading, input));
     let client = this.medal.client.clone();
-    spawn_job(cx, move || client.lock().clone().comments(&id), |this, r, _| {
+    spawn_job(cx, move || crate::medal::Client::snapshot(&client).comments(&id), |this, r, _| {
         if let Some(cm) = this.medal.comments.as_mut() {
             cm.1 = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(format!("{e:#}")));
         }
@@ -697,7 +804,11 @@ fn friends(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(images::avatar(&u.avatar, 32., cx))
                 .child(div().flex().flex_col().child(div().text_size(px(14.)).child(if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() })).child(muted(format!("@{}", u.name))))
                 .child(div().flex_1())
-                .child(button(SharedString::from(format!("prof-{}", u.id)), "Profile").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{name}"))))),
+                .child(button(SharedString::from(format!("prof-{}", u.id)), "Profile").on_click(cx.listener({
+                    let id = u.id.clone();
+                    let _ = &name;
+                    move |this, _, _, cx| open_profile(this, id.clone(), cx)
+                }))),
         );
     }
     col.into_any_element()
@@ -793,7 +904,12 @@ fn notes_panel(this: &mut AppView, cx: &mut Context<AppView>) -> gpui::Stateful<
                 }
             }
             let client = this.medal.client.clone();
-            spawn_job(cx, move || client.lock().clone().mark_notifications_read(), |_, _, _| {});
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).mark_notifications_read(), |this, r, cx| {
+                if let Err(e) = r {
+                    this.notify(format!("Couldn't mark them read on Medal: {e:#}"), false, cx);
+                    load_tab(&mut this.medal, Tab::Notifications, cx);
+                }
+            });
             cx.notify();
         }));
     let header = div()
@@ -875,7 +991,7 @@ fn note_row(n: Notification, cx: &mut Context<AppView>) -> AnyElement {
                         let on = !following;
                         // Show it straight away; put it back if Medal says no.
                         set_note_follow(this, &id, on);
-                        spawn_job(cx, move || client.lock().clone().follow(&uid, on), move |this, r, cx| {
+                        spawn_job(cx, move || crate::medal::Client::snapshot(&client).follow(&uid, on), move |this, r, cx| {
                             if let Err(e) = r {
                                 set_note_follow(this, &id, !on);
                                 this.notify(format!("Follow failed: {e:#}"), false, cx);
@@ -915,15 +1031,62 @@ fn note_row(n: Notification, cx: &mut Context<AppView>) -> AnyElement {
         .child(images::avatar(&n.avatar, 40., cx))
         .child(middle)
         .children(thumb)
-        .child(div().w(px(8.)).flex_none().pt(px(6.)).child(div().size(px(8.)).rounded(px(8.)).when(!n.read, |d| d.bg(rgb(ACCENT)))))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if url.starts_with("https://") {
-                crate::win::shell_open(&url);
+        .child(
+            // The unread dot: click it to mark just this one read (without opening it).
+            div()
+                .id(SharedString::from(format!("nd-{}", n.id)))
+                .flex_none()
+                .size(px(20.))
+                .mt(px(-2.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!n.read, |d| d.cursor_pointer().hover(|s| s.bg(rgb(BORDER_2))).tooltip(|_, cx| cx.new(|_| super::Tip("Mark as read".into())).into()))
+                .child(div().size(px(8.)).rounded(px(8.)).when(!n.read, |d| d.bg(rgb(ACCENT))))
+                .on_click(cx.listener({
+                    let (id, unread) = (n.id.clone(), !n.read);
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if unread {
+                            set_note_state(this, &id, "read", cx);
+                        }
+                    }
+                })),
+        )
+        .on_click(cx.listener({
+            let (id, unread) = (n.id.clone(), !n.read);
+            move |this, _, _, cx| {
+                if url.starts_with("https://") {
+                    crate::win::shell_open(&url);
+                }
+                // Opening it counts as read on Medal too ("clicked", like Medal's app).
+                if unread {
+                    set_note_state(this, &id, "clicked", cx);
+                }
+                this.medal.notes_open = false;
+                cx.notify();
             }
-            this.medal.notes_open = false;
-            cx.notify();
         }))
         .into_any_element()
+}
+
+/// Marks one notification read here at once, and on Medal (`state` "read" or "clicked").
+fn set_note_state(this: &mut AppView, id: &str, state: &'static str, cx: &mut Context<AppView>) {
+    if let Load::Ready(v) = &mut this.medal.notes {
+        if let Some(n) = v.iter_mut().find(|n| n.id == id) {
+            n.read = true;
+        }
+    }
+    let client = this.medal.client.clone();
+    let ids = vec![id.to_string()];
+    spawn_job(cx, move || crate::medal::Client::snapshot(&client).mark_notifications(Some(&ids), state), |this, r, cx| {
+        if let Err(e) = r {
+            this.notify(format!("Couldn't update it on Medal: {e:#}"), false, cx);
+            load_tab(&mut this.medal, Tab::Notifications, cx);
+        }
+    });
+    cx.notify();
 }
 
 fn set_note_follow(this: &mut AppView, id: &str, on: bool) {
@@ -934,4 +1097,124 @@ fn set_note_follow(this: &mut AppView, id: &str, on: bool) {
             }
         }
     }
+}
+
+/// Plays a posted clip inside Luma, streamed straight from Medal (nothing is
+/// downloaded first). Clips Medal gives no video address for open on medal.tv.
+pub fn watch(this: &mut AppView, c: Content, cx: &mut Context<AppView>) {
+    if c.video_url.is_empty() {
+        crate::win::shell_open(&c.url);
+        return;
+    }
+    this.open_watch(c, cx);
+}
+
+/// Opens someone's Medal profile inside Luma (in place of the tabs).
+pub fn open_profile(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
+    this.medal.notes_open = false;
+    this.medal.profile = Some(ProfileView { id: id.clone(), user: Load::Loading, clips: Load::Loading });
+    let client = this.medal.client.clone();
+    {
+        let (client, id, fetch_id) = (client.clone(), id.clone(), id.clone());
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).user(&fetch_id), move |this, r, _| {
+            if let Some(p) = this.medal.profile.as_mut().filter(|p| p.id == id) {
+                p.user = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(format!("{e:#}")));
+            }
+        });
+    }
+    let id2 = id.clone();
+    spawn_job(cx, move || crate::medal::Client::snapshot(&client).user_clips(&id2, 40, 0), move |this, r, _| {
+        if let Some(p) = this.medal.profile.as_mut().filter(|p| p.id == id) {
+            p.clips = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(format!("{e:#}")));
+        }
+    });
+    cx.notify();
+}
+
+/// A profile: back, picture, names, counts, bio, Follow, and their clips.
+fn profile_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let Some(p) = this.medal.profile.as_ref() else { return div().into_any_element() };
+    // (From the loaded profile: locking the client here could wait on a running request.)
+    let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+    let own = p.id == me;
+    let back = button("prof-back", "← Back").on_click(cx.listener(|this, _, _, cx| {
+        this.medal.profile = None;
+        cx.notify();
+    }));
+    let head: AnyElement = match &p.user {
+        Load::Idle | Load::Loading => muted("Loading profile…").into_any_element(),
+        Load::Failed(e) => muted(format!("Couldn't load the profile: {e}")).text_color(rgb(RED)).into_any_element(),
+        Load::Ready(u) => {
+            let u = u.clone();
+            let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+            let following = u.is_following;
+            let uid = u.id.clone();
+            let handle = u.name.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(18.))
+                .p(px(20.))
+                .rounded(px(14.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(images::avatar(&u.avatar, 84., cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(name))
+                        .child(muted(format!("@{} · {} followers · {} following", u.name, count(u.followers), count(u.following))))
+                        .when(!u.slogan.is_empty(), |d| d.child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(u.slogan.clone()))),
+                )
+                .when(!own, |d| {
+                    d.child(
+                        if following { button("prof-follow", "Following") } else { primary("prof-follow", "Follow") }.on_click(cx.listener(move |this, _, _, cx| {
+                            let on = !following;
+                            let set = |this: &mut AppView, v: bool| {
+                                if let Some(Load::Ready(u)) = this.medal.profile.as_mut().map(|p| &mut p.user) {
+                                    u.is_following = v;
+                                    u.followers += if v { 1 } else { -1 };
+                                }
+                            };
+                            // Show it straight away; put it back if Medal says no.
+                            set(this, on);
+                            let client = this.medal.client.clone();
+                            let uid = uid.clone();
+                            spawn_job(cx, move || crate::medal::Client::snapshot(&client).follow(&uid, on), move |this, r, cx| {
+                                if let Err(e) = r {
+                                    set(this, !on);
+                                    this.notify(format!("Follow failed: {e:#}"), false, cx);
+                                }
+                            });
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(button("prof-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))))
+                .into_any_element()
+        }
+    };
+    let clips: AnyElement = match &p.clips {
+        Load::Idle | Load::Loading => muted("Loading clips…").into_any_element(),
+        Load::Failed(e) => muted(format!("Couldn't load their clips: {e}")).text_color(rgb(RED)).into_any_element(),
+        Load::Ready(v) if v.is_empty() => muted("No posted clips yet.").into_any_element(),
+        Load::Ready(v) => {
+            let v = v.clone();
+            clip_cards(this, v, false, cx)
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(div().flex().child(back))
+        .child(head)
+        .child(caps("CLIPS"))
+        .child(clips)
+        .into_any_element()
 }

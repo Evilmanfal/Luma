@@ -79,6 +79,54 @@ pub fn audio_track_names(path: &Path) -> Vec<String> {
     mf::init_thread();
     let Ok(r) = reader(path, false) else { return Vec::new() };
     let streams = audio_streams(&r);
+    stream_names(&r, &streams)
+}
+
+/// Streams a clip's audio from a web address as 48 kHz stereo float, starting
+/// at `from` seconds: `out(time, samples)` gets each piece as it arrives and
+/// returns false to stop. Plays "All Audio" when the clip has several tracks
+/// (like the editor), else the first one. For watching Medal clips without
+/// downloading them first.
+pub fn stream_audio(url: &str, from: f64, stop: &AtomicBool, mut out: impl FnMut(f64, Vec<f32>) -> bool) -> Result<()> {
+    mf::init_thread();
+    let r = reader(Path::new(url), false)?;
+    let streams = audio_streams(&r);
+    if streams.is_empty() {
+        return Ok(());
+    }
+    let names = stream_names(&r, &streams);
+    let pick = names.iter().position(|n| n.eq_ignore_ascii_case("all audio")).unwrap_or(0);
+    let s = streams[pick];
+    unsafe {
+        r.SetStreamSelection(ANY_STREAM, false)?;
+        r.SetStreamSelection(s, true)?;
+        r.SetCurrentMediaType(s, None, &pcm_type()?)?;
+        if from > 0.05 {
+            r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((from * SEC as f64) as i64))?;
+        }
+        while !stop.load(Ordering::Relaxed) {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample = None;
+            if r.ReadSample(s, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
+                break;
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            let Some(sample) = sample else { continue };
+            let bytes = mf::sample_bytes(&sample)?;
+            let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4).to_vec();
+            if !out(ts as f64 / SEC as f64, floats) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each of `streams`' name, as Media Foundation reports it.
+fn stream_names(r: &IMFSourceReader, streams: &[u32]) -> Vec<String> {
     let mut names = vec![String::new(); streams.len()];
     unsafe {
         let mut src: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -445,9 +493,13 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         let vt = mf::media_type()?;
         vt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         vt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        if (w, h) != (src.width, src.height) {
-            vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-        }
+        // Always ask for the exact size, even when it's the clip's own: then
+        // the frames come out plain and tightly packed. Left to itself, the
+        // decoder hands over Medal's clips with its padding, which the encoder
+        // refuses ("The parameter is incorrect").
+        vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+        vt.SetUINT64(&MF_MT_FRAME_RATE, pack(if src.fps > 1.0 { src.fps.round() as u32 } else { 60 }, 1))?;
+        vt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         r.SetCurrentMediaType(FIRST_VIDEO, None, &vt).context("decode video as NV12")?;
         for &s in &streams {
             r.SetStreamSelection(s, true)?;

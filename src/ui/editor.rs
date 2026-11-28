@@ -32,6 +32,15 @@ enum Cmd {
 const PLAYER_WIDTH: u32 = 1280;
 const FULLSCREEN_WIDTH: u32 = 3840;
 
+/// Who posted a Medal clip being watched, and where it lives on medal.tv.
+#[derive(Clone, Debug, Default)]
+pub struct Watch {
+    pub author: String,
+    pub author_id: String,
+    pub views: i64,
+    pub url: String,
+}
+
 pub struct Editor {
     pub clip: Clip,
     pub info: Info,
@@ -73,21 +82,17 @@ pub struct Editor {
     pub fullscreen: bool,
     /// The title is being renamed in place.
     pub title_input: Option<gpui::Entity<TextInput>>,
+    /// Watching someone's clip from Medal (downloaded to the cache): just the
+    /// player, no editing tools.
+    pub watch: Option<Watch>,
+    /// Playing from this web address instead of a file (Medal clips in the Medal tab).
+    stream: Option<String>,
     stop: Arc<AtomicBool>,
 }
 
 impl Editor {
     pub fn open(clip: Clip, cx: &mut Context<AppView>) -> Editor {
         let info = media::info(&clip.path).unwrap_or_default();
-        let (tx, rx) = mpsc::channel();
-        let latest = Arc::new(Mutex::new(None));
-        let seq = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        {
-            let (path, latest, seq, stop) = (clip.path.clone(), latest.clone(), seq.clone(), stop.clone());
-            std::thread::spawn(move || decoder(path, rx, latest, seq, stop));
-        }
-        let _ = tx.send(Cmd::Seek(0.0));
         let audio = Arc::new(Mutex::new(None));
         {
             let (path, audio) = (clip.path.clone(), audio.clone());
@@ -97,10 +102,34 @@ impl Editor {
                 }
             });
         }
-        let tracks = info.audio_tracks.max(1) as usize;
         // Medal names its tracks ("All Audio", "Game", "Mic"…). "All Audio" is
         // already the mix of the others: play just that by default, like Medal.
         let track_names = media::audio_track_names(&clip.path);
+        Self::build(clip, info, track_names, audio, None, cx)
+    }
+
+    /// Plays a clip straight from a web address (a Medal clip in the Medal
+    /// tab): nothing is downloaded first. The picture and the sound are both
+    /// read as they play; `duration` comes from Medal, since asking the
+    /// stream would make the window wait on the network.
+    pub fn open_stream(clip: Clip, url: String, duration: f64, cx: &mut Context<AppView>) -> Editor {
+        let info = Info { duration, audio_tracks: 1, ..Default::default() };
+        Self::build(clip, info, Vec::new(), Arc::new(Mutex::new(None)), Some(url), cx)
+    }
+
+    fn build(clip: Clip, info: Info, track_names: Vec<String>, audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, stream: Option<String>, cx: &mut Context<AppView>) -> Editor {
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let seq = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            // A stream's picture comes from the same address (the decoder opens it on its own thread).
+            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
+            let (latest, seq, stop) = (latest.clone(), seq.clone(), stop.clone());
+            std::thread::spawn(move || decoder(path, rx, latest, seq, stop));
+        }
+        let _ = tx.send(Cmd::Seek(0.0));
+        let tracks = info.audio_tracks.max(1) as usize;
         let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
         let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
             Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
@@ -168,6 +197,8 @@ impl Editor {
             export_height: 0,
             fullscreen: false,
             title_input: None,
+            watch: None,
+            stream,
             stop,
         }
     }
@@ -244,6 +275,12 @@ impl Editor {
         *self.audio_vol.lock() = self.volumes.clone();
         let (audio, vol) = (self.audio.clone(), self.audio_vol.clone());
         let started = Instant::now();
+        if let Some(url) = self.stream.clone() {
+            std::thread::spawn(move || {
+                let _ = play_audio_stream(url, vol, from, started, stop);
+            });
+            return;
+        }
         std::thread::spawn(move || {
             let _ = play_audio(audio, vol, from, started, stop);
         });
@@ -442,6 +479,93 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
     Ok(())
 }
 
+/// Plays a stream's sound (a Medal clip watched in the Medal tab) as it
+/// arrives. A second thread fetches it; here it goes to the speakers. Sound
+/// that arrives late is skipped so it stays in step with the picture, and a
+/// stall plays silence rather than falling behind.
+fn play_audio_stream(url: String, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    use std::collections::VecDeque;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    const RATE: f64 = 48_000.0;
+    let (tx, rx) = mpsc::sync_channel::<(f64, Vec<f32>)>(64);
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let _ = media::stream_audio(&url, from, &stop, |ts, s| tx.send((ts, s)).is_ok());
+        });
+    }
+    crate::capture::mf::init_thread();
+    // Where the picture is now.
+    let now = || from + started.elapsed().as_secs_f64();
+    unsafe {
+        let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+        let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: 48_000, nAvgBytesPerSec: 48_000 * 8, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &fmt, None)?;
+        let render: IAudioRenderClient = client.GetService()?;
+        let size = client.GetBufferSize()?;
+        // Interleaved stereo samples waiting to be played, and the time of the first one.
+        let mut queue: VecDeque<f32> = VecDeque::new();
+        let mut head = 0.0f64;
+        let mut ended = false;
+        client.Start()?;
+        while !stop.load(Ordering::Relaxed) {
+            // Take whatever has arrived.
+            loop {
+                match rx.try_recv() {
+                    Ok((ts, s)) => {
+                        if queue.is_empty() {
+                            head = ts;
+                        }
+                        queue.extend(s);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            // Drop sound that's already behind the picture.
+            let behind = now() - head;
+            if behind > 0.06 && !queue.is_empty() {
+                let drop = ((behind * RATE) as usize * 2).min(queue.len()) & !1;
+                queue.drain(..drop);
+                head += drop as f64 / 2.0 / RATE;
+            }
+            if ended && queue.is_empty() {
+                break;
+            }
+            let free = size - client.GetCurrentPadding()?;
+            if free < 480 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let data = render.GetBuffer(free)? as *mut f32;
+            let g = vol.lock().first().copied().unwrap_or(1.0);
+            // Sound that starts a little in the future: wait for it with silence.
+            let wait = if head > now() + 0.01 { (((head - now()) * RATE) as usize).min(free as usize) } else { 0 };
+            for i in 0..free as usize {
+                let (l, r) = if i >= wait && queue.len() >= 2 {
+                    let l = queue.pop_front().unwrap_or(0.0);
+                    let r = queue.pop_front().unwrap_or(0.0);
+                    head += 1.0 / RATE;
+                    (l, r)
+                } else {
+                    (0.0, 0.0)
+                };
+                *data.add(i * 2) = soft_limit(l * g);
+                *data.add(i * 2 + 1) = soft_limit(r * g);
+            }
+            render.ReleaseBuffer(free, 0)?;
+        }
+        let _ = client.Stop();
+    }
+    Ok(())
+}
+
 fn to_image(f: &Frame) -> Option<Arc<RenderImage>> {
     // GPUI's RenderImage wants BGRA, which is what the decoder gives.
     let buf = image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone())?;
@@ -632,7 +756,12 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.notify();
         })))
         .child(div().text_size(px(13.)).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
-        .child(div().flex_1())
+        .child(div().flex_1());
+    // Trimming and cutting: only for your own clips, not ones you're watching.
+    let controls = if ed.watch.is_some() {
+        controls
+    } else {
+        controls
         .child(button("set-start", "Start here").on_click(cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
                 ed.start = ed.position.min(ed.end - 0.2).max(0.0);
@@ -667,7 +796,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 ed.cut_mark = None;
             }
             cx.notify();
-        })));
+        })))
+    };
 
     // Audio tracks.
     // Audio tracks: mute button, volume slider (0–200 %) and the value.
@@ -812,7 +942,51 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             }))),
     };
 
-    let header = div()
+    let header = if let Some(w) = ed.watch.clone() {
+        let author_id = w.author_id.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(button("back", "← Medal").on_click(cx.listener(|this, _, _, cx| {
+                this.page = Page::Medal;
+                cx.notify();
+            })))
+            .child(title(ed.clip.display_title()).max_w(px(520.)).truncate())
+            .when(!w.author.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("w-author")
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(SOFT))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(ACCENT)))
+                        .tooltip(|_, cx| cx.new(|_| super::Tip("Open their profile".into())).into())
+                        .child(format!("by {}", w.author))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !author_id.is_empty() {
+                                this.page = Page::Medal;
+                                super::medal_page::open_profile(this, author_id.clone(), cx);
+                            }
+                        })),
+                )
+            })
+            .child(muted(format!("{}{} views", if ed.clip.game.is_empty() { String::new() } else { format!("{} · ", ed.clip.game) }, w.views)))
+            .child(div().flex_1())
+            .child(button("w-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&w.url))))
+            .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(mut ed) = this.editor.take() {
+                    ed.pause();
+                    if let Some(img) = ed.image.take() {
+                        let _ = window.drop_image(img);
+                    }
+                }
+                this.page = Page::Medal;
+                cx.notify();
+            })))
+    } else {
+        div()
         .flex()
         .items_center()
         .gap(px(10.))
@@ -835,7 +1009,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             }
             this.page = Page::Clips;
             cx.notify();
-        })));
+        })))
+    };
 
     // Maximized: just the video and a slim control bar, over the whole screen.
     if ed.fullscreen {
@@ -899,18 +1074,21 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .into_any_element();
     }
 
+    let watching = ed.watch.is_some();
     div()
         .px(px(28.)).py(px(24.))
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(header)
-        .child(player)
+        .child(if watching { player.h(px(560.)) } else { player })
         .children(lane)
         .child(timeline)
         .child(controls)
-        .child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))
-        .child(muted("Tip: click or drag on the timeline to move; \"Cut from here\" then \"End cut here\" removes a section."))
+        .when(!watching, |d| {
+            d.child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))
+                .child(muted("Tip: click or drag on the timeline to move; \"Cut from here\" then \"End cut here\" removes a section."))
+        })
         .into_any_element()
 }
 
