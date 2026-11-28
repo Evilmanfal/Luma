@@ -1,6 +1,6 @@
 //! The clip library: every clip and screenshot in the clips folder, with
-//! Reel's own details (game, title, favorite, events, Medal upload) kept in
-//! %LOCALAPPDATA%\Reel\library.json. Files added by hand are picked up too.
+//! Luma's own details (game, title, favorite, events, Medal upload) kept in
+//! %LOCALAPPDATA%\Luma\library.json. Files added by hand are picked up too.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,12 @@ pub struct Clip {
     pub medal_url: Option<String>,
     /// Edited copies point back at their source.
     pub edited_from: Option<PathBuf>,
+    /// "" for Luma's own clips, "medal" for clips from the Medal app's library.
+    pub source: String,
+    /// A ready-made thumbnail (Medal's), used instead of making one.
+    pub thumb: Option<PathBuf>,
+    /// The title still comes from Medal (not renamed in Luma).
+    pub title_from_medal: bool,
 }
 
 impl Clip {
@@ -152,7 +158,7 @@ impl Library {
             let victim = self
                 .clips
                 .iter()
-                .filter(|c| !c.favorite && (!only_long || c.trigger == "session"))
+                .filter(|c| !c.favorite && c.source != "medal" && (!only_long || c.trigger == "session"))
                 .min_by_key(|c| c.created)
                 .map(|c| c.path.clone());
             let Some(v) = victim else { break };
@@ -165,8 +171,70 @@ impl Library {
         deleted
     }
 
+    /// Merges the Medal app's clips in: adds new ones, refreshes the details of
+    /// known ones (keeping Luma-side favourites and titles), and drops Medal
+    /// clips that are gone. Returns true if anything changed.
+    pub fn sync_medal(&mut self, medal: Vec<crate::medal_local::MedalClip>) -> bool {
+        let before = self.clips.len();
+        let keep: std::collections::HashSet<PathBuf> = medal.iter().map(|m| m.path.clone()).collect();
+        self.clips.retain(|c| c.source != "medal" || keep.contains(&c.path));
+        let mut changed = self.clips.len() != before;
+        for m in medal {
+            // A file Luma already knows (e.g. Luma's own clip) stays Luma's.
+            if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
+                if c.source == "medal" && (c.thumb != m.thumbnail || c.medal_id != m.remote_id || c.game != m.game || c.events != m.events || (c.title != m.title && (c.title_from_medal || c.title.is_empty()))) {
+                    c.events = m.events.clone();
+                    c.thumb = m.thumbnail.clone();
+                    c.game = m.game.clone();
+                    if c.title_from_medal || c.title.is_empty() {
+                        c.title = m.title.clone();
+                        c.title_from_medal = true;
+                    }
+                    c.medal_url = m.remote_id.as_ref().map(|id| format!("https://medal.tv/clips/{id}"));
+                    c.medal_id = m.remote_id.clone();
+                    changed = true;
+                }
+                continue;
+            }
+            let size = std::fs::metadata(&m.path).map(|x| x.len()).unwrap_or(0);
+            self.clips.push(Clip {
+                title: m.title,
+                game: m.game,
+                created: m.created,
+                duration: m.duration,
+                size_bytes: size,
+                width: m.width,
+                height: m.height,
+                favorite: m.favorite,
+                screenshot: m.screenshot,
+                trigger: "medal".into(),
+                events: m.events,
+                medal_url: m.remote_id.as_ref().map(|id| format!("https://medal.tv/clips/{id}")),
+                medal_id: m.remote_id,
+                source: "medal".into(),
+                title_from_medal: true,
+                thumb: m.thumbnail,
+                path: m.path,
+                ..Default::default()
+            });
+            changed = true;
+        }
+        if changed {
+            self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        }
+        changed
+    }
+
+    /// Hides the Medal app's clips again (the setting was turned off).
+    pub fn drop_medal(&mut self) -> bool {
+        let n = self.clips.len();
+        self.clips.retain(|c| c.source != "medal");
+        n != self.clips.len()
+    }
+
+    /// Space used by Luma's own clips (not the Medal app's).
     pub fn total_bytes(&self) -> u64 {
-        self.clips.iter().map(|c| c.size_bytes).sum()
+        self.clips.iter().filter(|c| c.source != "medal").map(|c| c.size_bytes).sum()
     }
 }
 

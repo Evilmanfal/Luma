@@ -1,4 +1,4 @@
-//! Reel's settings, saved as JSON in %LOCALAPPDATA%\Reel\settings.json.
+//! Luma's settings, saved as JSON in %LOCALAPPDATA%\Luma\settings.json.
 //!
 //! They follow Medal's own settings pages (recorder, quality, screen
 //! recording, hotkeys, audio, sound alerts, auto-clipping, custom game
@@ -388,6 +388,10 @@ pub struct Storage {
     pub only_delete_long: bool,
     /// File name pattern: {game} {date} {time} {event}.
     pub file_name: String,
+    /// Show the Medal app's clips (from this PC) in Luma's library.
+    pub show_medal_clips: bool,
+    /// Add Luma's clips to the Medal app's library on this PC.
+    pub add_to_medal: bool,
 }
 
 impl Default for Storage {
@@ -398,6 +402,8 @@ impl Default for Storage {
             auto_delete: false,
             only_delete_long: false,
             file_name: "{game} {date} {time}".into(),
+            show_medal_clips: true,
+            add_to_medal: true,
         }
     }
 }
@@ -436,7 +442,7 @@ pub struct App {
     pub start_minimized: bool,
     /// Medal "Quit on close" (off = keep running in the tray).
     pub quit_on_close: bool,
-    /// Medal "Auto focus": bring Reel to the front when the game closes.
+    /// Medal "Auto focus": bring Luma to the front when the game closes.
     pub auto_focus: bool,
     /// Turn off Windows Game Mode.
     pub disable_game_mode: bool,
@@ -474,7 +480,7 @@ pub struct Voice {
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { enabled: false, phrase: "Reel clip that".into() }
+        Voice { enabled: false, phrase: "Luma clip that".into() }
     }
 }
 
@@ -483,7 +489,12 @@ fn path() -> std::path::PathBuf {
 }
 
 pub fn load() -> Settings {
-    std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut s: Settings = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // The old default voice phrase, from when Luma was called Reel.
+    if s.voice.phrase.eq_ignore_ascii_case("Reel clip that") {
+        s.voice.phrase = "Luma clip that".into();
+    }
+    s
 }
 
 pub fn save(s: &Settings) {

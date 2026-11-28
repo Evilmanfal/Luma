@@ -1,15 +1,26 @@
-//! Where Reel keeps its files.
+//! Where Luma keeps its files.
 //!
-//! - `%LOCALAPPDATA%\Reel`: settings, the clip index, thumbnails, logs.
-//! - `%USERPROFILE%\Videos\Reel` (changeable in Settings): the clips themselves.
+//! - `%LOCALAPPDATA%\Luma`: settings, the clip index, thumbnails, logs.
+//! - `%USERPROFILE%\Videos\Luma` (changeable in Settings): the clips themselves.
 
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("Reel");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("Luma");
+        // Luma used to be called Reel: bring its settings, library and sign-in
+        // data over the first time. If the old folder can't be moved (Reel
+        // still running), keep using it so nothing is lost.
+        let old = base.join("Reel");
+        if !dir.exists() && old.join("settings.json").exists() && std::fs::rename(&old, &dir).is_err() {
+            return old;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
 }
 
 pub fn thumbs_dir() -> PathBuf {
@@ -26,15 +37,15 @@ pub fn cache_dir() -> PathBuf {
 
 pub fn default_clips_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join("Videos").join("Reel")
+    home.join("Videos").join("Luma")
 }
 
-/// Appends a line to `%LOCALAPPDATA%\Reel\reel.log` (release builds have no console).
+/// Appends a line to `%LOCALAPPDATA%\Luma\luma.log` (release builds have no console).
 pub fn log(msg: impl AsRef<str>) {
     use std::io::Write;
     let msg = msg.as_ref();
     eprintln!("{msg}");
-    let path = data_dir().join("reel.log");
+    let path = data_dir().join("luma.log");
     // Keep the log small: start over past 1 MB.
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);

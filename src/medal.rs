@@ -104,7 +104,7 @@ impl Client {
     pub fn new() -> Client {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("Reel/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Luma/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("http client");
         Client { http, session: credentials::load(), device_id: device_id() }
@@ -543,10 +543,44 @@ impl From<&Value> for Content {
 pub struct Notification {
     pub id: String,
     pub text: String,
+    /// The text in pieces, `true` where Medal makes it bold (names, clip titles).
+    pub parts: Vec<(String, bool)>,
     pub from: String,
+    /// The person's picture.
+    pub avatar: String,
+    /// The clip it's about (a thumbnail), if any.
+    pub image: String,
+    /// A "Follow" button: (user id, already following).
+    pub follow: Option<(String, bool)>,
     pub read: bool,
     pub created: i64,
     pub url: String,
+}
+
+/// Medal's `<b>name</b> did something` → [("name", true), (" did something", false)].
+fn bold_parts(t: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut bold = false;
+    let mut rest = t;
+    while !rest.is_empty() {
+        let next = rest.find('<').unwrap_or(rest.len());
+        if next > 0 {
+            out.push((strip_html(&rest[..next]), bold));
+        }
+        rest = &rest[next..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find('>').map(|i| i + 1).unwrap_or(rest.len());
+        match rest[..end].to_ascii_lowercase().as_str() {
+            "<b>" | "<strong>" => bold = true,
+            "</b>" | "</strong>" => bold = false,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    out.retain(|(s, _)| !s.is_empty());
+    out
 }
 
 /// Medal's notification text has <b> tags and HTML entities.
@@ -566,11 +600,22 @@ fn strip_html(t: &str) -> String {
 
 impl From<&Value> for Notification {
     fn from(v: &Value) -> Self {
+        let raw = s(v, &["message", "text", "body", "title"]);
+        let user = if v["users"][0].is_object() { &v["users"][0] } else { &v["actor"] };
+        let follow = v["actions"].as_array().and_then(|a| a.iter().find(|x| x["type"].as_str() == Some("follow"))).and_then(|a| {
+            let u = &a["data"]["user"];
+            let id = s(u, &["userId", "id"]);
+            (!id.is_empty()).then(|| (id, u["isFollowing"].as_bool().unwrap_or(false)))
+        });
         Notification {
             id: s(v, &["notificationId", "id"]),
-            text: strip_html(&s(v, &["message", "text", "body", "title"])),
+            text: strip_html(&raw),
+            parts: bold_parts(&raw),
             url: s(v, &["url"]),
-            from: s(&v["actor"], &["displayName", "userName"]),
+            from: s(user, &["displayName", "userName"]),
+            avatar: s(user, &["thumbnail", "avatar"]),
+            image: s(v, &["imageUrl"]),
+            follow,
             read: v["state"].as_str() == Some("read") || v["read"].as_bool() == Some(true),
             created: n(v, &["created", "createdAt"]) / 1000,
         }
@@ -596,13 +641,13 @@ impl From<&Value> for Comment {
     }
 }
 
-/// The Medal session in Windows Credential Manager (target "Reel/Medal").
+/// The Medal session in Windows Credential Manager (target "Luma/Medal").
 mod credentials {
     use super::Session;
     use windows_sys::Win32::Security::Credentials::*;
 
     fn target() -> Vec<u16> {
-        crate::win::wide("Reel/Medal")
+        crate::win::wide("Luma/Medal")
     }
 
     pub fn save(s: &Session) {
@@ -621,8 +666,24 @@ mod credentials {
         }
     }
 
+    /// Where the session was kept when Luma was called Reel.
+    const OLD_TARGET: &str = "Reel/Medal";
+
     pub fn load() -> Option<Session> {
-        let t = target();
+        if let Some(s) = read(&target()) {
+            return Some(s);
+        }
+        // Signed in under the old name: move the session over.
+        let old = crate::win::wide(OLD_TARGET);
+        let s = read(&old)?;
+        save(&s);
+        unsafe {
+            CredDeleteW(old.as_ptr(), CRED_TYPE_GENERIC, 0);
+        }
+        Some(s)
+    }
+
+    fn read(t: &[u16]) -> Option<Session> {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
             if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 || p.is_null() {
@@ -636,9 +697,9 @@ mod credentials {
     }
 
     pub fn clear() {
-        let t = target();
         unsafe {
-            CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0);
+            CredDeleteW(target().as_ptr(), CRED_TYPE_GENERIC, 0);
+            CredDeleteW(crate::win::wide(OLD_TARGET).as_ptr(), CRED_TYPE_GENERIC, 0);
         }
     }
 }

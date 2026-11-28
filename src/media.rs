@@ -68,6 +68,42 @@ fn audio_streams(r: &IMFSourceReader) -> Vec<u32> {
     out
 }
 
+/// Names of a clip's audio tracks, in the order `read_audio` returns them
+/// (Medal names them, e.g. "All Audio", "VALORANT-Win64-Shipping", "Discord",
+/// "Microphone"). Empty strings when unnamed.
+///
+/// The names come from Media Foundation's stream descriptors, not from the
+/// file's track order: Media Foundation hands Medal's tracks over reversed
+/// (audio first, last track first), so file order would label them wrongly.
+pub fn audio_track_names(path: &Path) -> Vec<String> {
+    mf::init_thread();
+    let Ok(r) = reader(path, false) else { return Vec::new() };
+    let streams = audio_streams(&r);
+    let mut names = vec![String::new(); streams.len()];
+    unsafe {
+        let mut src: *mut std::ffi::c_void = std::ptr::null_mut();
+        if r.GetServiceForStream(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &windows::core::GUID::zeroed(), &IMFMediaSource::IID, &mut src).is_err() {
+            return names;
+        }
+        let source = IMFMediaSource::from_raw(src);
+        let Ok(pd) = source.CreatePresentationDescriptor() else { return names };
+        for (k, &s) in streams.iter().enumerate() {
+            let mut selected = windows::core::BOOL::default();
+            let mut sd = None;
+            if pd.GetStreamDescriptorByIndex(s, &mut selected, &mut sd).is_err() {
+                continue;
+            }
+            let Some(sd) = sd else { continue };
+            let Ok(len) = sd.GetStringLength(&MF_SD_STREAM_NAME) else { continue };
+            let mut buf = vec![0u16; len as usize + 1];
+            if sd.GetString(&MF_SD_STREAM_NAME, &mut buf, None).is_ok() {
+                names[k] = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+            }
+        }
+    }
+    names
+}
+
 pub fn info(path: &Path) -> Result<Info> {
     mf::init_thread();
     let r = reader(path, true)?;
@@ -92,6 +128,9 @@ pub struct FrameReader {
     pub height: u32,
     pub duration: f64,
     stride: i32,
+    /// Keeps the GPU decoder's device alive (None when decoding on the CPU).
+    _gpu: Option<(crate::capture::d3d::Gpu, IMFDXGIDeviceManager)>,
+    pub hardware: bool,
 }
 
 pub struct Frame {
@@ -102,23 +141,76 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// A source reader that decodes on the graphics card (H.264, HEVC, AV1),
+/// colour-converts and scales there too.
+unsafe fn gpu_reader(path: &Path) -> Result<(IMFSourceReader, crate::capture::d3d::Gpu, IMFDXGIDeviceManager)> {
+    let gpu = crate::capture::d3d::Gpu::new("")?;
+    let mut token = 0u32;
+    let mut mgr = None;
+    MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
+    let mgr = mgr.ok_or_else(|| anyhow!("no DXGI manager"))?;
+    mgr.ResetDevice(&gpu.device, token)?;
+    let mut a = None;
+    MFCreateAttributes(&mut a, 4)?;
+    let a = a.unwrap();
+    a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr)?;
+    a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+    a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+    let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &a).context("open clip")?;
+    Ok((r, gpu, mgr))
+}
+
+/// The size frames are decoded at: the clip's size, at most `max_w` wide.
+fn scaled(w: u32, h: u32, max_w: u32) -> (u32, u32) {
+    if w <= max_w || w == 0 {
+        return (w & !1, h & !1);
+    }
+    let nh = (h as u64 * max_w as u64 / w as u64) as u32;
+    (max_w & !1, nh.max(2) & !1)
+}
+
 impl FrameReader {
+    /// Frames for the player and thumbnails, at most 1280 px wide.
     pub fn open(path: &Path) -> Result<FrameReader> {
+        Self::open_scaled(path, 1280)
+    }
+
+    pub fn open_scaled(path: &Path, max_w: u32) -> Result<FrameReader> {
         mf::init_thread();
-        let r = reader(path, true)?;
-        unsafe {
-            r.SetStreamSelection(ANY_STREAM, false)?;
-            r.SetStreamSelection(FIRST_VIDEO, true)?;
-            let t = mf::media_type()?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            r.SetCurrentMediaType(FIRST_VIDEO, None, &t)?;
-            let cur = r.GetCurrentMediaType(FIRST_VIDEO)?;
-            let (w, h) = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE)?);
-            let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
-            let duration = duration_of(&r);
-            Ok(FrameReader { r, width: w, height: h, duration, stride })
+        // GPU first; if that can't be set up (old drivers, remote desktop…), the CPU.
+        let gpu_try = unsafe { gpu_reader(path) }.and_then(|(r, gpu, mgr)| unsafe { Self::configure(r, max_w).map(|f| (f, gpu, mgr)) });
+        match gpu_try {
+            Ok((mut f, gpu, mgr)) => {
+                f._gpu = Some((gpu, mgr));
+                f.hardware = true;
+                Ok(f)
+            }
+            Err(e) => {
+                crate::paths::log(format!("GPU video decoding unavailable, using the CPU: {e:#}"));
+                let r = reader(path, false)?;
+                unsafe { Self::configure(r, max_w) }
+            }
         }
+    }
+
+    unsafe fn configure(r: IMFSourceReader, max_w: u32) -> Result<FrameReader> {
+        r.SetStreamSelection(ANY_STREAM, false)?;
+        r.SetStreamSelection(FIRST_VIDEO, true)?;
+        let native = r.GetNativeMediaType(FIRST_VIDEO, 0)?;
+        let (nw, nh) = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
+        let (w, h) = scaled(nw, nh, max_w);
+        let t = mf::media_type()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        if w > 0 && h > 0 {
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+        }
+        r.SetCurrentMediaType(FIRST_VIDEO, None, &t).context("decode to RGB")?;
+        let cur = r.GetCurrentMediaType(FIRST_VIDEO)?;
+        let (w, h) = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE)?);
+        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
+        let duration = duration_of(&r);
+        Ok(FrameReader { r, width: w, height: h, duration, stride, _gpu: None, hardware: false })
     }
 
     pub fn seek(&self, secs: f64) -> Result<()> {
@@ -129,6 +221,13 @@ impl FrameReader {
 
     /// The next frame, or None at the end.
     pub fn next(&self) -> Result<Option<Frame>> {
+        self.next_from(f64::MIN)
+    }
+
+    /// The next frame; frames before `from` come back without their pixels
+    /// (an empty `bgra`), which saves copying them off the GPU when they'd
+    /// only be skipped.
+    pub fn next_from(&self, from: f64) -> Result<Option<Frame>> {
         unsafe {
             let mut flags = 0u32;
             let mut ts = 0i64;
@@ -138,22 +237,42 @@ impl FrameReader {
                 return Ok(None);
             }
             let Some(sample) = sample else { return Ok(Some(Frame { time: ts as f64 / SEC as f64, width: 0, height: 0, bgra: Vec::new() })) };
-            let buf = sample.ConvertToContiguousBuffer()?;
-            let mut ptr = std::ptr::null_mut();
-            let mut len = 0u32;
-            buf.Lock(&mut ptr, None, Some(&mut len))?;
+            if (ts as f64 / SEC as f64) + 0.02 < from {
+                return Ok(Some(Frame { time: ts as f64 / SEC as f64, width: 0, height: 0, bgra: Vec::new() }));
+            }
             let (w, h) = (self.width as usize, self.height as usize);
-            let stride = self.stride.unsigned_abs() as usize;
             let mut out = vec![0u8; w * h * 4];
-            for row in 0..h {
-                // A negative stride means the rows are stored bottom-up.
-                let src_row = if self.stride < 0 { h - 1 - row } else { row };
-                let off = src_row * stride;
-                if off + w * 4 <= len as usize {
-                    std::ptr::copy_nonoverlapping(ptr.add(off), out.as_mut_ptr().add(row * w * 4), w * 4);
+            let buf = sample.GetBufferByIndex(0)?;
+            // GPU frames: read them with their real row pitch.
+            let mut copied = false;
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                let mut scan0 = std::ptr::null_mut();
+                let mut pitch = 0i32;
+                if b2.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                    for row in 0..h {
+                        let src = scan0.offset(row as isize * pitch as isize);
+                        std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(row * w * 4), w * 4);
+                    }
+                    let _ = b2.Unlock2D();
+                    copied = true;
                 }
             }
-            buf.Unlock()?;
+            if !copied {
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let mut ptr = std::ptr::null_mut();
+                let mut len = 0u32;
+                buf.Lock(&mut ptr, None, Some(&mut len))?;
+                let stride = self.stride.unsigned_abs() as usize;
+                for row in 0..h {
+                    // A negative stride means the rows are stored bottom-up.
+                    let src_row = if self.stride < 0 { h - 1 - row } else { row };
+                    let off = src_row * stride;
+                    if off + w * 4 <= len as usize {
+                        std::ptr::copy_nonoverlapping(ptr.add(off), out.as_mut_ptr().add(row * w * 4), w * 4);
+                    }
+                }
+                buf.Unlock()?;
+            }
             for px in out.chunks_exact_mut(4) {
                 px[3] = 255;
             }
@@ -165,7 +284,7 @@ impl FrameReader {
     pub fn frame_at(&self, secs: f64) -> Result<Option<Frame>> {
         self.seek(secs)?;
         for _ in 0..600 {
-            match self.next()? {
+            match self.next_from(secs)? {
                 Some(f) if f.bgra.is_empty() => continue,
                 Some(f) if f.time + 0.02 >= secs => return Ok(Some(f)),
                 Some(_) => continue,
@@ -193,7 +312,12 @@ fn blake3_like(b: &[u8]) -> u64 {
 
 /// Makes (or reuses) a 320-px-wide JPEG thumbnail for a clip or screenshot.
 pub fn thumbnail(clip: &Path, screenshot: bool) -> Result<PathBuf> {
-    let out = thumb_path(clip);
+    thumbnail_sized(clip, screenshot, 320)
+}
+
+/// A thumbnail `width` px wide (320 for tiles, 1280 for the big clip).
+pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<PathBuf> {
+    let out = if width == 320 { thumb_path(clip) } else { thumb_path(clip).with_extension(format!("{width}.jpg")) };
     if out.exists() {
         return Ok(out);
     }
@@ -209,7 +333,7 @@ pub fn thumbnail(clip: &Path, screenshot: bool) -> Result<PathBuf> {
         }
         image::RgbImage::from_raw(f.width, f.height, rgb).ok_or_else(|| anyhow!("bad frame"))?
     };
-    let w = 320u32;
+    let w = width.min(img.width().max(1));
     let h = ((img.height() as u64 * w as u64) / img.width().max(1) as u64).max(1) as u32;
     let small = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     small.save_with_format(&out, image::ImageFormat::Jpeg)?;
@@ -217,7 +341,9 @@ pub fn thumbnail(clip: &Path, screenshot: bool) -> Result<PathBuf> {
 }
 
 /// All audio of a clip, per track, as 48 kHz stereo f32 (for the editor's waveform and playback).
-pub fn read_audio(path: &Path) -> Result<Vec<Vec<[f32; 2]>>> {
+/// Each track as 48 kHz stereo, 16-bit (half the memory of floats; long
+/// multi-track clips stay reasonable).
+pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
     mf::init_thread();
     let r = reader(path, false)?;
     let streams = audio_streams(&r);
@@ -230,13 +356,23 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[f32; 2]>>> {
         for &s in &streams {
             r.SetStreamSelection(s, true)?;
             let t = pcm_type()?;
-            r.SetCurrentMediaType(s, None, &t)?;
+            r.SetCurrentMediaType(s, None, &t).with_context(|| format!("decode audio stream {s}"))?;
         }
         loop {
             let mut idx = 0u32;
             let mut flags = 0u32;
+            let mut ts = 0i64;
             let mut sample = None;
-            r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), None, Some(&mut sample))?;
+            if let Err(e) = r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)) {
+                // Some of Medal's clips end in a way Media Foundation reports as
+                // an error rather than "end of stream", after all the audio has
+                // been read: keep what's there instead of losing all of it.
+                if tracks.iter().any(|t| !t.is_empty()) {
+                    crate::paths::log(format!("audio read stopped early in {}: {e}", path.display()));
+                    break;
+                }
+                return Err(anyhow::Error::from(e).context("read audio"));
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 && sample.is_none() {
                 // One stream ended; keep going until all have.
                 if let Some(pos) = streams.iter().position(|&s| s == idx) {
@@ -252,7 +388,15 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[f32; 2]>>> {
             let Some(t) = streams.iter().position(|&s| s == idx) else { continue };
             let bytes = mf::sample_bytes(&sample)?;
             let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
-            tracks[t].extend(floats.chunks_exact(2).map(|c| [c[0], c[1]]));
+            let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+            // Put the samples where their timestamp says: a track that starts late
+            // or has a gap must not slide out of step with the others.
+            let at = ((ts.max(0) as f64 / SEC as f64) * 48_000.0).round() as usize;
+            let have = tracks[t].len();
+            if at > have + 48 {
+                tracks[t].resize(at, [0, 0]);
+            }
+            tracks[t].extend(floats.chunks_exact(2).map(|c| [q(c[0]), q(c[1])]));
         }
     }
     Ok(tracks)
@@ -394,7 +538,15 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample = None;
-                r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)).context("read")?;
+                if let Err(e) = r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)) {
+                    // Medal clips can report an error at their very end instead of
+                    // "end of stream" (see read_audio): treat it as the end.
+                    if video_frames > 0 {
+                        crate::paths::log(format!("export read stopped early: {e}"));
+                        break;
+                    }
+                    return Err(anyhow::Error::from(e).context("read"));
+                }
                 let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
                 let is_video = streams.iter().all(|&s| s != idx);
                 if ended || ts >= s1 {

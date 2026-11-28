@@ -1,0 +1,320 @@
+//! Sharing clips with the Medal app on this PC.
+//!
+//! Medal keeps its clip library in `%APPDATA%\Medal\medal-<userId>.db`
+//! (SQLite; the `contents` table, `metadata` stored as SQLite JSONB).
+//!
+//! - Reading: Luma lists the clips in that table (read-only) and shows them
+//!   in its own library. The files stay where Medal put them.
+//! - Writing: Luma adds a row for each of its own clips, shaped like the
+//!   rows Medal's own "Import" makes (`isImport: true`), pointing at Luma's
+//!   file — nothing is copied. Rows Luma adds carry `reelClip: true` so they
+//!   can be told apart and removed. Medal's own rows are never changed.
+//!   Medal's database is backed up once before Luma writes to it.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+
+use crate::library::Clip;
+
+/// Medal's "Imported" category, used when a game can't be matched.
+const IMPORTED_CATEGORY: &str = "bvOYu0GmuA";
+
+/// The signed-in user's Medal library database (the most recently used one).
+pub fn db_path() -> Option<PathBuf> {
+    // Tests point Luma at a copy instead.
+    if let Some(p) = std::env::var_os("LUMA_MEDAL_DB") {
+        return Some(PathBuf::from(p));
+    }
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("Medal");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("medal-") || !name.ends_with(".db") || name == "medal-guest.db" {
+            continue;
+        }
+        let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+            best = Some((modified, e.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn installed() -> bool {
+    db_path().is_some()
+}
+
+fn open(read_only: bool) -> Result<Connection> {
+    let path = db_path().ok_or_else(|| anyhow!("Medal's library wasn't found on this PC"))?;
+    let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(&path, flags).with_context(|| format!("open {}", path.display()))?;
+    // Medal may be writing at the same time: wait for it rather than fail.
+    c.busy_timeout(Duration::from_secs(5))?;
+    Ok(c)
+}
+
+/// A clip from Medal's library.
+#[derive(Clone, Debug)]
+pub struct MedalClip {
+    pub path: PathBuf,
+    pub screenshot: bool,
+    pub thumbnail: Option<PathBuf>,
+    pub created: i64,
+    pub game: String,
+    pub title: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub favorite: bool,
+    pub remote_id: Option<String>,
+    /// Medal's highlights (kills, deaths, multi-kills...): seconds into the clip, name.
+    pub events: Vec<(f64, String)>,
+}
+
+/// Medal keeps a clip's highlights in two places: `bookmarks` (seconds into
+/// the clip, from the recorder) and, once uploaded, bookmark "layers" placed
+/// as a fraction of the uploaded (possibly cloud-trimmed) video.
+fn medal_events(bookmarks: Option<&str>, layers: Option<&str>, trim_a: Option<f64>, trim_b: Option<f64>, duration: f64) -> Vec<(f64, String)> {
+    let mut out: Vec<(f64, String)> = Vec::new();
+    let inside = |t: f64| t >= 0.0 && (duration <= 0.0 || t <= duration + 0.5);
+    if let Some(v) = bookmarks.and_then(|b| serde_json::from_str::<Vec<serde_json::Value>>(b).ok()) {
+        for b in v {
+            let (Some(t), Some(name)) = (b["time"].as_f64(), b["name"].as_str()) else { continue };
+            if inside(t) {
+                out.push((t, name.to_string()));
+            }
+        }
+    }
+    if let Some(v) = layers.and_then(|l| serde_json::from_str::<Vec<serde_json::Value>>(l).ok()) {
+        let (a, b) = match (trim_a, trim_b) {
+            (Some(a), Some(b)) if b > a => (a, b),
+            _ => (0.0, duration),
+        };
+        for l in v {
+            if l["type"].as_str() != Some("bookmark") {
+                continue;
+            }
+            let (Some(p), Some(name)) = (l["startTimePercentage"].as_f64(), l["data"]["bookmarkName"].as_str()) else { continue };
+            let t = a + p * (b - a);
+            // The same highlight is usually in both places.
+            if inside(t) && !out.iter().any(|(u, n)| n == name && (u - t).abs() < 1.5) {
+                out.push((t, name.to_string()));
+            }
+        }
+    }
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out
+}
+
+/// Every clip in Medal's library whose file still exists (not the ones Luma added).
+pub fn read_clips() -> Result<Vec<MedalClip>> {
+    let c = open(true)?;
+    let mut st = c.prepare(
+        "SELECT video_path, image_path, thumbnail_path, created_at,
+                json_extract(metadata, '$.title'),
+                json_extract(metadata, '$.clipDuration'),
+                json_extract(metadata, '$.width'),
+                json_extract(metadata, '$.height'),
+                json_extract(metadata, '$.isFavorited'),
+                remote_content_id,
+                json_extract(metadata, '$.remoteContent.category.categoryName'),
+                json_extract(metadata, '$.reelClip'),
+                json_extract(metadata, '$.isPlaceholder'),
+                json_extract(metadata, '$.bookmarks'),
+                json_extract(metadata, '$.remoteContent.layers'),
+                json_extract(metadata, '$.remoteContent.cloudTrim.startSeconds'),
+                json_extract(metadata, '$.remoteContent.cloudTrim.endSeconds')
+         FROM contents
+         WHERE video_path IS NOT NULL OR image_path IS NOT NULL",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<f64>>(5)?,
+            r.get::<_, Option<f64>>(6)?,
+            r.get::<_, Option<f64>>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<i64>>(11)?,
+            r.get::<_, Option<i64>>(12)?,
+            (r.get::<_, Option<String>>(13)?, r.get::<_, Option<String>>(14)?, r.get::<_, Option<f64>>(15)?, r.get::<_, Option<f64>>(16)?),
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (video, image, thumb, created, title, dur, w, h, fav, remote, category, luma, placeholder, (bookmarks, layers, trim_a, trim_b)) = row;
+        if luma == Some(1) || placeholder == Some(1) {
+            continue;
+        }
+        let screenshot = video.is_none();
+        let Some(path) = video.or(image).map(PathBuf::from) else { continue };
+        if !path.exists() {
+            continue;
+        }
+        let game = game_name(&path, category.as_deref());
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        // No title of its own: "Valorant clip" reads better than Medal's file name.
+        let title = title.filter(|t| !t.trim().is_empty() && *t != stem).unwrap_or_else(|| format!("{game} {}", if screenshot { "screenshot" } else { "clip" }));
+        out.push(MedalClip {
+            thumbnail: thumb.map(PathBuf::from).filter(|p| p.exists()),
+            created: created.map(|t| if t > 10_000_000_000 { t / 1000 } else { t }).unwrap_or(0),
+            title,
+            duration: dur.unwrap_or(0.0),
+            width: w.unwrap_or(0.0) as u32,
+            height: h.unwrap_or(0.0) as u32,
+            favorite: fav == Some(1),
+            remote_id: remote,
+            events: medal_events(bookmarks.as_deref(), layers.as_deref(), trim_a, trim_b, dur.unwrap_or(0.0)),
+            screenshot,
+            game,
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// A clip's game: Medal's category name, else the folder it's in
+/// (`C:\Medal\Clips\<Game>\...`), spelled the way Luma spells it.
+fn game_name(path: &Path, category: Option<&str>) -> String {
+    let from_folder = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let raw = match category {
+        Some(c) if !c.is_empty() && c != "Imported" => c.to_string(),
+        _ => match from_folder.as_deref() {
+            // Edits and renders keep the game in the file name: "MedalTVValorant2025…".
+            Some("Edits") | Some("render") | Some("editor") | Some("Clips") | Some("Screenshots") | None => game_from_file(&stem).unwrap_or_else(|| "Imported".into()),
+            Some("Imports") => game_from_file(&stem).unwrap_or_else(|| "Imported".into()),
+            Some(f) => f.to_string(),
+        },
+    };
+    crate::games::GAMES.iter().find(|g| g.name.eq_ignore_ascii_case(&raw)).map(|g| g.name.to_string()).unwrap_or(raw)
+}
+
+/// "MedalTVValorant20250123200953-tr-edit" → "Valorant";
+/// "Apex-Legends__2025-03-02__21-30-23" → "Apex Legends".
+fn game_from_file(stem: &str) -> Option<String> {
+    if let Some(rest) = stem.strip_prefix("MedalTV") {
+        let name: String = rest.chars().take_while(|c| !c.is_ascii_digit()).collect();
+        if !name.is_empty() {
+            // Split "CobblemonMinecraft" into words.
+            let mut out = String::new();
+            for (i, ch) in name.chars().enumerate() {
+                if i > 0 && ch.is_ascii_uppercase() && !name[..i].ends_with(|p: char| p.is_ascii_uppercase()) {
+                    out.push(' ');
+                }
+                out.push(ch);
+            }
+            return Some(out);
+        }
+    }
+    let (game, _) = stem.split_once("__")?;
+    let g = game.replace('-', " ");
+    (!g.trim().is_empty()).then_some(g)
+}
+
+/// Medal's id for a game, learned from clips already in its library.
+fn category_for(c: &Connection, game: &str) -> Option<String> {
+    let by_name: Option<String> = c
+        .query_row(
+            "SELECT category_id FROM contents
+             WHERE lower(json_extract(metadata, '$.remoteContent.category.categoryName')) = lower(?1)
+               AND category_id IS NOT NULL LIMIT 1",
+            params![game],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if by_name.is_some() {
+        return by_name;
+    }
+    // Clips Medal recorded sit in C:\Medal\Clips\<Game>\.
+    let pattern = format!("%\\Clips\\{game}\\%");
+    c.query_row("SELECT category_id FROM contents WHERE video_path LIKE ?1 AND category_id IS NOT NULL LIMIT 1", params![pattern], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Copies Medal's database next to Luma's data the first time Luma writes to it.
+fn backup_once() -> Result<()> {
+    let src = db_path().ok_or_else(|| anyhow!("no Medal library"))?;
+    let dir = crate::paths::data_dir().join("medal-db-backup");
+    let dst = dir.join(src.file_name().unwrap_or_default());
+    if dst.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    // VACUUM INTO makes a consistent copy even while Medal has it open.
+    let c = open(true)?;
+    c.execute("VACUUM INTO ?1", params![dst.to_string_lossy()])?;
+    crate::paths::log(format!("backed up Medal's library to {}", dst.display()));
+    Ok(())
+}
+
+/// Adds Luma clips to Medal's library (skipping ones already there).
+/// Returns how many were added.
+pub fn add_clips(clips: &[Clip]) -> Result<usize> {
+    let mine: Vec<&Clip> = clips.iter().filter(|c| c.source != "medal" && c.path.exists()).collect();
+    if mine.is_empty() {
+        return Ok(0);
+    }
+    backup_once()?;
+    let mut c = open(false)?;
+    let tx = c.transaction()?;
+    let mut added = 0;
+    for clip in mine {
+        let p = clip.path.to_string_lossy().to_string();
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![p], |r| r.get(0))?;
+        if exists {
+            continue;
+        }
+        let category = category_for(&tx, &clip.game).unwrap_or_else(|| IMPORTED_CATEGORY.to_string());
+        let title = if clip.title.is_empty() { clip.file_name() } else { clip.title.clone() };
+        let size = std::fs::metadata(&clip.path).map(|m| m.len()).unwrap_or(0);
+        let meta = serde_json::json!({
+            "title": title,
+            "isImport": true,
+            "reelClip": true,
+            "clipDuration": clip.duration,
+            "tags": [],
+            "width": clip.width,
+            "height": clip.height,
+            "codecName": "h264",
+            "contentSize": size,
+            "isFavorited": clip.favorite,
+        });
+        let thumb = crate::media::thumbnail(&clip.path, clip.screenshot).ok().map(|t| t.to_string_lossy().to_string());
+        let (video, image) = if clip.screenshot { (None, Some(p.clone())) } else { (Some(p.clone()), None) };
+        tx.execute(
+            "INSERT INTO contents (created_at, category_id, video_path, image_path, thumbnail_path, metadata, remote_content_id, local_content_id, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, jsonb(?6), NULL, ?7, NULL)",
+            params![clip.created, category, video, image, thumb, meta.to_string(), uuid::Uuid::new_v4().to_string()],
+        )?;
+        added += 1;
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+/// Takes back every clip Luma added to Medal's library.
+pub fn remove_luma_clips() -> Result<usize> {
+    let c = open(false)?;
+    Ok(c.execute("DELETE FROM contents WHERE json_extract(metadata, '$.reelClip') = 1", [])?)
+}
+
+/// How many of Luma's clips are in Medal's library.
+pub fn luma_clip_count() -> usize {
+    open(true)
+        .and_then(|c| Ok(c.query_row("SELECT count(*) FROM contents WHERE json_extract(metadata, '$.reelClip') = 1", [], |r| r.get::<_, i64>(0))?))
+        .map(|n| n as usize)
+        .unwrap_or(0)
+}

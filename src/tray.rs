@@ -1,7 +1,7 @@
 //! Notification-area (tray) icon with a small menu, plus balloon
 //! notifications, written directly against Win32 (copied from Neo). It runs on GPUI's own
 //! message loop (same thread), so there's no extra event loop or thread.
-//! Windows 10/11 shows the balloons as regular toasts titled "Reel" (from the
+//! Windows 10/11 shows the balloons as regular toasts titled "Luma" (from the
 //! exe's version info), with no installer or app registration needed.
 
 use std::sync::{Mutex, OnceLock};
@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayEvent {
-    /// Left click on the icon, "Open Reel" in the menu, or a notification clicked.
+    /// Left click on the icon, "Open Luma" in the menu, or a notification clicked.
     Open,
     Quit,
     /// Explorer restarted; the icon must be added again.
@@ -71,7 +71,7 @@ impl Tray {
         *EVENTS.lock().ok()? = Some(tx);
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
-            let class = wide("ReelTrayWindow");
+            let class = wide("LumaTrayWindow");
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wndproc);
             wc.hInstance = hinst;
@@ -121,7 +121,7 @@ impl Tray {
         d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = self.icon;
-        copy_wide(&mut d.szTip, "Reel");
+        copy_wide(&mut d.szTip, "Luma");
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &d);
             d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -173,9 +173,9 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open Reel").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open Luma").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit Reel").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit Luma").as_ptr());
     SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);

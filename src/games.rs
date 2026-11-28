@@ -2,7 +2,7 @@
 
 use crate::win;
 
-/// A game Reel recognises by its exe.
+/// A game Luma recognises by its exe.
 pub struct KnownGame {
     pub name: &'static str,
     pub exes: &'static [&'static str],
@@ -118,7 +118,7 @@ pub fn anti_cheat_running() -> Option<String> {
 }
 
 /// Whether a full-screen-sized window of another program is in front
-/// (used by "record unknown games" to catch games Reel doesn't know).
+/// (used by "record unknown games" to catch games Luma doesn't know).
 pub fn fullscreen_foreground() -> Option<(u32, win::Hwnd)> {
     let fg = win::foreground();
     if fg == 0 {

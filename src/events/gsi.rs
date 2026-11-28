@@ -1,6 +1,6 @@
 //! Counter-Strike 2 and Dota 2: Valve's Game State Integration. The game
 //! POSTs its state as JSON to a local URL listed in a small .cfg file in its
-//! folder; Reel writes that file and listens on 127.0.0.1:3271.
+//! folder; Luma writes that file and listens on 127.0.0.1:3271.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::{EventKind, GameEvent};
 
 const PORT: u16 = 3271;
-const AUTH: &str = "reel-gsi";
+const AUTH: &str = "luma-gsi";
 
 fn cfg_body(name: &str) -> String {
     format!(
@@ -59,14 +59,17 @@ pub fn ensure_configs() {
     for lib in steam_libraries() {
         let common = lib.join("steamapps").join("common");
         let cs2 = common.join("Counter-Strike Global Offensive").join("game").join("csgo").join("cfg");
+        // (The `_reel.cfg` files are from when Luma was called Reel.)
         if cs2.exists() {
-            let _ = std::fs::write(cs2.join("gamestate_integration_reel.cfg"), cfg_body("Reel"));
+            let _ = std::fs::write(cs2.join("gamestate_integration_luma.cfg"), cfg_body("Luma"));
+            let _ = std::fs::remove_file(cs2.join("gamestate_integration_reel.cfg"));
         }
         let dota = common.join("dota 2 beta").join("game").join("dota").join("cfg");
         if dota.exists() {
             let dir = dota.join("gamestate_integration");
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("gamestate_integration_reel.cfg"), cfg_body("Reel"));
+            let _ = std::fs::write(dir.join("gamestate_integration_luma.cfg"), cfg_body("Luma"));
+            let _ = std::fs::remove_file(dir.join("gamestate_integration_reel.cfg"));
         }
     }
 }

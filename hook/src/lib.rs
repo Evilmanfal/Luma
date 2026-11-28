@@ -1,9 +1,9 @@
-//! reel_hook.dll — Reel's in-game overlay for DirectX 11 games.
+//! luma_hook.dll — Luma's in-game overlay for DirectX 11 games.
 //!
-//! Loaded by Reel (only into games on the user's allow list, never into
+//! Loaded by Luma (only into games on the user's allow list, never into
 //! games with anti-cheat). It replaces `IDXGISwapChain::Present` in the
 //! swap chain's method table, and before each frame is shown it draws the
-//! notice picture Reel publishes in shared memory ("Local\ReelOverlay").
+//! notice picture Luma publishes in shared memory ("Local\LumaOverlay").
 //! Games that aren't DirectX 11 are left alone (the hook just passes through).
 //! All of the game's GPU state is saved and restored around our drawing.
 
@@ -63,7 +63,7 @@ fn shared() -> Option<*const u8> {
         return Some(p as *const u8);
     }
     unsafe {
-        let name: Vec<u16> = "Local\\ReelOverlay".encode_utf16().chain(Some(0)).collect();
+        let name: Vec<u16> = "Local\\LumaOverlay".encode_utf16().chain(Some(0)).collect();
         let map = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())).ok()?;
         let size = std::mem::size_of::<SharedHeader>() + (MAX_W * MAX_H * 4) as usize;
         let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, size);

@@ -4,10 +4,10 @@
 use crate::win::wide;
 use windows_sys::Win32::System::Registry::*;
 
-/// HKCU\...\Run entry so Reel starts with Windows (`--minimized` if asked).
+/// HKCU\...\Run entry so Luma starts with Windows (`--minimized` if asked).
 pub fn set_autostart(on: bool, minimized: bool) {
     let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let name = wide("Reel");
+    let name = wide("Luma");
     unsafe {
         let mut h = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE, &mut h) != 0 {
@@ -21,6 +21,8 @@ pub fn set_autostart(on: bool, minimized: bool) {
         } else {
             RegDeleteValueW(h, name.as_ptr());
         }
+        // Luma used to be called Reel: don't also start the old exe.
+        RegDeleteValueW(h, wide("Reel").as_ptr());
         RegCloseKey(h);
     }
 }
@@ -56,7 +58,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Starts Reel again as administrator (Windows asks the user). True if that started.
+/// Starts Luma again as administrator (Windows asks the user). True if that started.
 pub fn relaunch_as_admin(args: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let Ok(exe) = std::env::current_exe() else { return false };

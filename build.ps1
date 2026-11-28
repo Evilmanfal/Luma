@@ -1,14 +1,14 @@
-# Builds Reel on Windows.
+# Builds Luma on Windows.
 # Usage: ./build.ps1 [build|run|test|check] [-Release] [-Low] [-- extra cargo args]
 #
 # With a normal setup (rustup, Visual Studio Build Tools with the C++ workload)
-# just use cargo directly. If REEL_TOOLROOT points at a self-contained toolchain
+# just use cargo directly. If LUMA_TOOLROOT points at a self-contained toolchain
 # folder (rustup/, cargo-online/, tools/cmake-*/), that is used instead.
 # -Low runs the compiler at below-normal priority with 2 jobs, so a game
 # running at the same time keeps its frame rate.
 param([string]$Mode='build',[switch]$Release,[switch]$Low,[Parameter(ValueFromRemainingArguments=$true)]$Rest)
 $env:CARGO_TARGET_DIR="$PSScriptRoot/target"
-$toolRoot=$env:REEL_TOOLROOT
+$toolRoot=$env:LUMA_TOOLROOT
 if(-not $toolRoot){
     $guess=Join-Path $PSScriptRoot '../Codex/2026-10-08/can-x20/work'
     if(Test-Path $guess){$toolRoot=(Resolve-Path $guess).Path}

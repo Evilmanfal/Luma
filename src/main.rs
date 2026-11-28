@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Reel (placeholder name): a lightweight game clipping app. A replay
+//! Luma (placeholder name): a lightweight game clipping app. A replay
 //! buffer records the last seconds of gameplay with the GPU's encoder;
 //! a hotkey or a game event saves them as a clip. Clips can be edited and
 //! shared, and uploaded to a Medal account.
@@ -12,6 +12,7 @@ mod hotkeys;
 mod library;
 mod media;
 mod medal;
+mod medal_local;
 mod overlay;
 mod paths;
 mod settings;
@@ -25,11 +26,11 @@ mod win;
 
 use gpui::{px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 
-/// Only one Reel at a time (two would fight over the encoder and hotkeys).
+/// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = win::wide("Local\\ReelSingleInstance");
+    let name = win::wide("Local\\LumaSingleInstance");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
@@ -37,7 +38,7 @@ fn single_instance() -> bool {
 }
 
 fn record_test(args: &[String]) {
-    // `reel --record-test <seconds> <folder>`: records the main monitor with
+    // `luma --record-test <seconds> <folder>`: records the main monitor with
     // no window, saves one clip, prints what happened.
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let dir = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
@@ -56,10 +57,12 @@ fn record_test(args: &[String]) {
     rec.stop();
 }
 
-/// `reel --probe <clip>`: reads a clip back the way the library and editor do,
+/// `luma --probe <clip>`: reads a clip back the way the library and editor do,
 /// and exports a trimmed copy, printing what it finds.
 fn probe(args: &[String]) {
     let Some(p) = args.get(2).map(std::path::PathBuf::from) else { return };
+    // `--read-only`: don't write a frame picture or a test export next to the clip.
+    let read_only = args.iter().any(|a| a == "--read-only");
     capture::mf::init_thread();
     match media::info(&p) {
         Ok(i) => println!("info: {:.2}s {}x{} {:.2}fps audio_tracks={}", i.duration, i.width, i.height, i.fps, i.audio_tracks),
@@ -69,7 +72,12 @@ fn probe(args: &[String]) {
         Ok(r) => {
             let (mut n, mut first, mut last) = (0, None, 0.0);
             let mut keep = None;
+            let started = std::time::Instant::now();
+            println!("decoding on {} at {}x{}", if r.hardware { "GPU" } else { "CPU" }, r.width, r.height);
             while let Ok(Some(f)) = r.next() {
+                if read_only && n >= 300 {
+                    break;
+                }
                 if f.bgra.is_empty() {
                     continue;
                 }
@@ -80,14 +88,80 @@ fn probe(args: &[String]) {
                     keep = Some(f);
                 }
             }
-            println!("frames: {n} decoded, first {:?} last {last:.3}", first);
+            println!("frames: {n} decoded, first {:?} last {last:.3} ({:.0} frames/s)", first, n as f64 / started.elapsed().as_secs_f64().max(0.001));
             if let Some(f) = keep {
                 let mean: f64 = f.bgra.iter().step_by(97).map(|&b| b as f64).sum::<f64>() / (f.bgra.len() / 97) as f64;
                 println!("frame 30: {}x{} mean byte {mean:.1}", f.width, f.height);
-                let _ = media::save_frame(&f, &p.with_extension("frame30.png"));
+                if !read_only {
+                    let _ = media::save_frame(&f, &p.with_extension("frame30.png"));
+                }
             }
         }
         Err(e) => println!("frames failed: {e:#}"),
+    }
+    // Seek speed at the player's size and at full size (what each step of a timeline drag costs).
+    for w in [1280u32, 3840] {
+        if let Ok(r) = media::FrameReader::open_scaled(&p, w) {
+            let d = r.duration.max(1.0);
+            let spots: Vec<f64> = (1..=10).map(|i| d * i as f64 / 11.0 + 0.7).collect();
+            let t0 = std::time::Instant::now();
+            for &t in &spots {
+                let _ = r.frame_at(t);
+            }
+            let exact = t0.elapsed().as_secs_f64() * 100.0;
+            println!("seek at {}x{}: exact frame {exact:.0} ms (average)", r.width, r.height);
+        }
+    }
+    if read_only {
+        // Audio check that writes nothing: time to read, and each track's loudness.
+        let t0 = std::time::Instant::now();
+        match media::read_audio(&p) {
+            Ok(tracks) => {
+                println!("audio: {} track(s) read in {:.2}s", tracks.len(), t0.elapsed().as_secs_f64());
+                let names = media::audio_track_names(&p);
+                let n = tracks.iter().map(|t| t.len()).min().unwrap_or(0);
+                let rms = |t: &Vec<[i16; 2]>| (t.iter().take(n).map(|s| (s[0] as f64 / 32768.0).powi(2)).sum::<f64>() / n.max(1) as f64).sqrt();
+                for (i, t) in tracks.iter().enumerate() {
+                    let name = names.get(i).cloned().unwrap_or_default();
+                    println!("  track {i} ({name}): {:.1}s rms {:.4}", t.len() as f64 / 48_000.0, rms(t));
+                }
+                // How alike are the tracks? (correlation, 1.0 = the same sound)
+                let corr = |a: &dyn Fn(usize) -> f64, b: &dyn Fn(usize) -> f64| {
+                    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+                    for i in 0..n {
+                        let (x, y) = (a(i), b(i));
+                        ab += x * y;
+                        aa += x * x;
+                        bb += y * y;
+                    }
+                    ab / (aa.sqrt() * bb.sqrt()).max(1.0)
+                };
+                for i in 0..tracks.len() {
+                    for j in i + 1..tracks.len() {
+                        let (ti, tj) = (&tracks[i], &tracks[j]);
+                        println!("  corr track {i} vs {j}: {:.3}", corr(&|k| ti[k][0] as f64, &|k| tj[k][0] as f64));
+                    }
+                }
+                if tracks.len() >= 3 {
+                    let t0 = &tracks[0];
+                    let rest = &tracks[1..];
+                    println!("  corr track 0 vs sum of others: {:.3}", corr(&|k| t0[k][0] as f64, &|k| rest.iter().map(|t| t[k][0] as f64).sum::<f64>()));
+                }
+                // Is track 0 the sum of the others?
+                if tracks.len() >= 3 {
+                    let mut err = 0f64;
+                    let mut energy = 0f64;
+                    for i in 0..n {
+                        let sum: f64 = tracks[1..].iter().map(|t| t[i][0] as f64).sum();
+                        err += (tracks[0][i][0] as f64 - sum).powi(2);
+                        energy += (tracks[0][i][0] as f64).powi(2);
+                    }
+                    println!("  track 0 vs sum of others: difference {:.1}% of its energy", 100.0 * err / energy.max(1.0));
+                }
+            }
+            Err(e) => println!("audio failed: {e:#}"),
+        }
+        return;
     }
     match media::thumbnail(&p, false) {
         Ok(t) => println!("thumbnail: {}", t.display()),
@@ -96,7 +170,7 @@ fn probe(args: &[String]) {
     match media::read_audio(&p) {
         Ok(tracks) => {
             for (i, t) in tracks.iter().enumerate() {
-                let peak = t.iter().map(|s| s[0].abs().max(s[1].abs())).fold(0.0f32, f32::max);
+                let peak = t.iter().map(|s| (s[0] as f32 / 32768.0).abs().max((s[1] as f32 / 32768.0).abs())).fold(0.0f32, f32::max);
                 println!("audio track {i}: {:.2}s peak {peak:.3}", t.len() as f64 / 48_000.0);
             }
         }
@@ -116,7 +190,7 @@ fn probe(args: &[String]) {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("Reel v{} crashed: {info}\n{}", env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
+        let msg = format!("Luma v{} crashed: {info}\n{}", env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
         paths::log(msg);
     }));
     let args: Vec<String> = std::env::args().collect();
@@ -124,7 +198,7 @@ fn main() {
         record_test(&args);
         return;
     }
-    // `reel --medal-get <api path> <out.json>`: saves one Medal API reply (signed in) for debugging.
+    // `luma --medal-get <api path> <out.json>`: saves one Medal API reply (signed in) for debugging.
     if args.get(1).map(|s| s.as_str()) == Some("--medal-get") {
         let c = medal::Client::new();
         let r = c.get(args.get(2).map(|s| s.as_str()).unwrap_or("users/@me"));
@@ -135,8 +209,60 @@ fn main() {
         let _ = std::fs::write(args.get(3).cloned().unwrap_or_else(|| "medal.json".into()), text);
         return;
     }
+    // `luma --medal-sync-test`: reads Medal's library and adds Luma's clips to it
+    // (use LUMA_MEDAL_DB=<copy> to try it on a copy), printing what happened.
+    if args.get(1).map(|s| s.as_str()) == Some("--medal-sync-test") {
+        capture::mf::init_thread();
+        println!("db: {:?}", medal_local::db_path());
+        match medal_local::read_clips() {
+            Ok(list) => {
+                println!("medal clips with files: {}", list.len());
+                for m in list.iter().take(3) {
+                    println!("  {} | {} | {:.1}s | thumb {} | fav {} | remote {:?}", m.game, m.path.display(), m.duration, m.thumbnail.is_some(), m.favorite, m.remote_id);
+                }
+            }
+            Err(e) => println!("read failed: {e:#}"),
+        }
+        let mut lib = library::Library::load();
+        lib.rescan(std::path::Path::new(settings::load().clips_dir()));
+        let mine: Vec<library::Clip> = lib.clips.iter().filter(|c| c.source != "medal").cloned().collect();
+        println!("luma clips: {}", mine.len());
+        match medal_local::add_clips(&mine) {
+            Ok(n) => println!("added to medal: {n}"),
+            Err(e) => println!("add failed: {e:#}"),
+        }
+        match medal_local::add_clips(&mine) {
+            Ok(n) => println!("added again (should be 0): {n}"),
+            Err(e) => println!("add again failed: {e:#}"),
+        }
+        println!("luma clips in medal: {}", medal_local::luma_clip_count());
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--probe") {
         probe(&args);
+        return;
+    }
+    // Reads the audio of every clip Medal knows about; lists the ones that fail or are silent.
+    if args.get(1).map(|s| s.as_str()) == Some("--audio-scan") {
+        let clips = medal_local::read_clips().unwrap_or_default();
+        let (mut ok, mut bad) = (0, 0);
+        for c in &clips {
+            if !c.path.exists() {
+                continue;
+            }
+            match media::read_audio(&c.path) {
+                Ok(t) if t.iter().any(|t| !t.is_empty()) => ok += 1,
+                Ok(t) => {
+                    bad += 1;
+                    println!("no audio ({} tracks): {}", t.len(), c.path.display());
+                }
+                Err(e) => {
+                    bad += 1;
+                    println!("failed: {}: {e:#}", c.path.display());
+                }
+            }
+        }
+        println!("{ok} clips with audio, {bad} without");
         return;
     }
     // "Always run as administrator": ask Windows to start an elevated copy.
@@ -150,13 +276,24 @@ fn main() {
         return;
     }
     let hidden = args.iter().any(|a| a == "--minimized");
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
+        // Inter Tight (SIL Open Font License, assets/fonts/OFL.txt), built into the exe.
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-Regular.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-Medium.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-SemiBold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-Bold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-ExtraBold.ttf")),
+        ];
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            paths::log(format!("couldn't load Inter Tight: {e:#}"));
+        }
         let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Reel".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some("Luma".into()), ..Default::default() }),
                 window_min_size: Some(size(px(1000.), px(620.))),
                 show: !hidden,
                 focus: !hidden,

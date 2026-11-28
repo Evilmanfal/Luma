@@ -2,10 +2,10 @@
 //!
 //! 1. A click-through, never-focused, topmost layered window drawn with GDI
 //!    (works over borderless games, safe with every anti-cheat).
-//! 2. Optionally, inside the game itself through `reel_hook.dll` (a DirectX 11
-//!    Present hook). Reel only injects it into games on the user's allow list
+//! 2. Optionally, inside the game itself through `luma_hook.dll` (a DirectX 11
+//!    Present hook). Luma only injects it into games on the user's allow list
 //!    that have no anti-cheat, and never while an anti-cheat process runs.
-//!    Both read the same picture, which Reel writes to shared memory.
+//!    Both read the same picture, which Luma writes to shared memory.
 
 use std::time::{Duration, Instant};
 
@@ -17,12 +17,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::wide;
 
-pub const SHARED_NAME: &str = "Local\\ReelOverlay";
+pub const SHARED_NAME: &str = "Local\\LumaOverlay";
 pub const MAX_W: u32 = 640;
 pub const MAX_H: u32 = 160;
-pub const MAGIC: u32 = 0x5245_454C; // "REEL"
+pub const MAGIC: u32 = 0x5245_454C; // "REEL" (kept from the old name)
 
-/// Layout of the shared picture (read by reel_hook.dll too; keep in sync with hook/src/lib.rs).
+/// Layout of the shared picture (read by luma_hook.dll too; keep in sync with hook/src/lib.rs).
 #[repr(C)]
 pub struct SharedHeader {
     pub magic: u32,
@@ -59,7 +59,7 @@ pub fn corner_index(name: &str) -> u32 {
 impl Overlay {
     pub fn start(window_enabled: bool, corner: u32) -> Overlay {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("reel-overlay".into()).spawn(move || run(rx, window_enabled, corner)).expect("overlay thread");
+        std::thread::Builder::new().name("luma-overlay".into()).spawn(move || run(rx, window_enabled, corner)).expect("overlay thread");
         Overlay { tx }
     }
 
@@ -242,7 +242,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 fn create_window() -> HWND {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class = wide("ReelOverlayWindow");
+        let class = wide("LumaOverlayWindow");
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
@@ -362,7 +362,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
 
 // ---------------- injection ----------------
 
-/// Why Reel won't inject into a game, or None if it's allowed.
+/// Why Luma won't inject into a game, or None if it's allowed.
 pub fn inject_blocked(game: &crate::games::RunningGame, allow: &[String]) -> Option<String> {
     if game.anti_cheat {
         return Some(format!("{} uses anti-cheat; using the overlay window instead", game.name));
@@ -378,7 +378,7 @@ pub fn inject_blocked(game: &crate::games::RunningGame, allow: &[String]) -> Opt
 
 static INJECTED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
 
-/// Loads reel_hook.dll (next to reel.exe) into the game with LoadLibraryW.
+/// Loads luma_hook.dll (next to luma.exe) into the game with LoadLibraryW.
 pub fn inject(pid: u32) -> anyhow::Result<()> {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -386,9 +386,9 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
     if INJECTED.lock().contains(&pid) {
         return Ok(());
     }
-    let dll = std::env::current_exe()?.with_file_name("reel_hook.dll");
+    let dll = std::env::current_exe()?.with_file_name("luma_hook.dll");
     if !dll.exists() {
-        anyhow::bail!("reel_hook.dll is missing next to reel.exe");
+        anyhow::bail!("luma_hook.dll is missing next to luma.exe");
     }
     let path = wide(&dll.to_string_lossy());
     unsafe {

@@ -1,11 +1,11 @@
-[package]
-name = "reel-hook"
-version = "0.1.0"
+﻿[package]
+name = "luma-hook"
+version = "0.2.0"
 edition = "2021"
-description = "Reel's in-game overlay: a DirectX 11 Present hook that draws Reel's notices. Only ever loaded into games without anti-cheat."
+description = "Luma's in-game overlay: a DirectX 11 Present hook that draws Luma's notices. Only ever loaded into games without anti-cheat."
 
 [lib]
-name = "reel_hook"
+name = "luma_hook"
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 

@@ -186,7 +186,7 @@ impl Recorder {
             let (ring, shared, running, me) = (self.ring.clone(), self.video.clone(), self.running.clone(), self.clone());
             threads.push(
                 std::thread::Builder::new()
-                    .name("reel-video".into())
+                    .name("luma-video".into())
                     .spawn(move || {
                         let watcher = {
                             let shared = shared.clone();
@@ -268,7 +268,7 @@ impl Recorder {
             let (ring, running) = (self.ring.clone(), self.running.clone());
             threads.push(
                 std::thread::Builder::new()
-                    .name(format!("reel-audio-{src:?}"))
+                    .name(format!("luma-audio-{src:?}"))
                     .spawn(move || {
                         if let Err(e) = audio::run(acfg, ring, shared, running, clock) {
                             crate::paths::log(format!("{src:?} audio stopped: {e:#}"));

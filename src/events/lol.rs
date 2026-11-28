@@ -69,7 +69,7 @@ pub fn run(game: String, tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicB
             if e.id >= seen {
                 seen = e.id + 1;
             }
-            // Don't clip everything that happened before Reel started watching.
+            // Don't clip everything that happened before Luma started watching.
             if first {
                 continue;
             }

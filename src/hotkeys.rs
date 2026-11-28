@@ -65,7 +65,7 @@ impl HotkeyWatcher {
         {
             let (keys, capture, stop) = (keys.clone(), capture.clone(), stop.clone());
             std::thread::Builder::new()
-                .name("reel-hotkeys".into())
+                .name("luma-hotkeys".into())
                 .spawn(move || {
                     let mut was_down = [false; 256];
                     while !stop.load(Ordering::Relaxed) {

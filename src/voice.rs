@@ -39,7 +39,7 @@ pub fn start(phrase: &str, on_phrase: impl Fn() + Send + Sync + 'static) -> Resu
     let phrase = phrase.to_string();
     let stop2 = stop.clone();
     std::thread::Builder::new()
-        .name("reel-voice".into())
+        .name("luma-voice".into())
         .spawn(move || {
             crate::capture::mf::init_thread();
             let setup = || -> Result<(SpeechRecognizer, SpeechContinuousRecognitionSession)> {

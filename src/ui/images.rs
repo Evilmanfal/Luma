@@ -61,6 +61,37 @@ pub fn clip_thumb(clip: &Path, screenshot: bool, cx: &mut App) -> Option<PathBuf
     })
 }
 
+/// A small (320 px) copy of a big picture — Medal's thumbnails are 1680 px,
+/// and hundreds of those at full size would use gigabytes of memory.
+pub fn small_copy(src: &Path, cx: &mut App) -> Option<PathBuf> {
+    let key = format!("small:{}", src.display());
+    let src = src.to_path_buf();
+    request(key, cx, move || {
+        let out = crate::paths::thumbs_dir().join(format!("{:016x}.s.jpg", hash(&src.to_string_lossy())));
+        let fresh = |o: &Path| -> bool {
+            let (Ok(a), Ok(b)) = (std::fs::metadata(o).and_then(|m| m.modified()), std::fs::metadata(&src).and_then(|m| m.modified())) else { return false };
+            a >= b
+        };
+        if fresh(&out) {
+            return Some(out);
+        }
+        let img = image::open(&src).ok()?;
+        let small = img.resize(320, 320 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle);
+        small.to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).ok()?;
+        Some(out)
+    })
+}
+
+/// A large, sharp picture of a clip for the featured spot (1280 px wide).
+pub fn clip_hero(clip: &Path, screenshot: bool, cx: &mut App) -> Option<PathBuf> {
+    let key = format!("hero:{}", clip.display());
+    let clip = clip.to_path_buf();
+    request(key, cx, move || {
+        crate::capture::mf::init_thread();
+        crate::media::thumbnail_sized(&clip, screenshot, 1280).ok()
+    })
+}
+
 /// Forgets a clip's thumbnail (after an edit).
 pub fn forget_thumb(clip: &Path, cx: &mut App) {
     state(cx).files.remove(&format!("clip:{}", clip.display()));

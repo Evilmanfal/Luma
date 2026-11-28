@@ -1,17 +1,17 @@
 [package]
-name = "reel"
-version = "0.1.0"
+name = "luma"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.90"
-description = "A lightweight game clipping client (placeholder name)."
+description = "Luma: a lightweight game clipping app for Windows."
 
 [[bin]]
-name = "reel"
+name = "luma"
 path = "src/main.rs"
 
 [workspace]
 members = [".", "hook"]
-# `cargo build` builds reel.exe and reel_hook.dll together.
+# `cargo build` builds luma.exe and luma_hook.dll together.
 default-members = [".", "hook"]
 
 [dependencies]
@@ -28,6 +28,8 @@ parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 tiny_http = "0.12"
 nnnoiseless = { version = "0.5", default-features = false }
+# Reads/writes Medal's local library (SQLite with JSONB, needs SQLite 3.45+).
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"

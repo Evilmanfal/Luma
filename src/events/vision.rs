@@ -1,8 +1,8 @@
 //! Screen-reading auto-clip for games without an event API (Valorant,
-//! Fortnite, Apex, Overwatch...). It only looks at frames Reel already
+//! Fortnite, Apex, Overwatch...). It only looks at frames Luma already
 //! captures; nothing touches the game.
 //!
-//! Each game has a screen area where its kill notice appears. Reel learns
+//! Each game has a screen area where its kill notice appears. Luma learns
 //! what that notice looks like from examples the player "teaches" it
 //! (Settings → Auto-clip → Teach, then press the teach hotkey right when the
 //! notice is on screen). Afterwards a frame that matches a learned example

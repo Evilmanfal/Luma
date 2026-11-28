@@ -1,11 +1,13 @@
 //! The app window and everything that runs behind it: recording follows the
 //! game, hotkeys and auto-clip save clips, uploads go to Medal, and the tray
-//! icon keeps Reel around when the window is closed.
+//! icon keeps Luma around when the window is closed.
 
 mod clips;
 mod editor;
 mod images;
+pub mod icons;
 mod medal_page;
+mod scroller;
 mod settings_page;
 pub mod theme;
 
@@ -73,6 +75,20 @@ pub struct AppView {
     pub favorites_only: bool,
     pub search: Entity<TextInput>,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
+    /// A settings "Custom" value being typed: (which setting, the box).
+    pub custom_edit: Option<(String, Entity<TextInput>)>,
+    /// Audio settings volume sliders (0 = game & system, 1 = mic): which is
+    /// being dragged, and where each is on screen.
+    pub vol_drag: Option<usize>,
+    pub vol_bounds: [std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 2],
+    /// The Clips page's scroll position, slider and middle-mouse autoscroll.
+    pub scroll: scroller::Scroller,
+    /// The clip shown big on the Clips page.
+    pub selected: Option<PathBuf>,
+    /// The "…" menu under the big clip is open.
+    pub more_open: bool,
+    /// A right-click menu: which clip, and where the mouse was.
+    pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
     pub confirm_delete: Option<PathBuf>,
 
     pub editor: Option<editor::Editor>,
@@ -124,12 +140,19 @@ impl AppView {
         let overlay = Overlay::start(settings.overlay.window_overlay, overlay::corner_index(&settings.overlay.corner));
         let (event_tx, event_rx) = async_channel::unbounded();
 
-        let search = cx.new(|cx| TextInput::new(cx, "Search clips", ""));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
+        cx.observe(&search, |this: &mut AppView, input, cx| {
+            // Typing in the search box shows the matching clips.
+            if this.page != Page::Clips && !input.read(cx).text().is_empty() {
+                this.page = Page::Clips;
+            }
+            cx.notify();
+        })
+        .detach();
         let clips_dir_input = cx.new(|cx| TextInput::new(cx, "Clips folder", &settings.storage.clips_dir));
         let custom_game_input = cx.new(|cx| TextInput::new(cx, "game.exe", ""));
         let file_name_input = cx.new(|cx| TextInput::new(cx, "{game} {date} {time}", &settings.storage.file_name));
-        let phrase_input = cx.new(|cx| TextInput::new(cx, "Reel clip that", &settings.voice.phrase));
+        let phrase_input = cx.new(|cx| TextInput::new(cx, "Luma clip that", &settings.voice.phrase));
         let sound_input = cx.new(|cx| TextInput::new(cx, "C:\\path\\to\\sound.wav", &settings.sounds.custom_sound));
         let (voice_tx, voice_rx) = async_channel::unbounded();
 
@@ -156,6 +179,13 @@ impl AppView {
             favorites_only: false,
             search,
             rename: None,
+            custom_edit: None,
+            vol_drag: None,
+            vol_bounds: Default::default(),
+            scroll: Default::default(),
+            selected: None,
+            more_open: false,
+            context_menu: None,
             confirm_delete: None,
             editor: None,
             medal: medal_page::MedalState::new(cx),
@@ -176,6 +206,8 @@ impl AppView {
             ticks: 0,
         };
         this.setup_tray(cx);
+        this.sync_medal_clips(cx);
+        this.push_to_medal(cx);
         this.apply_system_settings();
         this.restart_voice();
         // "Clip that" heard: save a clip.
@@ -293,6 +325,8 @@ impl AppView {
         }
         // Settings that need the encoder restarted are picked up on the next tick.
         self.tick(cx);
+        self.sync_medal_clips(cx);
+        self.push_to_medal(cx);
         cx.notify();
     }
 
@@ -320,6 +354,55 @@ impl AppView {
                 self.voice_error = Some(format!("{e:#}"));
             }
         }
+    }
+
+    /// Shows the Medal app's clips (read from its library on this PC).
+    pub fn sync_medal_clips(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.show_medal_clips {
+            if self.library.drop_medal() {
+                self.library.save();
+                cx.notify();
+            }
+            return;
+        }
+        if !crate::medal_local::installed() {
+            return;
+        }
+        spawn_job(cx, crate::medal_local::read_clips, |this, r, cx| match r {
+            Ok(list) => {
+                if this.settings.storage.show_medal_clips && this.library.sync_medal(list) {
+                    this.library.save();
+                    cx.notify();
+                }
+            }
+            Err(e) => crate::paths::log(format!("reading Medal's library: {e:#}")),
+        });
+    }
+
+    /// Adds Luma's clips that aren't in the Medal app's library yet.
+    pub fn push_to_medal(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.add_to_medal || !crate::medal_local::installed() {
+            return;
+        }
+        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal").cloned().collect();
+        if clips.is_empty() {
+            return;
+        }
+        spawn_job(
+            cx,
+            move || {
+                crate::capture::mf::init_thread();
+                crate::medal_local::add_clips(&clips)
+            },
+            |this, r, cx| match r {
+                Ok(0) => {}
+                Ok(n) => {
+                    crate::paths::log(format!("added {n} clip(s) to Medal's library"));
+                    this.notify(format!("Added {n} clip{} to Medal's library", if n == 1 { "" } else { "s" }), true, cx);
+                }
+                Err(e) => crate::paths::log(format!("adding clips to Medal: {e:#}")),
+            },
+        );
     }
 
     /// Clip length for the current game (per-game override or the normal one).
@@ -375,7 +458,7 @@ impl AppView {
                 self.event_stop = Some(stop);
                 self.maybe_inject(g);
             } else if self.game.is_some() && self.settings.app.auto_focus {
-                // Medal's "auto focus": the game closed, bring Reel up.
+                // Medal's "auto focus": the game closed, bring Luma up.
                 if let Some(h) = self.hwnd {
                     crate::tray::show_window(h);
                 }
@@ -412,7 +495,7 @@ impl AppView {
             if !was && self.recorder.is_recording() {
                 self.overlay.send(overlay::Command::Recording(true));
                 if self.settings.overlay.show_recording_start && game_allowed {
-                    self.overlay.toast("Reel is recording", format!("{} to save a clip", self.settings.hotkeys.save_clip.label()));
+                    self.overlay.toast("Luma is recording", format!("{} to save a clip", self.settings.hotkeys.save_clip.label()));
                 }
             }
         } else if self.recorder.is_recording() {
@@ -440,8 +523,16 @@ impl AppView {
             }
         }
         if let Some(msg) = crate::events::vision::LAST_TEACH.lock().take() {
-            self.overlay.toast("Reel", msg.clone());
+            self.overlay.toast("Luma", msg.clone());
             self.notify(msg, true, cx);
+        }
+        // The Medal app's library: new Medal clips every 2 minutes; Luma clips
+        // (new ones and edits) are added every 30 seconds.
+        if self.ticks % 120 == 60 {
+            self.sync_medal_clips(cx);
+        }
+        if self.ticks % 30 == 15 {
+            self.push_to_medal(cx);
         }
         // Low disk space (checked every minute, warned at most every 10 minutes).
         if self.ticks % 60 == 1 {
@@ -613,6 +704,7 @@ impl AppView {
                 if up && self.medal.signed_in() {
                     self.upload(path, cx);
                 }
+                self.push_to_medal(cx);
                 let st = &self.settings.storage;
                 if st.auto_delete {
                     let n = self.library.enforce_limit(st.limit_gb, st.only_delete_long);
@@ -637,7 +729,7 @@ impl AppView {
                 cx.notify();
             }
             RecorderEvent::Error(e) => {
-                self.overlay.toast("Reel", e.clone());
+                self.overlay.toast("Luma", e.clone());
                 self.notify(e, false, cx);
             }
             RecorderEvent::SessionStarted | RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
@@ -706,65 +798,24 @@ impl AppView {
         self.uploads.iter().rev().find(|u| u.path == path)
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.recorder.state();
-        let rec = self.recorder.is_recording();
-        let secs = self.recorder.buffered_secs();
-        let mem = self.recorder.ring.lock().memory_bytes();
-        let session = self.recorder.session_running();
-        let label: SharedString = if let (true, Some(d)) = (rec, session) {
-            let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
-            format!("Full recording {what} · {}", duration(d.as_secs_f64())).into()
-        } else if rec {
-            let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
-            format!("Recording {what} · {:.0}s buffered · {} in memory", secs, crate::library::human_size(mem as u64)).into()
-        } else if self.paused {
-            "Recording paused".into()
-        } else if !self.settings.recording.enabled {
-            "Recording is off (Settings → Recorder)".into()
-        } else {
-            "Waiting for a game".into()
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(20.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(div().size(px(9.)).rounded(px(9.)).bg(rgb(if rec { RED } else { MUTED })))
-            .child(div().text_size(px(13.)).child(label))
-            .when(rec && !st.encoder.is_empty(), |d| d.child(muted(st.encoder.clone())))
-            .child(div().flex_1())
-            .child(
-                primary("save-now", format!("Save clip ({})", self.settings.hotkeys.save_clip.label()))
-                    .on_click(cx.listener(|this, _, _, cx| this.save_clip("hotkey", this.clip_len(), cx))),
-            )
-            .child(
-                button("session-toggle", if session.is_some() { "Stop full recording" } else { "Full recording" })
-                    .when(session.is_some(), |d| d.text_color(rgb(RED)).border_color(rgb(RED)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-            )
-            .child(button("rec-toggle", if rec { "Stop" } else { "Record" }).on_click(cx.listener(|this, _, _, cx| this.on_action(Action::ToggleRecording, cx))))
-    }
-
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
+    /// The top bar: logo, page tabs, search, recording pill and the save buttons.
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap(px(6.))
                 .px(px(12.))
                 .py(px(8.))
                 .rounded(px(8.))
-                .text_size(px(14.))
                 .cursor_pointer()
                 .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                 .child(label)
-                .children(badge.map(|b| div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(0x0c1a17)).text_size(px(11.)).child(b)))
+                .children(badge.map(|b| {
+                    div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)).text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).child(b)
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.page = page;
                     if page == Page::Medal {
@@ -774,40 +825,143 @@ impl AppView {
                 }))
         };
         let unread = self.medal.unread();
-        div()
-            .w(px(200.))
+
+        // Recording pill: "Valorant · 30s", with a glowing dot while recording.
+        let st = self.recorder.state();
+        let rec = self.recorder.is_recording();
+        let session = self.recorder.session_running();
+        let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
+        let (pill_text, live): (String, bool) = if let (true, Some(d)) = (rec, session) {
+            (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
+        } else if rec {
+            (format!("{what} · {:.0}s", self.recorder.buffered_secs().min(self.clip_len() as f64)), true)
+        } else if self.paused {
+            ("Paused".into(), false)
+        } else if !self.settings.recording.enabled {
+            ("Recording off".into(), false)
+        } else {
+            ("Waiting for a game".into(), false)
+        };
+        let dot = div()
+            .size(px(16.))
             .flex_none()
-            .h_full()
-            .bg(rgb(SIDEBAR))
-            .border_r_1()
-            .border_color(rgb(BORDER))
+            .rounded(px(99.))
             .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(12.))
+            .items_center()
+            .justify_center()
+            .when(live, |d| d.bg(rgba(0xff5a3c33)))
+            .child(div().size(px(8.)).rounded(px(99.)).bg(rgb(if live { ACCENT } else { MUTED })));
+        let mem = self.recorder.ring.lock().memory_bytes();
+        let pill = div()
+            .id("rec-pill")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .pl(px(8.))
+            .pr(px(12.))
+            .rounded(px(99.))
+            .bg(rgb(PANEL_2))
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child(dot)
+            .child(pill_text)
+            .tooltip({
+                let tip = if rec {
+                    format!("{} · {} in memory · click to pause", st.encoder, crate::library::human_size(mem as u64))
+                } else {
+                    "Click to start recording".to_string()
+                };
+                move |_, cx| cx.new(|_| Tip(tip.clone())).into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.on_action(Action::ToggleRecording, cx)));
+
+        let search = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w(px(260.))
+            .h(px(36.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(icons::icon("search", 16., rgb(MUTED)))
+            .child(div().flex_1().min_w(px(0.)).child(self.search.clone()));
+
+        let session_btn = match session {
+            Some(_) => div()
+                .id("session-stop")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(36.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(rgba(0xff5a3c26))
+                .text_color(rgb(ACCENT))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xff5a3c40)))
+                .child(icons::icon("stop", 14., rgb(ACCENT)))
+                .child("Stop")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
+            None => icon_button("session-start", "film", 36.)
+                .tooltip(|_, cx| cx.new(|_| Tip("Start a full-length recording".into())).into())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
+        };
+
+        div()
+            .h(px(56.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(28.))
+            .px(px(28.))
+            .border_b_1()
+            .border_color(rgb(LINE))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(8.))
-                    .pb(px(14.))
-                    .child(gpui::img(logo()).size(px(24.)).flex_none())
-                    .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Reel")),
+                    .text_size(px(19.))
+                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                    .child(icons::icon("sparkle", 18., rgb(ACCENT)))
+                    .child("Luma"),
             )
-            .child(item("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, Some(self.library.clips.len().to_string())))
-            .when(self.editor.is_some(), |d| d.child(item("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
-            .child(item("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
-            .child(item("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None))
-            .child(div().flex_1())
             .child(
                 div()
-                    .px(px(8.))
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(muted(format!("{} clips · {}", self.library.clips.len(), crate::library::human_size(self.library.total_bytes()))))
-                    .child(muted(format!("v{}", env!("CARGO_PKG_VERSION")))),
+                    .gap(px(4.))
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
+                    .when(self.editor.is_some(), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
+                    .child(tab("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
+                    .child(tab("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None)),
+            )
+            .child(div().flex_1())
+            .child(search)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(pill)
+                    .child(session_btn)
+                    .child(
+                        primary("save-now", "Save clip")
+                            .tooltip({
+                                let k = self.settings.hotkeys.save_clip.label();
+                                move |_, cx| cx.new(|_| Tip(format!("Saves the last seconds · {k}"))).into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.save_clip("hotkey", this.clip_len(), cx))),
+                    ),
             )
     }
 }
@@ -818,60 +972,131 @@ impl Focusable for AppView {
     }
 }
 
+/// A small tooltip bubble.
+pub struct Tip(pub String);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .font_family(FONT)
+            .child(self.0.clone())
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
-            Page::Clips => clips::render(self, cx).into_any_element(),
+            Page::Clips => {
+                let t0 = std::time::Instant::now();
+                let e = clips::render(self, window, cx);
+                if std::env::var_os("LUMA_PERF").is_some() {
+                    crate::paths::log(format!("perf clips render {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0));
+                }
+                e
+            }
             Page::Editor => editor::render(self, window, cx),
             Page::Medal => medal_page::render(self, cx),
             Page::Settings => settings_page::render(self, cx),
         };
+        let scroll_body = div()
+            .id(match self.page {
+                Page::Clips => "body-clips",
+                Page::Editor => "body-editor",
+                Page::Medal => "body-medal",
+                Page::Settings => "body-settings",
+            })
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(body);
+        // The Clips page gets a scroll slider and middle-mouse autoscroll.
+        let page_body = if self.page == Page::Clips {
+            let tracked = scroll_body.track_scroll(&self.scroll.handle);
+            scroller::wrap(self, tracked, window, cx)
+        } else {
+            scroll_body.into_any_element()
+        };
         let toast = self.toast.as_ref().map(|(msg, ok, _)| {
             div()
                 .absolute()
-                .bottom(px(20.))
-                .right(px(20.))
-                .max_w(px(420.))
+                .bottom(px(24.))
+                .right(px(28.))
+                .max_w(px(440.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
                 .px(px(14.))
-                .py(px(10.))
-                .rounded(px(8.))
+                .py(px(12.))
+                .rounded(px(12.))
                 .bg(rgb(PANEL_2))
                 .border_1()
-                .border_color(rgb(if *ok { ACCENT } else { RED }))
-                .text_size(px(13.))
+                .border_color(rgb(BORDER))
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .rounded(px(99.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(if *ok { ACCENT } else { RED }))
+                        .child(icons::icon(if *ok { "check" } else { "x" }, 14., rgb(ON_ACCENT))),
+                )
                 .child(msg.clone())
         });
         div()
             .size_full()
             .relative()
             .flex()
+            .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family(FONT)
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
-            .child(self.sidebar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(self.status_bar(cx))
-                    .child(
-                        div()
-                            .id(match self.page {
-                                Page::Clips => "body-clips",
-                                Page::Editor => "body-editor",
-                                Page::Medal => "body-medal",
-                                Page::Settings => "body-settings",
-                            })
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .child(body),
-                    ),
-            )
+            // Editor keys: Space plays/pauses, Esc leaves the maximized video.
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                if this.page != Page::Editor || this.editor.is_none() {
+                    return;
+                }
+                let renaming = this.editor.as_ref().map(|ed| ed.title_input.is_some()).unwrap_or(false);
+                let fullscreen = this.editor.as_ref().map(|ed| ed.fullscreen).unwrap_or(false);
+                // Typing in a text box (the search, the rename box): keys are text.
+                let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                match e.keystroke.key.as_str() {
+                    "escape" if renaming => editor::cancel_rename(this, window, cx),
+                    "escape" if fullscreen => {
+                        editor::set_fullscreen(this, false, window);
+                        cx.notify();
+                    }
+                    "escape" => {
+                        // Back to the clips (the editor stays open in its tab).
+                        this.page = Page::Clips;
+                        if let Some(ed) = this.editor.as_mut() {
+                            ed.pause();
+                        }
+                        this.focus.focus(window);
+                        cx.notify();
+                    }
+                    "space" if !typing => {
+                        editor::toggle_play(this);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
+            .child(page_body)
             .children(toast)
     }
 }
@@ -880,5 +1105,5 @@ pub type Shared<T> = Arc<Mutex<T>>;
 
 fn logo() -> Arc<gpui::Image> {
     static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/reel.png").to_vec()))).clone()
+    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/luma.png").to_vec()))).clone()
 }

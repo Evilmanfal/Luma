@@ -3,11 +3,12 @@
 //! minus Premium/billing, Medal Cloud, quests, the Discord bot, ads and
 //! café/shared-PC modes.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, SharedString};
+use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Window};
 
 use super::theme::*;
 use super::AppView;
 use crate::settings::{AutoUpload, CaptureMode, Codec, Hotkey, PRESETS};
+use crate::text_input::{Submitted, TextInput};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -58,7 +59,7 @@ fn page(title_text: &str, hint: &str) -> Div {
 }
 
 fn group(name: &str) -> Div {
-    card().flex().flex_col().gap(px(2.)).mb(px(12.)).when(!name.is_empty(), |d| d.child(div().pb(px(6.)).child(section(name.to_uppercase()))))
+    card().flex().flex_col().gap(px(2.)).mb(px(12.)).when(!name.is_empty(), |d| d.child(div().pb(px(6.)).child(caps(name.to_uppercase()))))
 }
 
 /// A row of chips; `pick` gets the chosen value.
@@ -73,6 +74,91 @@ fn choices<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&str
         })));
     }
     row
+}
+
+/// What a typed custom value may be.
+#[derive(Clone, Copy)]
+struct CustomRange {
+    min: u32,
+    max: u32,
+    /// Shown after the box ("seconds", "fps"...).
+    unit: &'static str,
+    /// How the chosen value reads on the Custom chip.
+    show: fn(u32) -> String,
+}
+
+/// Preset chips plus "Custom": click it to type any value (Enter or
+/// clicking away keeps it, Esc cancels).
+fn choices_custom(this: &AppView, id: &'static str, current: u32, options: &[(&str, u32)], range: CustomRange, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, u32) + Clone + 'static) -> Div {
+    let mut row = choices(id, current, options, cx, pick.clone()).items_center();
+    let is_custom = !options.iter().any(|(_, v)| *v == current);
+    let editing = this.custom_edit.as_ref().filter(|(k, _)| k == id).map(|(_, i)| i.clone());
+    match editing {
+        Some(input) => {
+            let pick2 = pick.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id}-custom-edit")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(field(input).w(px(86.)).h(px(32.)).border_color(rgb(ACCENT)))
+                    .child(muted(range.unit))
+                    .on_mouse_down_out(cx.listener(move |this, _, window, cx| commit_custom(this, id, range, &pick2, window, cx))),
+            );
+        }
+        None => {
+            let label = if is_custom { format!("Custom · {}", (range.show)(current)) } else { "Custom".to_string() };
+            row = row.child(chip(SharedString::from(format!("{id}-custom")), label, is_custom).on_click(cx.listener(move |this, _, window, cx| {
+                let start = this_value(this, id).to_string();
+                let input = cx.new(|cx| {
+                    let mut t = TextInput::new(cx, "", &start);
+                    t.select_everything(cx);
+                    t
+                });
+                input.read(cx).focus_handle(cx).focus(window);
+                let pick = pick.clone();
+                cx.subscribe_in(&input, window, move |this, _, _: &Submitted, window, cx| commit_custom(this, id, range, &pick, window, cx)).detach();
+                this.custom_edit = Some((id.to_string(), input));
+                cx.notify();
+            })));
+        }
+    }
+    row
+}
+
+/// The current value of a setting that has a Custom box.
+fn this_value(this: &AppView, id: &str) -> u32 {
+    let r = &this.settings.recording;
+    match id {
+        "len" => r.clip_seconds,
+        "fps" => r.fps,
+        "br" => r.bitrate_mbps,
+        _ => 0,
+    }
+}
+
+fn commit_custom(this: &mut AppView, id: &str, range: CustomRange, pick: &impl Fn(&mut AppView, u32), window: &mut Window, cx: &mut Context<AppView>) {
+    let Some((key, input)) = this.custom_edit.take() else { return };
+    if key != id {
+        this.custom_edit = Some((key, input));
+        return;
+    }
+    let text = input.read(cx).text().trim().to_ascii_lowercase();
+    // Clip lengths may be typed as "90", "2:30" or "3m".
+    let parsed = if let Some((m, s)) = text.split_once(':') {
+        m.trim().parse::<u32>().ok().zip(s.trim().parse::<u32>().ok()).map(|(m, s)| m * 60 + s)
+    } else if let Some(m) = text.strip_suffix("min").or_else(|| text.strip_suffix('m')) {
+        m.trim().parse::<f32>().ok().map(|m| (m * 60.0).round() as u32)
+    } else {
+        text.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ').parse::<f32>().ok().map(|v| v.round() as u32)
+    };
+    if let Some(v) = parsed {
+        pick(this, v.clamp(range.min, range.max));
+        this.save_settings(cx);
+    }
+    this.focus.focus(window);
+    cx.notify();
 }
 
 /// A switch bound to a setting.
@@ -133,7 +219,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let current = this.settings_section;
     let mut nav = div().w(px(210.)).flex_none().flex().flex_col().gap(px(2.)).pr(px(16.));
     for (group_name, items) in SECTIONS {
-        nav = nav.child(div().pt(px(12.)).pb(px(4.)).px(px(10.)).child(section(group_name.to_string())));
+        nav = nav.child(div().pt(px(12.)).pb(px(4.)).px(px(10.)).child(caps(group_name.to_string())));
         for (sec, label) in *items {
             let sec = *sec;
             let active = current == sec;
@@ -176,7 +262,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         Section::Voice => voice(this, cx),
         Section::Advanced => advanced(this, cx),
     };
-    div().p(px(20.)).flex().child(nav).child(div().flex_1().min_w(px(0.)).max_w(px(860.)).child(body)).into_any_element()
+    div().px(px(28.)).py(px(24.)).flex().child(nav).child(div().flex_1().min_w(px(0.)).max_w(px(860.)).child(body)).into_any_element()
 }
 
 fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -193,7 +279,7 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         })));
     }
     let encoder = this.recorder.state().encoder;
-    page("Recorder", "How Reel records your games.")
+    page("Recorder", "How Luma records your games.")
         .child(
             group("")
                 .child(switch("rec-on", "Recording enabled", "Keep a replay buffer running while you play, so you can clip any moment", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
@@ -208,7 +294,7 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         )
         .child(
             group("Encoder")
-                .child(setting_row("Video codec", "H.264 plays everywhere. AV1 and HEVC are smaller at the same quality. HEVC clips need Microsoft's \"HEVC Video Extensions\" to play and edit in Reel and Windows").child(choices(
+                .child(setting_row("Video codec", "H.264 plays everywhere. AV1 and HEVC are smaller at the same quality. HEVC clips need Microsoft's \"HEVC Video Extensions\" to play and edit in Luma and Windows").child(choices(
                     "codec",
                     r.codec,
                     &[("H.264", Codec::H264), ("HEVC", Codec::Hevc), ("AV1", Codec::Av1)],
@@ -243,10 +329,12 @@ fn quality(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .child(
             group("")
                 .child(setting_row("Preset", "").child(presets))
-                .child(setting_row("Clip length", "How many seconds the clip hotkey saves").child(choices(
+                .child(setting_row("Clip length", "How many seconds the clip hotkey saves").child(choices_custom(
+                    this,
                     "len",
                     r.clip_seconds,
-                    &[("15s", 15), ("30s", 30), ("60s", 60), ("90s", 90), ("2 min", 120), ("3 min", 180), ("5 min", 300)],
+                    &[("15s", 15), ("30s", 30), ("60s", 60), ("2 min", 120)],
+                    CustomRange { min: 5, max: 1200, unit: "seconds", show: clip_len_label },
                     cx,
                     |t, v| t.settings.recording.clip_seconds = v,
                 )))
@@ -260,14 +348,22 @@ fn quality(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         t.settings.recording.height = v;
                     },
                 )))
-                .child(setting_row("Frame rate", "").child(choices("fps", r.fps, &[("30", 30), ("60", 60), ("90", 90), ("120", 120), ("144", 144), ("240", 240)], cx, move |t, v| {
-                    custom(t);
-                    t.settings.recording.fps = v;
-                })))
+                .child(setting_row("Frame rate", "").child(choices_custom(
+                    this,
+                    "fps",
+                    r.fps,
+                    &[("30", 30), ("60", 60), ("144", 144), ("240", 240)],
+                    CustomRange { min: 15, max: 240, unit: "fps", show: |v| format!("{v} fps") },
+                    cx,
+                    move |t, v| {
+                        custom(t);
+                        t.settings.recording.fps = v;
+                    },
+                )))
                 .child(setting_row("Bitrate", "").child(choices(
                     "br",
                     r.bitrate_mbps,
-                    &[("8", 8), ("15", 15), ("25", 25), ("35", 35), ("50", 50), ("80", 80), ("100 Mbps", 100)],
+                    &[("15", 15), ("25", 25), ("50", 50), ("75", 75), ("100 Mbps", 100)],
                     cx,
                     move |t, v| {
                         custom(t);
@@ -374,8 +470,23 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.audio.clone();
     let sys_level = this.recorder.system.level.load(std::sync::atomic::Ordering::Relaxed);
     let mic_level = this.recorder.mic.level.load(std::sync::atomic::Ordering::Relaxed);
-    let vols: &[(&str, u32)] = &[("25%", 25), ("50%", 50), ("75%", 75), ("100%", 100), ("150%", 150), ("200%", 200)];
     page("Audio", "Game and microphone sound.")
+        // Dragging a volume slider: follow the mouse anywhere on the page; save on release.
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            let Some(k) = this.vol_drag else { return };
+            if e.pressed_button != Some(MouseButton::Left) {
+                this.vol_drag = None;
+                this.save_settings(cx);
+                return;
+            }
+            set_volume_at(this, k, e.position.x);
+            cx.notify();
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if this.vol_drag.take().is_some() {
+                this.save_settings(cx);
+            }
+        }))
         .child(
             group("Game & system sound")
                 .child(switch("sys", "Record game & system sound", "", a.system_audio, cx, |t| t.settings.audio.system_audio = !t.settings.audio.system_audio))
@@ -383,13 +494,13 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     t.settings.audio.game_audio_only = !t.settings.audio.game_audio_only
                 }))
                 .child(setting_row("Output device", "Which speakers/headphones to record").child(device_choices("out", &a.output_device, devices(AudioSource::System), cx, |t, v| t.settings.audio.output_device = v)))
-                .child(setting_row("Volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(sys_level)).child(choices("sysvol", (a.system_volume * 100.0).round() as u32, vols, cx, |t, v| t.settings.audio.system_volume = v as f32 / 100.0)))),
+                .child(setting_row("Volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(sys_level)).child(volume_slider(this, 0, a.system_volume, cx)))),
         )
         .child(
             group("Microphone")
                 .child(switch("mic", "Record microphone", "", a.microphone, cx, |t| t.settings.audio.microphone = !t.settings.audio.microphone))
                 .child(setting_row("Microphone device", "").child(device_choices("micdev", &a.mic_device, devices(AudioSource::Mic), cx, |t, v| t.settings.audio.mic_device = v)))
-                .child(setting_row("Mic volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(mic_level)).child(choices("micvol", (a.mic_volume * 100.0).round() as u32, vols, cx, |t, v| t.settings.audio.mic_volume = v as f32 / 100.0))))
+                .child(setting_row("Mic volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(mic_level)).child(volume_slider(this, 1, a.mic_volume, cx))))
                 .child(switch("mono", "Mono microphone", "Fixes a mic that's only heard on one side", a.mono_mic, cx, |t| t.settings.audio.mono_mic = !t.settings.audio.mono_mic))
                 .child(switch("ns", "Noise suppression", "Removes background noise like fans and keyboards (RNNoise)", a.noise_suppression, cx, |t| t.settings.audio.noise_suppression = !t.settings.audio.noise_suppression))
                 .child(switch("gate", "Noise gate", "Mutes the mic when you're not talking", a.noise_gate, cx, |t| t.settings.audio.noise_gate = !t.settings.audio.noise_gate))
@@ -472,7 +583,7 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         )
         .child(
             group("Screen detection (Valorant, Fortnite, Apex, Overwatch)")
-                .child(switch("ac-screen", "Read kills from the screen", "Only looks at what Reel already records; nothing touches the game", ac.screen_detection, cx, |t| {
+                .child(switch("ac-screen", "Read kills from the screen", "Only looks at what Luma already records; nothing touches the game", ac.screen_detection, cx, |t| {
                     t.settings.autoclip.screen_detection = !t.settings.autoclip.screen_detection
                 }))
                 .child(muted(format!(
@@ -535,7 +646,7 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 ),
         );
     }
-    let add = group("Add a game").child(muted("For games Reel doesn't know yet: type the exe name (Task Manager → Details).")).child(
+    let add = group("Add a game").child(muted("For games Luma doesn't know yet: type the exe name (Task Manager → Details).")).child(
         div().flex().gap(px(6.)).pt(px(6.)).child(field(this.custom_game_input.clone()).w(px(260.))).child(button("game-add", "Add").on_click(cx.listener(|this, _, _, cx| {
             let exe = this.custom_game_input.read(cx).text().trim().to_ascii_lowercase();
             if !exe.ends_with(".exe") {
@@ -645,6 +756,7 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 }))
                 .child(switch("onlylong", "Only remove full-length recordings", "", st.only_delete_long, cx, |t| t.settings.storage.only_delete_long = !t.settings.storage.only_delete_long)),
         )
+        .child(medal_app_group(this, cx))
         .child(
             group("File names").child(muted("Use {game}, {date}, {time} and {event}. Example: {game} {event} {date}")).child(
                 div().flex().gap(px(6.)).pt(px(6.)).child(field(this.file_name_input.clone()).flex_1()).child(button("fname", "Save").on_click(cx.listener(|this, _, _, cx| {
@@ -779,10 +891,10 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
     page("Windows settings", "")
         .child(
             group("")
-                .child(switch("autolaunch", "Launch automatically", "Start Reel when Windows starts", a.launch_automatically, cx, |t| t.settings.app.launch_automatically = !t.settings.app.launch_automatically))
+                .child(switch("autolaunch", "Launch automatically", "Start Luma when Windows starts", a.launch_automatically, cx, |t| t.settings.app.launch_automatically = !t.settings.app.launch_automatically))
                 .child(switch("startmin", "Start minimized", "Start in the tray instead of opening the window", a.start_minimized, cx, |t| t.settings.app.start_minimized = !t.settings.app.start_minimized))
-                .child(switch("quitclose", "Quit on close", "Off: closing the window keeps Reel recording in the tray", a.quit_on_close, cx, |t| t.settings.app.quit_on_close = !t.settings.app.quit_on_close))
-                .child(switch("autofocus", "Auto focus", "Bring Reel to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus))
+                .child(switch("quitclose", "Quit on close", "Off: closing the window keeps Luma recording in the tray", a.quit_on_close, cx, |t| t.settings.app.quit_on_close = !t.settings.app.quit_on_close))
+                .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus))
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
                     t.settings.app.disable_game_mode = !t.settings.app.disable_game_mode;
                     if !t.settings.app.disable_game_mode {
@@ -792,7 +904,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch(
                     "admin",
                     "Always run as administrator",
-                    if elevated { "Running as administrator now" } else { "Needed to record games that run as administrator. Windows asks each time Reel starts" },
+                    if elevated { "Running as administrator now" } else { "Needed to record games that run as administrator. Windows asks each time Luma starts" },
                     a.run_as_admin,
                     cx,
                     |t| t.settings.app.run_as_admin = !t.settings.app.run_as_admin,
@@ -828,8 +940,8 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("Advanced", "")
         .child(
             group("")
-                .child(setting_row("Logs", "What Reel did, for troubleshooting").child(button("logs", "Open log").on_click(cx.listener(|_, _, _, _| {
-                    crate::win::shell_open(&crate::paths::data_dir().join("reel.log").to_string_lossy());
+                .child(setting_row("Logs", "What Luma did, for troubleshooting").child(button("logs", "Open log").on_click(cx.listener(|_, _, _, _| {
+                    crate::win::shell_open(&crate::paths::data_dir().join("luma.log").to_string_lossy());
                 }))))
                 .child(setting_row("App data folder", "Settings, clip list, thumbnails").child(button("datadir", "Open folder").on_click(cx.listener(|_, _, _, _| {
                     crate::win::shell_open(&crate::paths::data_dir().to_string_lossy());
@@ -846,6 +958,112 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     this.notify("Settings reset", true, cx);
                 })))),
         )
-        .child(muted(format!("Reel v{} · data in {}", env!("CARGO_PKG_VERSION"), crate::paths::data_dir().display())))
+        .child(muted(format!("Luma v{} · data in {}", env!("CARGO_PKG_VERSION"), crate::paths::data_dir().display())))
         .into_any_element()
+}
+
+/// Sharing clips with the Medal app installed on this PC.
+fn medal_app_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    let st = this.settings.storage.clone();
+    if !crate::medal_local::installed() {
+        return group("Medal app on this PC").child(muted("The Medal app isn't installed here, so there's nothing to share with."));
+    }
+    let from_medal = this.library.clips.iter().filter(|c| c.source == "medal").count();
+    group("Medal app on this PC")
+        .child(switch("show-medal", "Show Medal's clips in Luma", &format!("Clips you recorded with Medal appear in your library ({from_medal} now). Their files stay in Medal's folder"), st.show_medal_clips, cx, |t| {
+            t.settings.storage.show_medal_clips = !t.settings.storage.show_medal_clips
+        }))
+        .child(switch("add-medal", "Show Luma's clips in Medal", "Luma adds its clips to Medal's library like Medal's own Import (no copies). Restart Medal to see new ones", st.add_to_medal, cx, |t| {
+            t.settings.storage.add_to_medal = !t.settings.storage.add_to_medal
+        }))
+        .child(
+            div().pt(px(6.)).child(button("medal-undo", "Remove Luma's clips from Medal").on_click(cx.listener(|this, _, _, cx| {
+                this.settings.storage.add_to_medal = false;
+                this.save_settings(cx);
+                super::spawn_job(cx, crate::medal_local::remove_luma_clips, |this, r, cx| match r {
+                    Ok(n) => this.notify(format!("Removed {n} Luma clip(s) from Medal's library (the files are kept)"), true, cx),
+                    Err(e) => this.notify(format!("Couldn't change Medal's library: {e:#}"), false, cx),
+                });
+            }))),
+        )
+}
+
+/// "150" -> "2:30", "45" -> "45s", "120" -> "2 min".
+fn clip_len_label(v: u32) -> String {
+    match (v / 60, v % 60) {
+        (0, s) => format!("{s}s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m}:{s:02}"),
+    }
+}
+
+/// Settings volume sliders go up to 200 %, like the editor's.
+const MAX_VOLUME: f32 = 2.0;
+
+fn volume_mut(this: &mut AppView, k: usize) -> &mut f32 {
+    if k == 0 {
+        &mut this.settings.audio.system_volume
+    } else {
+        &mut this.settings.audio.mic_volume
+    }
+}
+
+fn set_volume_at(this: &mut AppView, k: usize, x: Pixels) {
+    let Some(b) = this.vol_bounds[k].get() else { return };
+    let f = ((x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+    let mut v = (f * MAX_VOLUME * 100.0).round() / 100.0;
+    // A little pull towards 100 %.
+    if (v - 1.0).abs() < 0.04 {
+        v = 1.0;
+    }
+    *volume_mut(this, k) = v;
+    // Heard right away while recording; written to disk when the drag ends.
+    this.recorder.apply_live(&this.settings.audio);
+}
+
+/// Mute button, slider (mark at 100 %) and percentage, the same as the editor's tracks.
+fn volume_slider(this: &AppView, k: usize, v: f32, cx: &mut Context<AppView>) -> Div {
+    let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
+    let muted = v <= 0.001;
+    let bounds = this.vol_bounds[k].clone();
+    let slider = div()
+        .id(SharedString::from(format!("set-vol-{k}")))
+        .relative()
+        .w(px(240.))
+        .h(px(24.))
+        .flex_none()
+        .cursor_pointer()
+        .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+        .child(div().absolute().left_0().right_0().top(px(9.)).h(px(6.)).rounded(px(3.)).bg(rgb(BORDER_2)))
+        .child(div().absolute().left_0().top(px(9.)).h(px(6.)).rounded(px(3.)).w(gpui::relative(frac)).bg(rgb(if muted { MUTED } else { ACCENT })))
+        .child(div().absolute().left(gpui::relative(1.0 / MAX_VOLUME)).top(px(5.)).h(px(14.)).w(px(2.)).ml(px(-1.)).bg(rgba(0xf4f1ec55)))
+        .child(div().absolute().left(gpui::relative(frac)).top(px(4.)).ml(px(-8.)).size(px(16.)).rounded(px(99.)).bg(rgb(TEXT)).border_2().border_color(rgb(BG)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+            this.vol_drag = Some(k);
+            set_volume_at(this, k, e.position.x);
+            cx.notify();
+        }));
+    let mute_btn = div()
+        .id(SharedString::from(format!("set-mute-{k}")))
+        .size(px(32.))
+        .flex_none()
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BORDER)))
+        .child(super::icons::icon(if muted { "mute" } else { "volume" }, 18., rgb(if muted { MUTED } else { TEXT })))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let v = volume_mut(this, k);
+            *v = if *v > 0.001 { 0.0 } else { 1.0 };
+            this.save_settings(cx);
+        }));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(mute_btn)
+        .child(slider)
+        .child(div().w(px(48.)).text_size(px(13.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) }))
 }

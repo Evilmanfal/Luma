@@ -10,19 +10,27 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{canvas, div, img, prelude::*, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Window};
+use gpui::{canvas, div, img, prelude::*, px, AnyElement, Bounds, Context, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Window};
 use parking_lot::Mutex;
 
 use super::theme::*;
+use super::icons::icon;
 use super::{AppView, Page};
 use crate::library::Clip;
 use crate::media::{self, ExportJob, ExportTask, Frame, FrameReader, Info};
+use crate::text_input::{Submitted, TextInput};
 
 enum Cmd {
     Seek(f64),
     Play(f64),
     Pause,
+    /// Decode at most this many pixels wide (more when maximized).
+    Width(u32),
 }
+
+/// Frame width for the normal player; maximized gets the clip's own size.
+const PLAYER_WIDTH: u32 = 1280;
+const FULLSCREEN_WIDTH: u32 = 3840;
 
 pub struct Editor {
     pub clip: Clip,
@@ -43,13 +51,28 @@ pub struct Editor {
     /// Start of a cut being marked.
     pub cut_mark: Option<f64>,
     pub volumes: Vec<f32>,
-    audio: Arc<Mutex<Option<Vec<Vec<[f32; 2]>>>>>,
+    /// Track names from the file ("All Audio", "Game", "Mic"…), "" if unnamed.
+    track_names: Vec<String>,
+    /// Where each volume slider is on screen (for clicks and drags).
+    vol_bounds: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    /// The slider being dragged.
+    vol_drag: Option<usize>,
+    /// Volume before muting, to go back to on unmute.
+    vol_before_mute: Vec<f32>,
+    /// The clip's sound, shared with the playback thread (not copied per play).
+    audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>,
     audio_stop: Arc<AtomicBool>,
     audio_vol: Arc<Mutex<Vec<f32>>>,
     timeline: Rc<Cell<Option<Bounds<Pixels>>>>,
     scrubbing: bool,
+    /// It was playing when the drag started.
+    resume_after_scrub: bool,
     pub export: Option<(ExportTask, PathBuf)>,
     pub export_height: u32,
+    /// The video fills the whole screen.
+    pub fullscreen: bool,
+    /// The title is being renamed in place.
+    pub title_input: Option<gpui::Entity<TextInput>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -70,11 +93,19 @@ impl Editor {
             let (path, audio) = (clip.path.clone(), audio.clone());
             std::thread::spawn(move || {
                 if let Ok(t) = media::read_audio(&path) {
-                    *audio.lock() = Some(t);
+                    *audio.lock() = Some(Arc::new(t));
                 }
             });
         }
         let tracks = info.audio_tracks.max(1) as usize;
+        // Medal names its tracks ("All Audio", "Game", "Mic"…). "All Audio" is
+        // already the mix of the others: play just that by default, like Medal.
+        let track_names = media::audio_track_names(&clip.path);
+        let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
+        let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
+            Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
+            _ => 1.0,
+        }).collect();
         // Redraw while the editor is open (playback, export progress).
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(16)).await;
@@ -107,8 +138,12 @@ impl Editor {
         .detach();
         let end = info.duration.max(0.1);
         Editor {
-            volumes: vec![1.0; tracks],
-            audio_vol: Arc::new(Mutex::new(vec![1.0; tracks])),
+            volumes: volumes.clone(),
+            track_names,
+            vol_bounds: (0..tracks).map(|_| Rc::new(Cell::new(None))).collect(),
+            vol_drag: None,
+            vol_before_mute: vec![1.0; tracks],
+            audio_vol: Arc::new(Mutex::new(volumes)),
             clip,
             info,
             cmd: tx,
@@ -128,8 +163,11 @@ impl Editor {
             audio_stop: Arc::new(AtomicBool::new(true)),
             timeline: Rc::new(Cell::new(None)),
             scrubbing: false,
+            resume_after_scrub: false,
             export: None,
             export_height: 0,
+            fullscreen: false,
+            title_input: None,
             stop,
         }
     }
@@ -145,6 +183,34 @@ impl Editor {
             self.seek_play(t);
         } else {
             let _ = self.cmd.send(Cmd::Seek(t));
+        }
+    }
+
+    /// Dragging the timeline: playback pauses while the picture follows the
+    /// mouse, then carries on from where it's let go.
+    pub fn begin_scrub(&mut self, t: f64) {
+        self.scrubbing = true;
+        self.resume_after_scrub = self.playing;
+        if self.playing {
+            self.pause();
+        }
+        self.scrub_to(t);
+    }
+
+    pub fn scrub_to(&mut self, t: f64) {
+        let t = t.clamp(0.0, self.duration());
+        self.position = t;
+        let _ = self.cmd.send(Cmd::Seek(t));
+    }
+
+    pub fn end_scrub(&mut self) {
+        self.scrubbing = false;
+        if std::mem::take(&mut self.resume_after_scrub) {
+            self.playing = true;
+            let p = self.position;
+            self.seek_play(p);
+        } else {
+            let _ = self.cmd.send(Cmd::Seek(self.position));
         }
     }
 
@@ -177,8 +243,9 @@ impl Editor {
         self.audio_stop = stop.clone();
         *self.audio_vol.lock() = self.volumes.clone();
         let (audio, vol) = (self.audio.clone(), self.audio_vol.clone());
+        let started = Instant::now();
         std::thread::spawn(move || {
-            let _ = play_audio(audio, vol, from, stop);
+            let _ = play_audio(audio, vol, from, started, stop);
         });
     }
 
@@ -216,9 +283,13 @@ impl Drop for Editor {
 }
 
 fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
-    let Ok(reader) = FrameReader::open(&path) else { return };
+    let Ok(mut reader) = FrameReader::open_scaled(&path, PLAYER_WIDTH) else { return };
     let mut playing: Option<(Instant, f64)> = None;
-    let publish = |f: Frame| {
+    let mut last_shown = Instant::now();
+    // Where the picture is, to carry on from there after reopening at another size.
+    let mut shown_at = 0.0f64;
+    let publish = |f: Frame, shown_at: &mut f64| {
+        *shown_at = f.time;
         *latest.lock() = Some(f);
         seq.fetch_add(1, Ordering::Relaxed);
     };
@@ -227,13 +298,35 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
         match cmd {
             Some(Cmd::Seek(t)) => {
                 playing = None;
-                // Only the newest seek matters while scrubbing.
+                // Seeks pile up while the timeline is dragged: only the newest matters.
                 let mut t = t;
-                while let Ok(Cmd::Seek(n)) = rx.try_recv() {
-                    t = n;
+                let mut next = None;
+                while let Ok(c) = rx.try_recv() {
+                    match c {
+                        Cmd::Seek(n) => t = n,
+                        other => {
+                            next = Some(other);
+                            break;
+                        }
+                    }
                 }
                 if let Ok(Some(f)) = reader.frame_at(t) {
-                    publish(f);
+                    publish(f, &mut shown_at);
+                }
+                match next {
+                    Some(Cmd::Play(t)) => {
+                        let _ = reader.seek(t);
+                        playing = Some((Instant::now(), t));
+                    }
+                    Some(Cmd::Width(w)) => {
+                        if let Ok(r) = FrameReader::open_scaled(&path, w) {
+                            reader = r;
+                            if let Ok(Some(f)) = reader.frame_at(shown_at) {
+                                publish(f, &mut shown_at);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some(Cmd::Play(t)) => {
@@ -242,9 +335,26 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
             }
             Some(Cmd::Pause) => playing = None,
             None => {}
+            Some(Cmd::Width(w)) => {
+                if let Ok(r) = FrameReader::open_scaled(&path, w) {
+                    reader = r;
+                    match playing {
+                        Some((at, from)) => {
+                            let t = from + at.elapsed().as_secs_f64();
+                            let _ = reader.seek(t);
+                            playing = Some((Instant::now(), t));
+                        }
+                        None => {
+                            if let Ok(Some(f)) = reader.frame_at(shown_at) {
+                                publish(f, &mut shown_at);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some((at, from)) = playing {
-            match reader.next() {
+            match reader.next_from(from) {
                 Ok(Some(f)) if f.bgra.is_empty() => {}
                 Ok(Some(f)) => {
                     if f.time + 0.02 < from {
@@ -254,10 +364,11 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                     let now = at.elapsed().as_secs_f64();
                     if due > now {
                         std::thread::sleep(Duration::from_secs_f64((due - now).min(0.5)));
-                    } else if now - due > 0.1 {
-                        continue; // running late: drop the frame
+                    } else if now - due > 0.1 && last_shown.elapsed() < Duration::from_millis(120) {
+                        continue; // running late: drop this frame (but never freeze the picture)
                     }
-                    publish(f);
+                    last_shown = Instant::now();
+                    publish(f, &mut shown_at);
                 }
                 _ => playing = None,
             }
@@ -266,18 +377,19 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
 }
 
 /// Plays the clip's audio (all tracks mixed with their volumes) from `from` seconds.
-fn play_audio(audio: Arc<Mutex<Option<Vec<Vec<[f32; 2]>>>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+/// `started`: when playback began, so audio that finishes loading late joins in sync.
+fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     crate::capture::mf::init_thread();
-    // Wait for the audio to be read (first play right after opening).
-    for _ in 0..100 {
-        if audio.lock().is_some() || stop.load(Ordering::Relaxed) {
-            break;
+    // Wait for the audio to be read (long clips with several tracks take a few seconds).
+    while audio.lock().is_none() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let tracks = audio.lock().clone().unwrap_or_default();
+    let Some(tracks) = audio.lock().clone() else { return Ok(()) };
     if tracks.is_empty() {
         return Ok(());
     }
@@ -297,7 +409,8 @@ fn play_audio(audio: Arc<Mutex<Option<Vec<Vec<[f32; 2]>>>>>, vol: Arc<Mutex<Vec<
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &fmt, None)?;
         let render: IAudioRenderClient = client.GetService()?;
         let size = client.GetBufferSize()?;
-        let mut pos = (from * 48_000.0) as usize;
+        // Start where the picture is now, not where it was when Play was pressed.
+        let mut pos = ((from + started.elapsed().as_secs_f64()) * 48_000.0) as usize;
         let len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
         client.Start()?;
         while !stop.load(Ordering::Relaxed) && pos < len {
@@ -314,12 +427,12 @@ fn play_audio(audio: Arc<Mutex<Option<Vec<Vec<[f32; 2]>>>>>, vol: Arc<Mutex<Vec<
                 for (k, t) in tracks.iter().enumerate() {
                     if let Some(s) = t.get(pos + i) {
                         let g = v.get(k).copied().unwrap_or(1.0);
-                        l += s[0] * g;
-                        r += s[1] * g;
+                        l += s[0] as f32 / 32768.0 * g;
+                        r += s[1] as f32 / 32768.0 * g;
                     }
                 }
-                *data.add(i * 2) = l.clamp(-1.0, 1.0);
-                *data.add(i * 2 + 1) = r.clamp(-1.0, 1.0);
+                *data.add(i * 2) = soft_limit(l);
+                *data.add(i * 2 + 1) = soft_limit(r);
             }
             render.ReleaseBuffer(free, 0)?;
             pos += free as usize;
@@ -350,7 +463,7 @@ fn unique_output(src: &std::path::Path) -> PathBuf {
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     let Some(ed) = this.editor.as_mut() else {
-        return div().p(px(20.)).child(muted("Open a clip from the Clips page to edit it.")).into_any_element();
+        return div().px(px(28.)).py(px(24.)).child(muted("Open a clip from the Clips page to edit it.")).into_any_element();
     };
 
     // New frame from the decoder → new image (and free the old one).
@@ -363,7 +476,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     let _ = window.drop_image(old);
                 }
             }
-            if !ed.playing {
+            // (Not while dragging: the frame lags the mouse a little, and the
+            // playhead would jump back and forth.)
+            if !ed.playing && !ed.scrubbing {
                 ed.position = f.time.max(0.0).min(ed.duration());
             }
             ed.last_frame = Some(f);
@@ -404,22 +519,14 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     }
     let Some(ed) = this.editor.as_mut() else { return div().into_any_element() };
 
+    // Playing: draw in step with the monitor's refresh, so frames come out evenly.
+    if ed.playing {
+        window.request_animation_frame();
+    }
     let dur = ed.duration();
     let pct = |t: f64| (t / dur).clamp(0.0, 1.0) as f32;
 
-    let player = div()
-        .w_full()
-        .h(px(440.))
-        .rounded(px(10.))
-        .bg(rgb(0x000000))
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(match &ed.image {
-            Some(i) => img(i.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-            None => muted("Loading…").into_any_element(),
-        });
+    let player = video_surface(ed, cx).w_full().h(px(440.)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -446,23 +553,12 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     if let Some(m) = ed.cut_mark {
         timeline = timeline.child(div().absolute().top_0().bottom_0().left(gpui::relative(pct(m))).w(px(2.)).bg(rgb(RED)));
     }
+    // A thin coloured tick on the track for every highlight.
     for (t, label) in &ed.clip.events {
-        timeline = timeline.child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(gpui::relative(pct(*t)))
-                .ml(px(-4.))
-                .size(px(8.))
-                .rounded(px(8.))
-                .bg(rgb(GOLD))
-                .id(SharedString::from(format!("ev-{t}")))
-                .tooltip({
-                    let l = label.clone();
-                    move |_, cx| cx.new(|_| Tip(l.clone())).into()
-                }),
-        );
+        let (_, _, color) = event_look(label);
+        timeline = timeline.child(div().absolute().top_0().bottom_0().left(gpui::relative(pct(*t))).ml(px(-1.)).w(px(2.)).bg(rgb(color)).opacity(0.8));
     }
+    let lane = events_lane(ed, dur, cx);
     timeline = timeline
         .child(div().absolute().top(px(-4.)).bottom(px(-4.)).left(gpui::relative(pct(ed.position))).ml(px(-1.)).w(px(2.)).bg(rgb(TEXT)))
         .on_mouse_down(
@@ -471,9 +567,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 if let Some(ed) = this.editor.as_mut() {
                     if let Some(b) = ed.timeline.get() {
                         let f = ((e.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0) as f64;
-                        ed.scrubbing = true;
                         let d = ed.duration();
-                        ed.seek(f * d);
+                        ed.begin_scrub(f * d);
                         cx.notify();
                     }
                 }
@@ -485,17 +580,29 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     if let Some(b) = ed.timeline.get() {
                         let f = ((e.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0) as f64;
                         let d = ed.duration();
-                        ed.seek(f * d);
+                        ed.scrub_to(f * d);
                         cx.notify();
                     }
                 } else if ed.scrubbing {
-                    ed.scrubbing = false;
+                    ed.end_scrub();
+                    cx.notify();
                 }
             }
         }))
-        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
-                ed.scrubbing = false;
+                if ed.scrubbing {
+                    ed.end_scrub();
+                    cx.notify();
+                }
+            }
+        }))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(ed) = this.editor.as_mut() {
+                if ed.scrubbing {
+                    ed.end_scrub();
+                    cx.notify();
+                }
             }
         }));
 
@@ -563,32 +670,101 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         })));
 
     // Audio tracks.
-    let mut tracks = div().flex().flex_col().gap(px(6.)).child(section("AUDIO TRACKS"));
-    for k in 0..ed.volumes.len() {
+    // Audio tracks: mute button, volume slider (0–200 %) and the value.
+    let mut tracks = div()
+        .id("tracks")
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(caps("AUDIO TRACKS"))
+        // Dragging keeps working when the mouse slides off the slider.
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            let Some(ed) = this.editor.as_mut() else { return };
+            let Some(k) = ed.vol_drag else { return };
+            if e.pressed_button != Some(MouseButton::Left) {
+                ed.vol_drag = None;
+                return;
+            }
+            set_volume_at(ed, k, e.position.x);
+            cx.notify();
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+            if let Some(ed) = this.editor.as_mut() {
+                ed.vol_drag = None;
+            }
+        }));
+    for k in track_order(&ed.track_names, ed.volumes.len()) {
+        let named = ed.track_names.get(k).filter(|n| !n.is_empty()).map(|n| friendly_track_name(n));
         let name = match (k, ed.volumes.len()) {
+            _ if named.is_some() => named.unwrap(),
             (0, 1) => "Audio".to_string(),
             (0, _) => "Game & system sound".to_string(),
             (1, _) => "Microphone".to_string(),
             (n, _) => format!("Track {}", n + 1),
         };
         let v = ed.volumes[k];
-        let mut row = div().flex().items_center().gap(px(6.)).child(div().w(px(170.)).text_size(px(13.)).child(name));
-        for (label, value) in [("Mute", 0.0f32), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5)] {
-            row = row.child(chip(SharedString::from(format!("vol-{k}-{label}")), label, (v - value).abs() < 0.01).on_click(cx.listener(move |this, _, _, cx| {
+        let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
+        let bounds = ed.vol_bounds[k].clone();
+        let muted = v <= 0.001;
+        let slider = div()
+            .id(SharedString::from(format!("vol-{k}")))
+            .relative()
+            .w(px(280.))
+            .h(px(24.))
+            .flex_none()
+            .cursor_pointer()
+            .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+            // Track, filled part, a mark at 100 %, and the knob.
+            .child(div().absolute().left_0().right_0().top(px(9.)).h(px(6.)).rounded(px(3.)).bg(rgb(BORDER_2)))
+            .child(div().absolute().left_0().top(px(9.)).h(px(6.)).rounded(px(3.)).w(gpui::relative(frac)).bg(rgb(if muted { MUTED } else { ACCENT })))
+            .child(div().absolute().left(gpui::relative(1.0 / MAX_VOLUME)).top(px(5.)).h(px(14.)).w(px(2.)).ml(px(-1.)).bg(rgba(0xf4f1ec55)))
+            .child(div().absolute().left(gpui::relative(frac)).top(px(4.)).ml(px(-8.)).size(px(16.)).rounded(px(99.)).bg(rgb(TEXT)).border_2().border_color(rgb(BG)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if let Some(ed) = this.editor.as_mut() {
-                    ed.volumes[k] = value;
+                    ed.vol_drag = Some(k);
+                    set_volume_at(ed, k, e.position.x);
+                }
+                cx.notify();
+            }));
+        let mute_btn = div()
+            .id(SharedString::from(format!("mute-{k}")))
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child(icon(if muted { "mute" } else { "volume" }, 18., rgb(if muted { MUTED } else { TEXT })))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(ed) = this.editor.as_mut() {
+                    if ed.volumes[k] > 0.001 {
+                        ed.vol_before_mute[k] = ed.volumes[k];
+                        ed.volumes[k] = 0.0;
+                    } else {
+                        ed.volumes[k] = if ed.vol_before_mute[k] > 0.001 { ed.vol_before_mute[k] } else { 1.0 };
+                    }
                     *ed.audio_vol.lock() = ed.volumes.clone();
                 }
                 cx.notify();
-            })));
-        }
-        tracks = tracks.child(row);
+            }));
+        tracks = tracks.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().w(px(170.)).flex_none().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name))
+                .child(mute_btn)
+                .child(slider)
+                .child(div().w(px(48.)).text_size(px(13.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) })),
+        );
     }
 
     // Export.
     let kept = ed.kept_length();
     let exporting = ed.export.as_ref().map(|(t, _)| t.progress.load(Ordering::Relaxed));
-    let mut export_row = div().flex().items_center().gap(px(8.)).child(section("EXPORT"));
+    let mut export_row = div().flex().items_center().gap(px(8.)).child(caps("EXPORT"));
     for (label, h) in [("Original", 0u32), ("1080p", 1080), ("720p", 720)] {
         export_row = export_row.child(chip(SharedString::from(format!("exh-{h}")), label, ed.export_height == h).on_click(cx.listener(move |this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
@@ -647,7 +823,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             }
             cx.notify();
         })))
-        .child(title(ed.clip.display_title()))
+        .child(title_editor(ed, cx))
         .child(muted(format!("{} · {}×{} · {:.0} fps", ed.clip.game, ed.info.width, ed.info.height, ed.info.fps)))
         .child(div().flex_1())
         .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
@@ -661,13 +837,76 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.notify();
         })));
 
+    // Maximized: just the video and a slim control bar, over the whole screen.
+    if ed.fullscreen {
+        let viewport = window.viewport_size();
+        let playing = ed.playing;
+        let bar = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .px(px(24.))
+            .pt(px(40.))
+            .pb(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .bg(gpui::linear_gradient(180., gpui::linear_color_stop(rgba(0x00000000), 0.0), gpui::linear_color_stop(rgba(0x000000cc), 1.0)))
+            // Clicks on the bar (the timeline, its buttons) mustn't reach the video below.
+            .occlude()
+            .children(lane)
+            .child(timeline.h(px(34.)).bg(rgba(0xf4f1ec26)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .id("fs-play")
+                            .size(px(40.))
+                            .rounded(px(99.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(TEXT))
+                            .cursor_pointer()
+                            .child(icon(if playing { "pause" } else { "play" }, 18., rgb(BG)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                toggle_play(this);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
+                    .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(ed.clip.display_title()))
+                    .child(muted("Esc to exit"))
+                    .child(
+                        icon_button("fs-exit", "minimize", 40.).on_click(cx.listener(|this, _, window, cx| {
+                            set_fullscreen(this, false, window);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        return div()
+            .id("fs")
+            .relative()
+            .w(viewport.width)
+            .h(viewport.height)
+            .bg(rgb(0x000000))
+            .child(video_surface(ed, cx).size_full())
+            .child(bar)
+            .into_any_element();
+    }
+
     div()
-        .p(px(20.))
+        .px(px(28.)).py(px(24.))
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(header)
         .child(player)
+        .children(lane)
         .child(timeline)
         .child(controls)
         .child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))
@@ -681,4 +920,290 @@ impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(rgb(PANEL_2)).border_1().border_color(rgb(BORDER)).text_size(px(12.)).text_color(rgb(TEXT)).child(self.0.clone())
     }
+}
+
+/// Volume sliders go up to 200 %.
+const MAX_VOLUME: f32 = 2.0;
+
+/// Sets track `k`'s volume from where the mouse is on its slider.
+fn set_volume_at(ed: &mut Editor, k: usize, x: Pixels) {
+    let Some(b) = ed.vol_bounds[k].get() else { return };
+    let f = ((x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+    let mut v = (f * MAX_VOLUME * 100.0).round() / 100.0;
+    // A little pull towards 100 %.
+    if (v - 1.0).abs() < 0.04 {
+        v = 1.0;
+    }
+    ed.volumes[k] = v;
+    *ed.audio_vol.lock() = ed.volumes.clone();
+}
+
+/// Keeps loud mixes from clipping harshly: unchanged below 0.8, then eased towards 1.0.
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.8 {
+        x
+    } else {
+        x.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh())
+    }
+}
+
+/// The order the track sliders are listed in: All Audio, then the mic, the
+/// game, Discord, and anything else (each slider still drives its own track).
+fn track_order(names: &[String], n: usize) -> Vec<usize> {
+    let rank = |k: usize| {
+        let name = names.get(k).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        match name.as_str() {
+            "all audio" | "all" => 0,
+            "mic" | "microphone" => 1,
+            "discord" => 3,
+            "" => 2,
+            _ if crate::games::GAMES.iter().any(|g| g.exes.contains(&format!("{name}.exe").as_str())) || name == "game" => 2,
+            _ => 4,
+        }
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| rank(k));
+    order
+}
+
+/// Medal names per-app tracks after the process ("VALORANT-Win64-Shipping"):
+/// show the game's name instead, and tidy the rest.
+fn friendly_track_name(n: &str) -> String {
+    let exe = format!("{}.exe", n.to_ascii_lowercase());
+    if let Some(g) = crate::games::GAMES.iter().find(|g| g.exes.contains(&exe.as_str())) {
+        return g.name.to_string();
+    }
+    let t = n.trim_end_matches(".exe").replace("-Win64-Shipping", "").replace("_", " ");
+    match t.to_ascii_lowercase().as_str() {
+        "mic" | "microphone" => "Microphone".into(),
+        "game" => "Game".into(),
+        "all audio" => "All Audio (mix)".into(),
+        _ => t,
+    }
+}
+
+/// The video picture: click it to play or pause; the corner button maximizes it.
+fn video_surface(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+    let fullscreen = ed.fullscreen;
+    div()
+        .id("video")
+        .relative()
+        .bg(rgb(0x000000))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .cursor_pointer()
+        .child(match &ed.image {
+            Some(i) => img(i.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+            None => muted("Loading…").into_any_element(),
+        })
+        // A play sign while paused, so it's clear a click will start it.
+        .when(!ed.playing && ed.image.is_some(), |d| {
+            d.child(
+                div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
+                    div().size(px(64.)).rounded(px(99.)).bg(rgba(0xf4f1ecdd)).flex().items_center().justify_center().child(icon("play", 26., rgb(BG))),
+                ),
+            )
+        })
+        .when(!fullscreen, |d| {
+            d.child(
+                div().absolute().right(px(12.)).bottom(px(12.)).child(
+                    icon_button("maximize", "maximize", 36.).bg(rgba(0x0a0a0bb0)).on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        set_fullscreen(this, true, window);
+                        cx.notify();
+                    })),
+                ),
+            )
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            // Clicking the video also lets Space control playback.
+            this.focus.focus(window);
+            toggle_play(this);
+            cx.notify();
+        }))
+}
+
+pub fn toggle_play(this: &mut AppView) {
+    if let Some(ed) = this.editor.as_mut() {
+        if ed.playing {
+            ed.pause()
+        } else {
+            ed.play()
+        }
+    }
+}
+
+/// Fills the screen with the video (the window goes full screen too), or goes back.
+pub fn set_fullscreen(this: &mut AppView, on: bool, window: &mut Window) {
+    let Some(ed) = this.editor.as_mut() else { return };
+    if ed.fullscreen != on {
+        let _ = ed.cmd.send(Cmd::Width(if on { FULLSCREEN_WIDTH } else { PLAYER_WIDTH }));
+    }
+    ed.fullscreen = on;
+    if window.is_fullscreen() != on {
+        window.toggle_fullscreen();
+    }
+    // So Esc and Space reach the app.
+    this.focus.focus(window);
+}
+
+/// The clip's name beside "← Clips": click it to rename the clip right there.
+fn title_editor(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
+    if let Some(input) = ed.title_input.clone() {
+        return div()
+            .id("ed-title-edit")
+            .w(px(420.))
+            .child(field(input).border_color(rgb(ACCENT)))
+            // Clicking anywhere else keeps the new name.
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                commit_title(this, window, cx);
+            }))
+            .into_any_element();
+    }
+    div()
+        .id("ed-title")
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(2.))
+        .ml(px(-4.))
+        .rounded(px(8.))
+        .cursor_text()
+        .hover(|s| s.bg(rgb(PANEL_2)))
+        .tooltip(|_, cx| cx.new(|_| super::Tip("Click to rename".into())).into())
+        .child(title(ed.clip.display_title()).max_w(px(560.)).truncate())
+        .child(icon("pencil", 15., rgb(MUTED)))
+        .on_click(cx.listener(|this, _, window, cx| begin_rename(this, window, cx)))
+        .into_any_element()
+}
+
+fn begin_rename(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some(ed) = this.editor.as_mut() else { return };
+    let name = ed.clip.display_title().to_string();
+    let input = cx.new(|cx| {
+        let mut t = TextInput::new(cx, "Clip title", &name);
+        t.select_everything(cx);
+        t
+    });
+    input.read(cx).focus_handle(cx).focus(window);
+    // Enter keeps it.
+    cx.subscribe_in(&input, window, |this, _, _: &Submitted, window, cx| commit_title(this, window, cx)).detach();
+    ed.title_input = Some(input);
+    cx.notify();
+}
+
+/// Saves the typed name (empty = back to the automatic one) and leaves the box.
+pub fn commit_title(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some(ed) = this.editor.as_mut() else { return };
+    let Some(input) = ed.title_input.take() else { return };
+    let text = input.read(cx).text().trim().to_string();
+    if text != ed.clip.display_title().to_string() {
+        ed.clip.title = text.clone();
+        ed.clip.title_from_medal = false;
+        if let Some(c) = this.library.get_mut(&ed.clip.path) {
+            c.title = text;
+            c.title_from_medal = false;
+        }
+        this.library.save();
+    }
+    this.focus.focus(window);
+    cx.notify();
+}
+
+/// Leaves the box without renaming.
+pub fn cancel_rename(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    if let Some(ed) = this.editor.as_mut() {
+        if ed.title_input.take().is_some() {
+            this.focus.focus(window);
+            cx.notify();
+        }
+    }
+}
+
+/// How a highlight looks: icon, short text on the marker, colour.
+fn event_look(label: &str) -> (&'static str, Option<String>, u32) {
+    let l = label.to_ascii_lowercase();
+    let multi = |n: &str| ("crosshair", Some(n.to_string()), ACCENT);
+    match l.as_str() {
+        "ace" | "penta kill" | "5k" => multi("ACE"),
+        "2k" | "double kill" => multi("2K"),
+        "3k" | "triple kill" => multi("3K"),
+        "4k" | "quadra kill" => multi("4K"),
+        "death" | "eliminated" | "died" => ("skull", None, MUTED),
+        "assist" => ("handshake", None, BLUE),
+        "round win" | "victory" | "win" => ("trophy", None, GOLD),
+        _ if l.contains("headshot") => ("crosshair", Some("HS".into()), GOLD),
+        _ if l.contains("kill") || l.contains("elimination") || l.contains("knock") => ("crosshair", None, GOLD),
+        _ => ("flag", None, BLUE),
+    }
+}
+
+/// Which of several close highlights to show on a shared marker.
+fn event_rank(label: &str) -> u32 {
+    match label.to_ascii_lowercase().as_str() {
+        "ace" | "penta kill" | "5k" => 9,
+        "4k" | "quadra kill" => 8,
+        "3k" | "triple kill" => 7,
+        "2k" | "double kill" => 6,
+        "death" | "eliminated" | "died" => 2,
+        "assist" => 3,
+        _ => 5,
+    }
+}
+
+/// Markers above the timeline, like Medal's: one per highlight (close ones
+/// share a marker showing the biggest). Click one to jump just before it.
+fn events_lane(ed: &Editor, dur: f64, cx: &mut Context<AppView>) -> Option<gpui::Div> {
+    if ed.clip.events.is_empty() {
+        return None;
+    }
+    let mut events = ed.clip.events.clone();
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Group highlights closer than ~2% of the clip.
+    let mut groups: Vec<Vec<(f64, String)>> = Vec::new();
+    for e in events {
+        match groups.last_mut() {
+            Some(g) if e.0 - g[0].0 < dur * 0.02 => g.push(e),
+            _ => groups.push(vec![e]),
+        }
+    }
+    let mut lane = div().relative().w_full().h(px(26.));
+    for (n, g) in groups.into_iter().enumerate() {
+        let best = g.iter().max_by_key(|(_, l)| event_rank(l)).cloned().unwrap();
+        let (icon_name, text, color) = event_look(&best.1);
+        let at = g[0].0;
+        let tip = g.iter().map(|(t, l)| format!("{l} at {}", duration(*t))).collect::<Vec<_>>().join(",  ");
+        let pill = div()
+            .id(SharedString::from(format!("ev-{n}")))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .h(px(22.))
+            .px(px(6.))
+            .rounded(px(11.))
+            .bg(rgb(color))
+            .text_color(rgb(BG))
+            .text_size(px(11.))
+            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.85))
+            .child(icon(icon_name, 13., rgb(BG)))
+            .children(text)
+            .when(g.len() > 1, |d| d.child(div().text_size(px(10.)).opacity(0.7).child(format!("+{}", g.len() - 1))))
+            .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(ed) = this.editor.as_mut() {
+                    // A moment before, to see it happen.
+                    ed.seek((at - 1.5).max(0.0));
+                }
+                cx.notify();
+            }));
+        // Starts at the highlight's time (the marker's left edge sits just before it).
+        lane = lane.child(div().absolute().top_0().left(gpui::relative((at / dur).clamp(0.0, 1.0) as f32)).ml(px(-11.)).child(pill));
+    }
+    Some(lane)
 }

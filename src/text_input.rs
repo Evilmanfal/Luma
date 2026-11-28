@@ -124,6 +124,13 @@ impl TextInput {
         }
     }
 
+    /// Selects all the text (so typing replaces it).
+    pub fn select_everything(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }

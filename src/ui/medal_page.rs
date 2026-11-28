@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, Div, Entity, SharedString};
 use parking_lot::Mutex;
 
+use super::icons::icon;
 use super::images;
 use super::theme::*;
 use super::{spawn_job, AppView};
@@ -54,6 +55,8 @@ pub struct MedalState {
     mine: Load<Vec<Content>>,
     friends: Load<Vec<User>>,
     notes: Load<Vec<Notification>>,
+    /// The notifications dropdown is open.
+    pub notes_open: bool,
     comments: Option<(String, Load<Vec<medal::Comment>>, Entity<TextInput>)>,
     conns: Option<Vec<(String, String)>>,
 }
@@ -86,6 +89,7 @@ impl MedalState {
             mine: Load::Idle,
             friends: Load::Idle,
             notes: Load::Idle,
+            notes_open: false,
             comments: None,
             conns: None,
         }
@@ -275,7 +279,7 @@ impl AppView {
                                 this.medal.browser = None;
                                 let ok = matches!(result, LoginResult::Ok(_));
                                 this.after_login(Ok(result), cx);
-                                // Back to Reel once the browser part is done.
+                                // Back to Luma once the browser part is done.
                                 if let Some(h) = this.hwnd {
                                     crate::tray::show_window(h);
                                 }
@@ -339,7 +343,7 @@ impl AppView {
                 self.medal.error = if factors.iter().any(|f| f.eq_ignore_ascii_case("totp")) || factors.is_empty() {
                     None
                 } else {
-                    Some(format!("This account uses {} for 2-step sign-in; only authenticator codes work in Reel so far", factors.join(", ")))
+                    Some(format!("This account uses {} for 2-step sign-in; only authenticator codes work in Luma so far", factors.join(", ")))
                 };
             }
             Err(e) => self.medal.error = Some(format!("{e:#}")),
@@ -385,16 +389,14 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .child(chip("mt-following", "Following", m.tab == Tab::Following).on_click(cx.listener(|this, _, _, cx| this.medal_set_tab(Tab::Following, cx))))
         .child(chip("mt-mine", "My uploads", m.tab == Tab::Mine).on_click(cx.listener(|this, _, _, cx| this.medal_set_tab(Tab::Mine, cx))))
         .child(chip("mt-friends", "Friends", m.tab == Tab::Friends).on_click(cx.listener(|this, _, _, cx| this.medal_set_tab(Tab::Friends, cx))))
-        .child(
-            chip("mt-notes", if this.medal.unread() > 0 { format!("Notifications ({})", this.medal.unread()) } else { "Notifications".into() }, m.tab == Tab::Notifications)
-                .on_click(cx.listener(|this, _, _, cx| this.medal_set_tab(Tab::Notifications, cx))),
-        );
+;
     let header = div()
         .flex()
         .items_center()
         .gap(px(12.))
         .child(profile)
         .child(div().flex_1())
+        .child(notes_button(this, cx))
         .child(button("medal-refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| {
             let tab = this.medal.tab;
             load_tab(&mut this.medal, tab, cx);
@@ -417,10 +419,11 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         Tab::Following => content_grid(this, true, cx),
         Tab::Mine => content_grid(this, false, cx),
         Tab::Friends => friends(this, cx),
-        Tab::Notifications => notifications(this, cx),
+        // (Notifications are the bell's dropdown now.)
+        Tab::Notifications => content_grid(this, true, cx),
     };
     div()
-        .p(px(20.))
+        .px(px(28.)).py(px(24.))
         .flex()
         .flex_col()
         .gap(px(14.))
@@ -441,7 +444,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             .gap(px(10.))
             .child(div().text_size(px(14.)).child(format!("Finish signing in with {} in your browser", medal::provider_label(&provider))))
             .child(muted(format!(
-                "Reel will come back on its own once you're signed in. ({}s)",
+                "Luma will come back on its own once you're signed in. ({}s)",
                 started.elapsed().as_secs()
             )))
             .child(div().flex().gap(px(8.)).child(button("medal-reopen", "Open the page again").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&url)))).child(
@@ -509,7 +512,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         );
     }
     div()
-        .p(px(20.))
+        .px(px(28.)).py(px(24.))
         .flex()
         .justify_center()
         .child(
@@ -520,7 +523,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .flex_col()
                 .gap(px(14.))
                 .child(title("Sign in to your Medal account"))
-                .child(muted("Upload clips, see clips from people you follow, your friends and notifications. Your password goes straight to Medal; Reel keeps only the session in Windows Credential Manager."))
+                .child(muted("Upload clips, see clips from people you follow, your friends and notifications. Your password goes straight to Medal; Luma keeps only the session in Windows Credential Manager."))
                 .when(show_providers, |d| {
                     d.child(providers).child(
                         div()
@@ -534,7 +537,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 })
                 .child(form)
                 .children(m.error.clone().map(|e| muted(e).text_color(rgb(RED))))
-                .child(muted("Reel uses Medal's private API. It isn't made by or affiliated with Medal, it may stop working when Medal changes things, and Medal could restrict accounts that use it.")),
+                .child(muted("Luma uses Medal's private API. It isn't made by or affiliated with Medal, it may stop working when Medal changes things, and Medal could restrict accounts that use it.")),
         )
         .into_any_element()
 }
@@ -700,47 +703,235 @@ fn friends(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     col.into_any_element()
 }
 
-fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let list = match &this.medal.notes {
-        Load::Idle | Load::Loading => return muted("Loading…").into_any_element(),
-        Load::Failed(e) => return muted(format!("Couldn't load: {e}")).text_color(rgb(RED)).into_any_element(),
-        Load::Ready(v) => v.clone(),
-    };
-    let mut col = div().flex().flex_col().gap(px(6.)).child(div().flex().child(div().flex_1()).child(button("mark-read", "Mark all read").on_click(cx.listener(|this, _, _, cx| {
-        if let Load::Ready(v) = &mut this.medal.notes {
-            for n in v.iter_mut() {
-                n.read = true;
+
+/// The bell (with the unread count): opens the notifications dropdown, like Medal's.
+fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let unread = this.medal.unread();
+    let open = this.medal.notes_open;
+    let bell = div()
+        .id("notes-bell")
+        .relative()
+        .size(px(40.))
+        .rounded(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(rgb(if open { BORDER_2 } else { PANEL_2 }))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .hover(|s| s.bg(rgb(BORDER_2)))
+        .child(icon("bell", 18., rgb(TEXT)))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.medal.notes_open = !this.medal.notes_open;
+            if this.medal.notes_open && !matches!(this.medal.notes, Load::Ready(_)) {
+                load_tab(&mut this.medal, Tab::Notifications, cx);
             }
-        }
-        let client = this.medal.client.clone();
-        spawn_job(cx, move || client.lock().clone().mark_notifications_read(), |_, _, _| {});
-        cx.notify();
-    }))));
-    if list.is_empty() {
-        return col.child(muted("No notifications.")).into_any_element();
-    }
-    for n in list {
-        let url = n.url.clone();
-        col = col.child(
+            cx.notify();
+        }));
+    // The unread count sits on the bell's corner. It's the button's sibling,
+    // drawn after it, so the button's border doesn't cut across it.
+    let badge = (unread > 0).then(|| {
+        div()
+            .absolute()
+            .top(px(-7.))
+            .right(px(-7.))
+            .min_w(px(20.))
+            .h(px(20.))
+            .px(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(ACCENT))
+            .border_2()
+            .border_color(rgb(BG))
+            .text_color(rgb(ON_ACCENT))
+            .text_size(px(11.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if unread > 99 { "99+".to_string() } else { unread.to_string() })
+    });
+    let mut wrap = div().relative().child(bell).children(badge);
+    if open {
+        let panel = notes_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.medal.notes_open = false;
+            cx.notify();
+        }));
+        // Hangs from the bell's right edge.
+        wrap = wrap.child(
             div()
-                .id(SharedString::from(format!("note-{}", n.id)))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .p(px(10.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(BORDER)))
-                .on_click(cx.listener(move |_, _, _, _| {
-                    if url.starts_with("https://") {
-                        crate::win::shell_open(&url);
-                    }
-                }))
-                .bg(rgb(if n.read { PANEL } else { PANEL_2 }))
-                .child(div().size(px(8.)).rounded(px(8.)).bg(rgb(if n.read { PANEL } else { ACCENT })))
-                .child(div().flex_1().text_size(px(13.)).child(if n.from.is_empty() { n.text.clone() } else { format!("{} {}", n.from, n.text) }))
-                .when(n.created > 0, |d| d.child(muted(time_ago(n.created)))),
+                .absolute()
+                .top(px(48.))
+                .right_0()
+                .child(gpui::deferred(gpui::anchored().anchor(gpui::Corner::TopRight).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1)),
         );
     }
-    col.into_any_element()
+    wrap.into_any_element()
+}
+
+fn notes_panel(this: &mut AppView, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
+    let mark_all = div()
+        .id("notes-read-all")
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BORDER)))
+        .child(icon("check-circle", 15., rgb(TEXT)))
+        .child("Mark all as read")
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Load::Ready(v) = &mut this.medal.notes {
+                for n in v.iter_mut() {
+                    n.read = true;
+                }
+            }
+            let client = this.medal.client.clone();
+            spawn_job(cx, move || client.lock().clone().mark_notifications_read(), |_, _, _| {});
+            cx.notify();
+        }));
+    let header = div()
+        .flex()
+        .items_center()
+        .px(px(16.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .child(div().flex_1().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("Notifications"))
+        .child(mark_all);
+
+    let mut list = div().id("notes-list").flex().flex_col().max_h(px(520.)).overflow_y_scroll().py(px(6.));
+    match &this.medal.notes {
+        Load::Idle | Load::Loading => list = list.child(div().p(px(16.)).child(muted("Loading…"))),
+        Load::Failed(e) => list = list.child(div().p(px(16.)).child(muted(format!("Couldn't load: {e}")).text_color(rgb(RED)))),
+        Load::Ready(v) if v.is_empty() => list = list.child(div().p(px(16.)).child(muted("No notifications."))),
+        Load::Ready(v) => {
+            for n in v.clone() {
+                list = list.child(note_row(n, cx));
+            }
+        }
+    }
+    div()
+        .id("notes-panel")
+        .w(px(460.))
+        .rounded(px(12.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(list)
+}
+
+/// One notification: avatar, the text (names in bold), when, a Follow button
+/// or the clip's thumbnail, and a dot while unread. Clicking opens it on medal.tv.
+fn note_row(n: Notification, cx: &mut Context<AppView>) -> AnyElement {
+    let url = n.url.clone();
+    let mut text = div().flex().flex_wrap().text_size(px(14.)).line_height(px(19.)).text_color(rgb(if n.read { SOFT } else { TEXT }));
+    let parts = if n.parts.is_empty() { vec![(n.text.clone(), false)] } else { n.parts.clone() };
+    for (i, (t, bold)) in parts.into_iter().enumerate() {
+        // Words wrap one by one so a sentence flows over several lines.
+        for (j, w) in t.split_inclusive(' ').enumerate() {
+            text = text.child(
+                div()
+                    .id(SharedString::from(format!("np-{}-{i}-{j}", n.id)))
+                    .whitespace_nowrap()
+                    .when(bold, |d| d.font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)))
+                    .child(w.replace(' ', "\u{a0}")),
+            );
+        }
+    }
+    let mut middle = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).child(text);
+    if n.created > 0 {
+        middle = middle.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(time_ago(n.created)));
+    }
+    if let Some((uid, following)) = n.follow.clone() {
+        let id = n.id.clone();
+        middle = middle.child(
+            div().flex().child(
+                div()
+                    .id(SharedString::from(format!("nf-{}", n.id)))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(!following, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).hover(|s| s.opacity(0.85)))
+                    .when(following, |d| d.bg(rgb(PANEL_2)).text_color(rgb(SOFT)).border_1().border_color(rgb(BORDER_2)))
+                    .child(if following { "Following" } else { "Follow" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let client = this.medal.client.clone();
+                        let (uid, id) = (uid.clone(), id.clone());
+                        let on = !following;
+                        // Show it straight away; put it back if Medal says no.
+                        set_note_follow(this, &id, on);
+                        spawn_job(cx, move || client.lock().clone().follow(&uid, on), move |this, r, cx| {
+                            if let Err(e) = r {
+                                set_note_follow(this, &id, !on);
+                                this.notify(format!("Follow failed: {e:#}"), false, cx);
+                            }
+                        });
+                        cx.notify();
+                    })),
+            ),
+        );
+    }
+    let thumb = (!n.image.is_empty()).then(|| {
+        let p = images::remote(&n.image, cx);
+        div()
+            .relative()
+            .w(px(104.))
+            .h(px(58.))
+            .flex_none()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(rgb(PANEL_2))
+            .children(p.map(|p| img(p).size_full().object_fit(gpui::ObjectFit::Cover)))
+            .child(
+                div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
+                    div().size(px(26.)).rounded(px(99.)).bg(rgba(0x000000a0)).flex().items_center().justify_center().child(icon("play", 13., rgb(TEXT))),
+                ),
+            )
+    });
+    div()
+        .id(SharedString::from(format!("note-{}", n.id)))
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .px(px(16.))
+        .py(px(10.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(PANEL_2)))
+        .child(images::avatar(&n.avatar, 40., cx))
+        .child(middle)
+        .children(thumb)
+        .child(div().w(px(8.)).flex_none().pt(px(6.)).child(div().size(px(8.)).rounded(px(8.)).when(!n.read, |d| d.bg(rgb(ACCENT)))))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if url.starts_with("https://") {
+                crate::win::shell_open(&url);
+            }
+            this.medal.notes_open = false;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn set_note_follow(this: &mut AppView, id: &str, on: bool) {
+    if let Load::Ready(v) = &mut this.medal.notes {
+        if let Some(n) = v.iter_mut().find(|n| n.id == id) {
+            if let Some(f) = n.follow.as_mut() {
+                f.1 = on;
+            }
+        }
+    }
 }
