@@ -639,8 +639,11 @@ fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mu
         actions = actions.child(button(SharedString::from(format!("lnk-{id}")), "Copy link").px(px(8.)).py(px(4.)).text_size(px(12.)).on_click(cx.listener({
             let url = url.clone();
             move |this, _, _, cx| {
-                crate::win::copy_text_to_clipboard(&url);
-                this.notify("Link copied", true, cx);
+                if crate::win::copy_text_to_clipboard(&url) {
+                    this.notify("Link copied", true, cx);
+                } else {
+                    this.notify("Couldn't copy the link. Try again.", false, cx);
+                }
             }
         })));
         let comments_open = this.medal.comments.as_ref().filter(|(cid, _, _)| cid == &id).map(|(_, l, input)| (match l {
