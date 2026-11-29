@@ -40,6 +40,8 @@ fn source(name: &str) -> Option<String> {
         "maximize" => stroke(r#"<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>"#),
         "minimize" => stroke(r#"<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>"#),
         "chevron-up" => stroke(r#"<path d="m6 15 6-6 6 6"/>"#),
+        "chevron-left" => stroke(r#"<path d="m15 6-6 6 6 6"/>"#),
+        "chevron-right" => stroke(r#"<path d="m9 6 6 6-6 6"/>"#),
         "chevron-down" => stroke(r#"<path d="m6 9 6 6 6-6"/>"#),
         "crosshair" => stroke(r#"<circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>"#),
         "skull" => stroke(r#"<path d="M12 3a8 8 0 0 0-5 14.2V20h10v-2.8A8 8 0 0 0 12 3z"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><path d="M10 20v-2M14 20v-2"/>"#),

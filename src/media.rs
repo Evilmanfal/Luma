@@ -25,7 +25,51 @@ pub struct Info {
     pub fps: f64,
     /// Number of audio tracks (system, mic...).
     pub audio_tracks: u32,
+    /// The video's codec: "H.264", "HEVC", "AV1", or "" if unknown.
+    pub codec: String,
 }
+
+/// Whether Windows can decode HEVC (H.265). It can't out of the box: that
+/// needs Microsoft's "HEVC Video Extensions" add-on (there's a free one, see
+/// `HEVC_STORE_LINK`). Checked each time, so installing it works without a restart.
+pub fn hevc_supported() -> bool {
+    // Cached: "yes" for good, "no" for 3 s so installing the add-on is noticed.
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((ok, at)) = *last {
+        if ok || at.elapsed() < Duration::from_secs(3) {
+            return ok;
+        }
+    }
+    let ok = hevc_decoder_installed();
+    *last = Some((ok, Instant::now()));
+    ok
+}
+
+fn hevc_decoder_installed() -> bool {
+    mf::init_thread();
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    unsafe {
+        let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut count).is_err() {
+            return false;
+        }
+        if !list.is_null() {
+            for i in 0..count as usize {
+                drop(std::ptr::read(list.add(i)));
+            }
+            windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
+        }
+    }
+    count > 0
+}
+
+/// Microsoft's free "HEVC Video Extensions from Device Manufacturer" in the Store.
+pub const HEVC_STORE_LINK: &str = "ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ";
 
 fn reader(path: &Path, rgb: bool) -> Result<IMFSourceReader> {
     unsafe {
@@ -195,6 +239,12 @@ pub fn info(path: &Path) -> Result<Info> {
             info.width = w;
             info.height = h;
             info.fps = if d > 0 { n as f64 / d as f64 } else { 0.0 };
+            info.codec = match t.GetGUID(&MF_MT_SUBTYPE) {
+                Ok(g) if g == MFVideoFormat_HEVC || g == MFVideoFormat_HEVC_ES => "HEVC".into(),
+                Ok(g) if g == MFVideoFormat_H264 || g == MFVideoFormat_H264_ES => "H.264".into(),
+                Ok(g) if g == MFVideoFormat_AV1 => "AV1".into(),
+                _ => String::new(),
+            };
         }
     }
     info.audio_tracks = audio_streams(&r).len() as u32;

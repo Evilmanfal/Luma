@@ -32,6 +32,8 @@ pub const GAMES: &[KnownGame] = &[
     KnownGame { name: "Dota 2", exes: &["dota2.exe"], anti_cheat: false, events: EventSource::DotaGsi },
     KnownGame { name: "Fortnite", exes: &["fortniteclient-win64-shipping.exe"], anti_cheat: true, events: EventSource::Screen },
     KnownGame { name: "Apex Legends", exes: &["r5apex.exe", "r5apex_dx12.exe"], anti_cheat: true, events: EventSource::Screen },
+    // Bungie's Marathon (2026). Steam starts MarathonLauncher.exe, which then starts the game: only the game counts.
+    KnownGame { name: "Marathon", exes: &["marathon.exe"], anti_cheat: true, events: EventSource::None },
     KnownGame { name: "Overwatch 2", exes: &["overwatch.exe"], anti_cheat: true, events: EventSource::Screen },
     KnownGame { name: "Rocket League", exes: &["rocketleague.exe"], anti_cheat: false, events: EventSource::None },
     KnownGame { name: "Minecraft", exes: &["javaw.exe", "minecraft.windows.exe"], anti_cheat: false, events: EventSource::None },
@@ -91,6 +93,8 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
     let fg = win::foreground();
     let fg_pid = win::window_pid(fg);
     let mut found: Vec<RunningGame> = Vec::new();
+    // Games found through their launcher's install folder (after the known ones).
+    let mut installed: Vec<RunningGame> = Vec::new();
     for p in &procs {
         let exe = p.exe.to_ascii_lowercase();
         let known = GAMES.iter().find(|g| g.exes.contains(&exe.as_str()));
@@ -98,7 +102,18 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
         let (name, anti_cheat, events) = match (known, custom_name) {
             (Some(g), _) => (g.name.to_string(), g.anti_cheat, g.events),
             (None, Some(n)) => (n, false, EventSource::None),
-            _ => continue,
+            _ => {
+                // Like Medal: a program from an installed Steam/Epic/Xbox game's
+                // folder, with a real window, is that game (named by its launcher).
+                if NOT_GAMES.contains(&exe.as_str()) || crate::launchers::helper_exe(&exe) {
+                    continue;
+                }
+                let Some(name) = crate::launchers::process_path(p.pid).and_then(|path| crate::launchers::game_for(&path)) else { continue };
+                let Some(window) = win::main_window_of(p.pid) else { continue };
+                // Anti-cheat isn't known for these: the in-game overlay is never used with them.
+                installed.push(RunningGame { name, exe, pid: p.pid, window: Some(window), anti_cheat: true, events: EventSource::None });
+                continue;
+            }
         };
         // Minecraft Java runs as javaw.exe; only count it when it has a big window.
         let window = win::main_window_of(p.pid);
@@ -107,8 +122,15 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
         }
         found.push(RunningGame { name, exe, pid: p.pid, window, anti_cheat, events });
     }
-    // Prefer the game in front.
+    // Prefer the game in front; known games before launcher-found ones.
     found.sort_by_key(|g| if g.pid == fg_pid { 0 } else { 1 });
+    installed.sort_by_key(|g| if g.pid == fg_pid { 0 } else { 1 });
+    if found.is_empty() {
+        if let Some(g) = installed.first() {
+            log_installed(g);
+        }
+    }
+    found.extend(installed);
     if let Some(g) = found.into_iter().next() {
         *UNKNOWN.lock() = None;
         return Some(g);
@@ -117,6 +139,40 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
         return detect_unknown(&procs);
     }
     None
+}
+
+/// A name for a game picked by its .exe: its launcher's name for it (Steam,
+/// Epic, Xbox), else the name in the file's details, else the file name.
+pub fn name_for_exe(path: &std::path::Path) -> String {
+    if let Some(n) = crate::launchers::game_for(&path.to_string_lossy()) {
+        return n;
+    }
+    let desc = win::exe_description(path);
+    // Engine and placeholder names some games leave in their details.
+    let d = desc.to_ascii_lowercase();
+    let generic = ["unrealgame", "unreal engine", "epic games", "unity", "bootstrap"].iter().any(|g| d.starts_with(g)) || ["game", "launcher", "application"].contains(&d.as_str());
+    if !desc.is_empty() && desc.len() <= 60 && !generic {
+        return desc;
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let lower = stem.to_ascii_lowercase();
+    // "MyGame-Win64-Shipping" → "MyGame".
+    for tail in ["-win64-shipping", "-wingdk-shipping", "_x64", "64"] {
+        if let Some(cut) = lower.strip_suffix(tail) {
+            return stem[..cut.len()].to_string();
+        }
+    }
+    stem
+}
+
+/// Logs a launcher-found game once per run of it.
+fn log_installed(g: &RunningGame) {
+    static LAST: parking_lot::Mutex<u32> = parking_lot::Mutex::new(0);
+    let mut last = LAST.lock();
+    if *last != g.pid {
+        *last = g.pid;
+        crate::paths::log(format!("found {} ({}) through its launcher's install folder", g.name, g.exe));
+    }
 }
 
 /// A game Luma doesn't know, spotted full screen; remembered while it runs

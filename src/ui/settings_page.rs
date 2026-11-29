@@ -304,6 +304,19 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     cx,
                     |t, v| t.settings.recording.codec = v,
                 )))
+                .when(r.codec == Codec::Hevc && !crate::media::hevc_supported(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xf5a62322))
+                            .child(div().flex_1().text_size(px(12.)).child("This PC can't play HEVC yet, so new clips won't play in Luma. Microsoft's HEVC add-on fixes that, and there's a free version."))
+                            .child(primary("hevc-get-settings", "Get free HEVC support").on_click(|_, _, _| crate::win::shell_open(crate::media::HEVC_STORE_LINK))),
+                    )
+                })
                 .child(setting_row("Graphics card", "Which GPU encodes the video").child(gpu_row))
                 .child(switch("vfr", "Variable frame rate", "Skip frames where nothing changed. Smaller files; some editors prefer constant frame rate", r.vfr, cx, |t| t.settings.recording.vfr = !t.settings.recording.vfr))
                 .child(muted(if encoder.is_empty() { "The encoder in use shows here once recording starts.".to_string() } else { format!("In use: {encoder}") })),
@@ -607,6 +620,40 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
+/// Adds (or renames) a game you picked, recorded and auto-clipped by default.
+fn add_custom_game(this: &mut AppView, exe: String, name: String, cx: &mut Context<AppView>) {
+    if let Some(g) = crate::games::GAMES.iter().find(|g| g.exes.contains(&exe.as_str())) {
+        this.notify(format!("Luma already knows {}", g.name), true, cx);
+        return;
+    }
+    this.settings.custom_games.retain(|(e, _)| e != &exe);
+    this.settings.custom_games.push((exe, name.clone()));
+    let gs = this.settings.game_settings.entry(name.clone()).or_default();
+    gs.record = true;
+    gs.autoclip = true;
+    this.save_settings(cx);
+    this.notify(format!("Added {name}"), true, cx);
+}
+
+/// Opens Windows' file picker for the game's .exe and adds it.
+fn pick_game_exe(cx: &mut Context<AppView>) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add game".into()) });
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        let _ = this.update(cx, |this, cx| {
+            let is_exe = path.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false);
+            let Some(file) = path.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).filter(|_| is_exe) else {
+                this.notify("That isn't a program: pick the game's .exe", false, cx);
+                return;
+            };
+            let name = crate::games::name_for_exe(&path);
+            add_custom_game(this, file, name, cx);
+        });
+    })
+    .detach();
+}
+
 fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
@@ -616,13 +663,24 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     for name in names {
         let gs = this.settings.game(&name);
         let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
+        // Games you added: which exe, and a way to take them off the list.
+        let custom_exe = this.settings.custom_games.iter().find(|(_, n)| n == &name).map(|(e, _)| e.clone());
         list = list.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .py(px(4.))
-                .child(div().flex_1().text_size(px(13.)).child(name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .child(name.clone())
+                        .children(custom_exe.clone().map(|e| div().text_size(px(12.)).text_color(rgb(MUTED)).child(e))),
+                )
                 .child(chip(SharedString::from(format!("gs-rec-{name}")), "Record", gs.record).on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.game_settings.entry(n1.clone()).or_default().record = !gs.record;
                     this.save_settings(cx);
@@ -646,23 +704,36 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             this.save_settings(cx);
                         },
                     )),
-                ),
+                )
+                // A slot the same width on every row, so the toggles line up.
+                .child(div().w(px(84.)).flex().justify_end().when_some(custom_exe, |d, exe| {
+                    d.child(button(SharedString::from(format!("gs-rm-{name}")), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.custom_games.retain(|(e, _)| e != &exe);
+                        this.save_settings(cx);
+                    })))
+                })),
         );
     }
-    let add = group("Add a game").child(muted("For games Luma doesn't know yet: type the exe name (Task Manager → Details).")).child(
-        div().flex().gap(px(6.)).pt(px(6.)).child(field(this.custom_game_input.clone()).w(px(260.))).child(button("game-add", "Add").on_click(cx.listener(|this, _, _, cx| {
-            let exe = this.custom_game_input.read(cx).text().trim().to_ascii_lowercase();
-            if !exe.ends_with(".exe") {
-                this.notify("Type the exe name, like mygame.exe", false, cx);
-                return;
-            }
-            let name = exe.trim_end_matches(".exe").to_string();
-            this.settings.custom_games.retain(|(e, _)| e != &exe);
-            this.settings.custom_games.push((exe, name));
-            this.custom_game_input.update(cx, |i, cx| i.clear(cx));
-            this.save_settings(cx);
-        }))),
-    );
+    let add = group("Add a game")
+        .child(muted("For games Luma doesn't find by itself: pick the game's .exe (or type its name from Task Manager → Details). It's added to the list below, where recording and auto-clipping can be turned on or off."))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .pt(px(6.))
+                .child(primary("game-pick", "Choose the game's .exe…").on_click(cx.listener(|_, _, _, cx| pick_game_exe(cx))))
+                .child(field(this.custom_game_input.clone()).w(px(220.)))
+                .child(button("game-add", "Add").on_click(cx.listener(|this, _, _, cx| {
+                    let exe = this.custom_game_input.read(cx).text().trim().to_ascii_lowercase();
+                    if !exe.ends_with(".exe") {
+                        this.notify("Type the exe name, like mygame.exe", false, cx);
+                        return;
+                    }
+                    let name = exe.trim_end_matches(".exe").to_string();
+                    add_custom_game(this, exe, name, cx);
+                    this.custom_game_input.update(cx, |i, cx| i.clear(cx));
+                }))),
+        );
     page("Custom game settings", "Turn recording and auto-clipping on or off per game, and give a game its own clip length.").child(add).child(list).into_any_element()
 }
 
@@ -743,8 +814,13 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         .flex()
                         .gap(px(6.))
                         .pt(px(6.))
-                        .child(field(this.clips_dir_input.clone()).flex_1())
-                        .child(button("dir-save", "Use").on_click(cx.listener(|this, _, _, cx| {
+                        // Streamer mode hides the path (it can show your Windows user name).
+                        .child(if this.settings.app.streamer_mode {
+                            div().flex_1().flex().items_center().child(muted("Folder hidden by streamer mode")).into_any_element()
+                        } else {
+                            field(this.clips_dir_input.clone()).flex_1().into_any_element()
+                        })
+                        .when(!this.settings.app.streamer_mode, |d| d.child(button("dir-save", "Use").on_click(cx.listener(|this, _, _, cx| {
                             let d = this.clips_dir_input.read(cx).text().trim().to_string();
                             if d.is_empty() || std::fs::create_dir_all(&d).is_err() {
                                 this.notify("Can't use that folder", false, cx);
@@ -755,7 +831,7 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             this.library.save();
                             this.save_settings(cx);
                             this.notify("Clip folder changed", true, cx);
-                        })))
+                        }))))
                         .child(button("dir-open", "Open").on_click(cx.listener(|this, _, _, _| {
                             let _ = std::fs::create_dir_all(&this.settings.storage.clips_dir);
                             crate::win::shell_open(&this.settings.storage.clips_dir);

@@ -9,6 +9,7 @@ mod capture;
 mod events;
 mod games;
 mod hotkeys;
+mod launchers;
 mod library;
 mod media;
 mod medal;
@@ -81,7 +82,7 @@ fn probe(args: &[String]) {
     let read_only = args.iter().any(|a| a == "--read-only");
     capture::mf::init_thread();
     match media::info(&p) {
-        Ok(i) => println!("info: {:.2}s {}x{} {:.2}fps audio_tracks={}", i.duration, i.width, i.height, i.fps, i.audio_tracks),
+        Ok(i) => println!("info: {:.2}s {}x{} {:.2}fps audio_tracks={} codec={} hevc_decoder={}", i.duration, i.width, i.height, i.fps, i.audio_tracks, i.codec, media::hevc_supported()),
         Err(e) => println!("info failed: {e:#}"),
     }
     match media::FrameReader::open(&p) {
@@ -311,6 +312,13 @@ fn main() {
             Err(e) => println!("add again failed: {e:#}"),
         }
         println!("luma clips in medal: {}", medal_local::luma_clip_count());
+        return;
+    }
+    // Lists the games Luma can find through Steam / Epic install folders.
+    if args.get(1).map(|s| s.as_str()) == Some("--installed-games") {
+        for g in launchers::installed().iter() {
+            println!("{}	{}", g.name, g.dir);
+        }
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("--probe") {

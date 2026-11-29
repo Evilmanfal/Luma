@@ -43,16 +43,15 @@ fn meta_line(c: &Clip) -> String {
 }
 
 /// A clip's picture filling its box (or a dark tile while it's made).
-fn cover(c: &Clip, cx: &mut Context<AppView>) -> AnyElement {
-    if let Some(t) = &c.thumb {
-        return match images::small_copy(t, cx) {
-            Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-            None => div().size_full().bg(rgb(PANEL_2)).into_any_element(),
-        };
-    }
-    match images::clip_thumb(&c.path, c.screenshot, cx) {
-        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-        None => div().size_full().bg(rgb(PANEL_2)).into_any_element(),
+/// A clip's picture filling its tile, with the tile's rounded corners (`radius`).
+fn cover(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
+    let pic = match &c.thumb {
+        Some(t) => images::small_copy(t, cx),
+        None => images::clip_thumb(&c.path, c.screenshot, cx),
+    };
+    match pic {
+        Some(p) => img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element(),
+        None => div().size_full().rounded(px(radius)).bg(rgb(PANEL_2)).into_any_element(),
     }
 }
 
@@ -60,18 +59,29 @@ fn small_tag(text: impl Into<SharedString>) -> Div {
     div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgba(0x000000b3)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
 }
 
-pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
-    let viewport_h = f32::from(window.viewport_size().height);
+/// The clips the Clips page shows, in its order (game filter, favourites, search).
+fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> impl Iterator<Item = &'a Clip> {
     let query = this.search.read(cx).text().to_lowercase();
-    let shown: Vec<Clip> = this
-        .library
+    this.library
         .clips
         .iter()
         .filter(|c| this.filter_game.as_ref().map(|g| &c.game == g).unwrap_or(true))
         .filter(|c| !this.favorites_only || c.favorite)
-        .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
-        .cloned()
-        .collect();
+        .filter(move |c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+}
+
+/// The video clips before and after `path` on the Clips page (screenshots skipped).
+pub fn neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Option<PathBuf>, Option<PathBuf>) {
+    let list: Vec<&Clip> = shown_clips(this, cx).filter(|c| !c.screenshot || c.path == path).collect();
+    let Some(i) = list.iter().position(|c| c.path == path) else { return (None, None) };
+    let prev = i.checked_sub(1).map(|j| list[j].path.clone());
+    let next = list.get(i + 1).map(|c| c.path.clone());
+    (prev, next)
+}
+
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+    let viewport_h = f32::from(window.viewport_size().height);
+    let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
 
     // The big clip: the selected one if it's still shown, else the newest.
     let selected = this.selected.as_ref().and_then(|p| shown.iter().find(|c| &c.path == p)).or(shown.first()).cloned();
@@ -310,7 +320,7 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     };
     let hero = match hero_pic {
         Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-        None => cover(c, cx),
+        None => cover(c, 14., cx),
     };
     base.id(SharedString::from(format!("featured-{key}")))
         .child(hero)
@@ -544,7 +554,7 @@ fn tonight(this: &mut AppView, selected: Option<&Clip>, cx: &mut Context<AppView
                         .flex_none()
                         .rounded(px(8.))
                         .overflow_hidden()
-                        .child(cover(&c, cx))
+                        .child(cover(&c, 8., cx))
                         .child(star_button(&c, SharedString::from(format!("tn-star-{key}")), cx).left(px(4.)).top(px(4.)).size(px(22.)))
                         .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(5.)).bottom(px(5.)).child(small_tag(duration(c.duration))))),
                 )
@@ -818,9 +828,8 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
                     .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .border_2()
-                    .border_color(if is_sel { rgb(ACCENT) } else { rgba(0x00000000) })
-                    .child(cover(c, cx))
+                    .child(cover(c, 10., cx))
+                    // Darkens the bottom for the title, exactly over the picture.
                     .child(
                         div()
                             .absolute()
@@ -828,8 +837,10 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
                             .right_0()
                             .bottom_0()
                             .h(px(56.))
+                            .rounded_b(px(10.))
                             .bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.0), linear_color_stop(rgba(0x000000c0), 1.0))),
                     )
+                    .when(is_sel, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).border_2().border_color(rgb(ACCENT))))
                     // Title on the left, the date it was clipped on the right.
                     .child(
                         div()
@@ -863,4 +874,223 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
         col = col.child(space(visible.end..items.len()));
     }
     col.into_any_element()
+}
+
+/// One line of the editor's quick clip picker: a month heading or a clip.
+enum Quick {
+    Month(String, usize),
+    Clip(usize),
+}
+
+/// The quick picker's lines: the Clips page's clips (same filter and order),
+/// under the same month headings. Screenshots are left out.
+fn quick_items(this: &AppView, cx: &gpui::App) -> (Vec<Clip>, Vec<Quick>) {
+    let shown: Vec<Clip> = shown_clips(this, cx).filter(|c| !c.screenshot).cloned().collect();
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < shown.len() {
+        let (y, m, _) = local_date(shown[i].created);
+        let mut j = i;
+        while j < shown.len() && { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) } {
+            j += 1;
+        }
+        items.push(Quick::Month(month_label(y, m), j - i));
+        items.extend((i..j).map(Quick::Clip));
+        i = j;
+    }
+    (shown, items)
+}
+
+const QUICK_ROW_H: f32 = 58.;
+const QUICK_LIST_H: f32 = 440.;
+const QUICK_MIN_THUMB: f32 = 28.;
+
+/// The picker's scroll bar thumb (height, top) on a track `track_h` tall,
+/// for a list `content_h` tall shown `view_h` at a time, scrolled `pos`.
+fn quick_thumb(track_h: f32, content_h: f32, view_h: f32, pos: f32) -> (f32, f32) {
+    let h = (track_h * view_h / content_h).clamp(QUICK_MIN_THUMB.min(track_h), track_h);
+    let max = (content_h - view_h).max(1.0);
+    (h, (track_h - h) * (pos / max).clamp(0.0, 1.0))
+}
+
+/// Scrolls the picker so the thumb's grab point is at `y`.
+fn quick_drag_to(this: &AppView, y: Pixels, grab: f32, content_h: f32, view_h: f32) {
+    let Some(b) = this.quick_track.get() else { return };
+    let track_h = f32::from(b.size.height);
+    let (h, _) = quick_thumb(track_h, content_h, view_h, 0.0);
+    let f = ((f32::from(y - b.origin.y) - grab) / (track_h - h).max(1.0)).clamp(0.0, 1.0);
+    let pos = f * (content_h - view_h).max(0.0);
+    this.quick_scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.), px(-pos)));
+}
+
+/// The editor's quick clip picker: a "Clips" button beside Close that drops
+/// down the Clips page's list, grouped by month, to jump straight to a clip.
+pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Context<AppView>) -> AnyElement {
+    let open = this.quick_open;
+    let current_path = current.to_path_buf();
+    let btn = button("quick-clips", "")
+        .child(div().flex().items_center().gap(px(6.)).child("Clips").child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(SOFT))))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.quick_open = !this.quick_open;
+            if this.quick_open {
+                // Open with the clip being edited in view.
+                let (shown, items) = quick_items(this, cx);
+                if let Some(ix) = items.iter().position(|it| matches!(it, Quick::Clip(k) if shown[*k].path == current_path)) {
+                    this.quick_scroll.scroll_to_item(ix, gpui::ScrollStrategy::Center);
+                }
+            }
+            cx.notify();
+        }));
+    let mut holder = div().relative().child(btn);
+    if open {
+        let (shown, items) = quick_items(this, cx);
+        let filter = match (&this.filter_game, this.favorites_only) {
+            (Some(g), true) => format!("{g} · Favourites"),
+            (Some(g), false) => g.clone(),
+            (None, true) => "Favourites".into(),
+            (None, false) => "All games".into(),
+        };
+        let current = current.to_path_buf();
+        let list = gpui::uniform_list(
+            "quick-list",
+            items.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let (shown, items) = quick_items(this, cx);
+                range
+                    .filter_map(|ix| items.get(ix).map(|it| (ix, it)))
+                    .map(|(ix, it)| match it {
+                        Quick::Month(label, n) => div()
+                            .id(ix)
+                            .h(px(QUICK_ROW_H))
+                            .px(px(6.))
+                            .pb(px(6.))
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).child(label.clone()))
+                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(format!("{n} clip{}", if *n == 1 { "" } else { "s" })))
+                            .into_any_element(),
+                        Quick::Clip(k) => {
+                            let c = &shown[*k];
+                            let on = c.path == current;
+                            let path = c.path.clone();
+                            div()
+                                .id(ix)
+                                .w_full()
+                                .h(px(QUICK_ROW_H))
+                                .px(px(6.))
+                                .rounded(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .when(on, |d| d.bg(rgba(0xff5a3c1f)))
+                                .when(!on, |d| d.hover(|s| s.bg(rgb(PANEL_2))))
+                                .child(div().w(px(80.)).h(px(45.)).flex_none().relative().child(cover(c, 6., cx)).when(on, |d| {
+                                    d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(6.)).border_2().border_color(rgb(ACCENT)))
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                                        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!(
+                                            "{}{} · {}",
+                                            if c.game.is_empty() { String::new() } else { format!("{} · ", c.game) },
+                                            short_date(c.created),
+                                            duration(c.duration)
+                                        ))),
+                                )
+                                .when(c.favorite, |d| d.child(icon("star-filled", 14., rgb(ACCENT))))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    // The picker stays open (to try several clips) until clicked out of.
+                                    super::editor::switch_clip(this, path.clone(), window, cx);
+                                }))
+                                .into_any_element()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(this.quick_scroll.clone())
+        .size_full();
+        // The list and, when it doesn't all fit, a scroll bar like the Clips page's.
+        let content_h = items.len() as f32 * QUICK_ROW_H;
+        let view_h = content_h.min(QUICK_LIST_H);
+        let mut list_box = div().relative().w_full().h(px(view_h)).child(list);
+        if content_h > view_h + 1.0 {
+            let pos = -f32::from(this.quick_scroll.0.borrow().base_handle.offset().y);
+            let track = this.quick_track.clone();
+            let (h, top) = this.quick_track.get().map(|b| quick_thumb(f32::from(b.size.height), content_h, view_h, pos)).unwrap_or((QUICK_MIN_THUMB, 0.0));
+            let dragging = this.quick_drag.is_some();
+            list_box = list_box.pr(px(14.)).child(
+                div()
+                    .id("quick-track")
+                    .absolute()
+                    .top(px(2.))
+                    .bottom(px(2.))
+                    .right(px(0.))
+                    .w(px(10.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(rgba(0xf4f1ec0a))
+                    .hover(|st| st.bg(rgba(0xf4f1ec14)))
+                    .child(canvas(move |b, _, _| track.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+                    .child(div().absolute().left(px(2.)).right(px(2.)).top(px(top)).h(px(h)).rounded(px(3.)).bg(rgba(if dragging { 0xf4f1ecaa } else { 0xf4f1ec55 })))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let Some(b) = this.quick_track.get() else { return };
+                        let pos = -f32::from(this.quick_scroll.0.borrow().base_handle.offset().y);
+                        let (h, top) = quick_thumb(f32::from(b.size.height), content_h, view_h, pos);
+                        let at = f32::from(e.position.y - b.origin.y);
+                        // On the thumb: grab it where it was clicked. On the track: jump so the thumb centres there.
+                        let grab = if at >= top && at <= top + h { at - top } else { h / 2.0 };
+                        this.quick_drag = Some(grab);
+                        quick_drag_to(this, e.position.y, grab, content_h, view_h);
+                        cx.notify();
+                    })),
+            );
+        }
+        let panel = div()
+            .id("quick-panel")
+            .w(px(400.))
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().px(px(6.)).text_size(px(12.)).text_color(rgb(MUTED)).child(format!("{filter} · {} clip{}", shown.len(), if shown.len() == 1 { "" } else { "s" })))
+            .child(if items.is_empty() { muted("No clips here.").into_any_element() } else { list_box.into_any_element() })
+            .occlude()
+            // Dragging the scroll bar keeps working when the mouse slides off it.
+            .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                let Some(grab) = this.quick_drag else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    this.quick_drag = None;
+                } else {
+                    quick_drag_to(this, e.position.y, grab, content_h, view_h);
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.quick_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            // Redraw the scroll bar as the wheel scrolls the list.
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.quick_open = false;
+                cx.notify();
+            }));
+        holder = holder.child(div().absolute().right_0().top(px(44.)).child(deferred(panel).with_priority(1)));
+    }
+    holder.into_any_element()
 }

@@ -89,7 +89,7 @@ impl AutoClipper {
             EventKind::Kill => cfg.kills && !cfg.multi_kills_only,
             EventKind::MultiKill(_) | EventKind::Ace => cfg.kills,
             EventKind::Death => cfg.deaths,
-            EventKind::Assist => false,
+            EventKind::Assist => cfg.assists,
             EventKind::RoundWin => cfg.round_wins,
             EventKind::Objective(_) => cfg.objectives,
         }
@@ -177,6 +177,14 @@ pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<Gam
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn assists_follow_their_switch() {
+        let on = AutoClip { assists: true, ..Default::default() };
+        let off = AutoClip { assists: false, ..Default::default() };
+        assert!(AutoClipper::wanted(&on, &EventKind::Assist));
+        assert!(!AutoClipper::wanted(&off, &EventKind::Assist));
+    }
 
     #[test]
     fn groups_close_events() {

@@ -90,6 +90,12 @@ pub struct AppView {
     /// The Clips page's Games filter dropdown: open or not, and its search box.
     pub games_open: bool,
     pub games_search: Entity<TextInput>,
+    /// The editor's quick clip picker (beside Close): open or not, and its list's scroll.
+    pub quick_open: bool,
+    pub quick_scroll: gpui::UniformListScrollHandle,
+    /// The picker's scroll bar: where its track is, and where the thumb was grabbed while dragging.
+    pub quick_track: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub quick_drag: Option<f32>,
     /// Where the Games button is on screen (to open its dropdown above it when there's no room below).
     pub games_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
@@ -205,6 +211,10 @@ impl AppView {
             search,
             games_open: false,
             games_search,
+            quick_open: false,
+            quick_scroll: Default::default(),
+            quick_track: Default::default(),
+            quick_drag: None,
             games_btn: Default::default(),
             rename: None,
             custom_edit: None,
@@ -1043,7 +1053,11 @@ impl AppView {
         let (pill_text, live): (String, bool) = if let (true, Some(d)) = (rec, session) {
             (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
         } else if rec {
-            (format!("{what} · {:.0}s", self.recorder.buffered_secs().min(self.clip_len() as f64)), true)
+            {
+                // Counts up while the buffer fills, then "Ready" once a full-length clip can be saved.
+                let (have, cap) = (self.recorder.buffered_secs(), self.clip_len() as f64);
+                if have >= cap { (format!("{what} · Ready"), true) } else { (format!("{what} · {:.0}s", have.floor()), true) }
+            }
         } else if self.paused {
             ("Paused".into(), false)
         } else if !self.settings.recording.enabled {

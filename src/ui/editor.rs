@@ -72,6 +72,10 @@ pub struct Editor {
     audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>,
     audio_stop: Arc<AtomicBool>,
     audio_vol: Arc<Mutex<Vec<f32>>>,
+    /// Where the full-screen volume slider is on screen.
+    master_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The full-screen volume slider is being dragged.
+    master_drag: bool,
     timeline: Rc<Cell<Option<Bounds<Pixels>>>>,
     scrubbing: bool,
     /// It was playing when the drag started.
@@ -85,6 +89,8 @@ pub struct Editor {
     /// Watching someone's clip from Medal (downloaded to the cache): just the
     /// player, no editing tools.
     pub watch: Option<Watch>,
+    /// The clip is HEVC and Windows can't decode HEVC (the add-on isn't installed).
+    hevc_missing: bool,
     /// Playing from this web address instead of a file (Medal clips in the Medal tab).
     stream: Option<String>,
     /// The clip's sound, opened and partly decoded ahead (see `audio_feed`),
@@ -122,6 +128,7 @@ impl Editor {
     }
 
     fn build(clip: Clip, info: Info, track_names: Vec<String>, audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, stream: Option<String>, cx: &mut Context<AppView>) -> Editor {
+        let info_codec_hevc = info.codec == "HEVC";
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let seq = Arc::new(AtomicU64::new(0));
@@ -185,6 +192,8 @@ impl Editor {
             vol_drag: None,
             vol_before_mute: vec![1.0; tracks],
             audio_vol: Arc::new(Mutex::new(volumes)),
+            master_bounds: Rc::new(Cell::new(None)),
+            master_drag: false,
             clip,
             info,
             cmd: tx,
@@ -210,6 +219,7 @@ impl Editor {
             fullscreen: false,
             title_input: None,
             watch: None,
+            hevc_missing: info_codec_hevc && !media::hevc_supported(),
             stream,
             feed,
             feed_track,
@@ -285,11 +295,16 @@ impl Editor {
         self.audio_stop.store(true, Ordering::Relaxed);
     }
 
+    /// Hands the playback thread each track's volume.
+    fn sync_volume(&self) {
+        *self.audio_vol.lock() = self.volumes.clone();
+    }
+
     fn start_audio(&mut self, from: f64) {
         self.audio_stop.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         self.audio_stop = stop.clone();
-        *self.audio_vol.lock() = self.volumes.clone();
+        self.sync_volume();
         let (audio, vol) = (self.audio.clone(), self.audio_vol.clone());
         let started = Instant::now();
         // Sound straight away from the feed: always for a Medal stream, and for a
@@ -725,6 +740,16 @@ fn unique_output(src: &std::path::Path) -> PathBuf {
 }
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+    // The clips before and after this one, for the arrows on the video.
+    let nav = match this.editor.as_ref() {
+        Some(ed) if ed.watch.is_none() => super::clips::neighbours(this, &ed.clip.path, cx),
+        _ => (None, None),
+    };
+    // The quick clip picker beside Close (not while watching Medal clips).
+    let quick = match this.editor.as_ref().filter(|e| e.watch.is_none()).map(|e| e.clip.path.clone()) {
+        Some(p) => super::clips::quick_picker(this, &p, cx),
+        None => div().into_any_element(),
+    };
     let Some(ed) = this.editor.as_mut() else {
         return div().px(px(28.)).py(px(24.)).child(muted("Open a clip from the Clips page to edit it.")).into_any_element();
     };
@@ -789,7 +814,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let dur = ed.duration();
     let pct = |t: f64| (t / dur).clamp(0.0, 1.0) as f32;
 
-    let player = video_surface(ed, cx).w_full().h(px(440.)).rounded(px(10.));
+    let player = video_surface(ed, &nav, cx).w_full().h(px(440.)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -1014,7 +1039,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     } else {
                         ed.volumes[k] = if ed.vol_before_mute[k] > 0.001 { ed.vol_before_mute[k] } else { 1.0 };
                     }
-                    *ed.audio_vol.lock() = ed.volumes.clone();
+                    ed.sync_volume();
                 }
                 cx.notify();
             }));
@@ -1139,6 +1164,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(title_editor(ed, cx))
         .child(muted(format!("{} · {}×{} · {:.0} fps", ed.clip.game, ed.info.width, ed.info.height, ed.info.fps)))
         .child(div().flex_1())
+        .child(quick)
         .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
             if let Some(mut ed) = this.editor.take() {
                 ed.pause();
@@ -1169,6 +1195,25 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .bg(gpui::linear_gradient(180., gpui::linear_color_stop(rgba(0x00000000), 0.0), gpui::linear_color_stop(rgba(0x000000cc), 1.0)))
             // Clicks on the bar (the timeline, its buttons) mustn't reach the video below.
             .occlude()
+            .id("fs-bar")
+            // Dragging the volume keeps working when the mouse slides off it.
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                let Some(ed) = this.editor.as_mut() else { return };
+                if !ed.master_drag {
+                    return;
+                }
+                if e.pressed_button != Some(MouseButton::Left) {
+                    ed.master_drag = false;
+                    return;
+                }
+                set_master_at(ed, e.position.x);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+                if let Some(ed) = this.editor.as_mut() {
+                    ed.master_drag = false;
+                }
+            }))
             .children(lane)
             .child(timeline.h(px(34.)).bg(rgba(0xf4f1ec26)))
             .child(
@@ -1192,6 +1237,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                                 cx.notify();
                             })),
                     )
+                    .child(master_slider(ed, cx))
                     .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
                     .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(ed.clip.display_title()))
                     .child(muted("Esc to exit"))
@@ -1208,7 +1254,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .w(viewport.width)
             .h(viewport.height)
             .bg(rgb(0x000000))
-            .child(video_surface(ed, cx).size_full())
+            .child(video_surface(ed, &nav, cx).size_full())
             .child(bar)
             .into_any_element();
     }
@@ -1245,14 +1291,90 @@ const MAX_VOLUME: f32 = 2.0;
 /// Sets track `k`'s volume from where the mouse is on its slider.
 fn set_volume_at(ed: &mut Editor, k: usize, x: Pixels) {
     let Some(b) = ed.vol_bounds[k].get() else { return };
+    ed.volumes[k] = volume_at(b, x);
+    ed.sync_volume();
+}
+
+/// The volume (0–200 %) at `x` on a slider at `b`, pulled a little towards 100 %.
+fn volume_at(b: Bounds<Pixels>, x: Pixels) -> f32 {
     let f = ((x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
-    let mut v = (f * MAX_VOLUME * 100.0).round() / 100.0;
-    // A little pull towards 100 %.
-    if (v - 1.0).abs() < 0.04 {
-        v = 1.0;
-    }
-    ed.volumes[k] = v;
-    *ed.audio_vol.lock() = ed.volumes.clone();
+    let v = (f * MAX_VOLUME * 100.0).round() / 100.0;
+    if (v - 1.0).abs() < 0.04 { 1.0 } else { v }
+}
+
+/// The track the full-screen volume slider controls: the top one in the
+/// track list ("All Audio" when the clip has it), so the two always match.
+fn main_track(ed: &Editor) -> Option<usize> {
+    track_order(&ed.track_names, ed.volumes.len()).first().copied()
+}
+
+/// Sets the full-screen volume from where the mouse is on its slider.
+fn set_master_at(ed: &mut Editor, x: Pixels) {
+    let Some(k) = main_track(ed) else { return };
+    let Some(b) = ed.master_bounds.get() else { return };
+    ed.volumes[k] = volume_at(b, x);
+    ed.sync_volume();
+}
+
+/// The full-screen bar's volume control: a speaker (mute) and a slider for the
+/// "All Audio" track, the same setting as its slider under the clip (0–200 %).
+fn master_slider(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Div {
+    let Some(k) = main_track(ed) else { return div() };
+    let v = ed.volumes[k];
+    let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
+    let muted = v <= 0.001;
+    let bounds = ed.master_bounds.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .id("fs-mute")
+                .size(px(32.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0xf4f1ec1f)))
+                .child(icon(if muted { "mute" } else { "volume" }, 18., rgb(if muted { MUTED } else { TEXT })))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(ed) = this.editor.as_mut() else { return };
+                    if ed.volumes[k] > 0.001 {
+                        ed.vol_before_mute[k] = ed.volumes[k];
+                        ed.volumes[k] = 0.0;
+                    } else {
+                        ed.volumes[k] = if ed.vol_before_mute[k] > 0.001 { ed.vol_before_mute[k] } else { 1.0 };
+                    }
+                    ed.sync_volume();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id("fs-volume")
+                .relative()
+                .w(px(140.))
+                .h(px(24.))
+                .flex_none()
+                .cursor_pointer()
+                .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+                .child(div().absolute().left_0().right_0().top(px(10.)).h(px(4.)).rounded(px(2.)).bg(rgba(0xf4f1ec40)))
+                .child(div().absolute().left_0().top(px(10.)).h(px(4.)).rounded(px(2.)).w(gpui::relative(frac)).bg(rgb(if muted { MUTED } else { TEXT })))
+                // A mark at 100 %, like the track sliders.
+                .child(div().absolute().left(gpui::relative(1.0 / MAX_VOLUME)).top(px(7.)).h(px(10.)).w(px(2.)).ml(px(-1.)).bg(rgba(0xf4f1ec55)))
+                .child(div().absolute().left(gpui::relative(frac)).top(px(5.)).ml(px(-7.)).size(px(14.)).rounded(px(99.)).bg(rgb(TEXT)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.master_drag = true;
+                        set_master_at(ed, e.position.x);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        )
+        .child(div().w(px(38.)).text_size(px(12.)).text_color(rgb(SOFT)).child(format!("{:.0}%", v * 100.0)))
 }
 
 /// Keeps loud mixes from clipping harshly: unchanged below 0.8, then eased towards 1.0.
@@ -1301,8 +1423,90 @@ fn friendly_track_name(n: &str) -> String {
 }
 
 /// The video picture: click it to play or pause; the corner button maximizes it.
-fn video_surface(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+/// Shown in place of the picture when the clip is HEVC and Windows can't
+/// decode HEVC: why, and a button to Microsoft's free add-on.
+fn hevc_missing_notice(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
+    let path = ed.clip.path.clone();
+    div()
+        .max_w(px(460.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .p(px(20.))
+        .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BOLD).child("This clip is HEVC"))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(SOFT))
+                .text_center()
+                .child("Windows needs Microsoft's HEVC add-on to play it. There's a free version: install it from the Microsoft Store, then try again."),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(primary("hevc-get", "Get free HEVC support").on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                    crate::win::shell_open(media::HEVC_STORE_LINK);
+                })))
+                .child(button("hevc-retry", "I've installed it, try again").on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if media::hevc_supported() {
+                        this.open_editor(path.clone(), cx);
+                    } else {
+                        this.notify("HEVC support isn't installed yet", false, cx);
+                    }
+                }))),
+        )
+        .into_any_element()
+}
+
+/// A round arrow at the left or right edge of the video (over the black bars
+/// beside a 16:9 picture) that opens the previous or next clip.
+fn nav_arrow(id: &'static str, glyph: &'static str, to: PathBuf, left: bool, cx: &mut Context<AppView>) -> AnyElement {
+    let arrow = div()
+        .id(id)
+        .size(px(44.))
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x0a0a0bb0))
+        .border_1()
+        .border_color(rgba(0xf4f1ec26))
+        .cursor_pointer()
+        .hover(|d| d.bg(rgba(0x26262ae0)))
+        .child(icon(glyph, 22., rgb(TEXT)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            switch_clip(this, to.clone(), window, cx);
+        }));
+    let side = div().absolute().top_0().bottom_0().flex().items_center().px(px(14.));
+    (if left { side.left_0() } else { side.right_0() }).child(arrow).into_any_element()
+}
+
+/// Opens another clip in the editor, staying full screen if it was.
+pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
+    let fullscreen = this.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false);
+    if let Some(mut old) = this.editor.take() {
+        old.pause();
+        if let Some(img) = old.image.take() {
+            let _ = window.drop_image(img);
+        }
+    }
+    this.selected = Some(path.clone());
+    this.open_editor(path, cx);
+    if let Some(ed) = this.editor.as_mut() {
+        ed.fullscreen = fullscreen;
+    }
+    cx.notify();
+}
+
+fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
     let fullscreen = ed.fullscreen;
+    let (prev, next) = nav.clone();
     div()
         .id("video")
         .relative()
@@ -1314,6 +1518,7 @@ fn video_surface(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Stateful<gpui:
         .cursor_pointer()
         .child(match &ed.image {
             Some(i) => img(i.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+            None if ed.hevc_missing => hevc_missing_notice(ed, cx),
             None => muted("Loading…").into_any_element(),
         })
         // A play sign while paused, so it's clear a click will start it.
@@ -1324,6 +1529,8 @@ fn video_surface(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Stateful<gpui:
                 ),
             )
         })
+        .when_some(prev, |d, p| d.child(nav_arrow("prev-clip", "chevron-left", p, true, cx)))
+        .when_some(next, |d, p| d.child(nav_arrow("next-clip", "chevron-right", p, false, cx)))
         .when(!fullscreen, |d| {
             d.child(
                 div().absolute().right(px(12.)).bottom(px(12.)).child(

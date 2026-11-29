@@ -92,7 +92,8 @@ fn render(title: &str, detail: &str, recording: bool) -> Picture {
             let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
             let cover = (r as f32 + 0.5 - d).clamp(0.0, 1.0);
             let a = 0.86 * cover;
-            let (cr, cg, cb) = if x < 4 { (0x37u8, 0xc8u8, 0xabu8) } else { (0x1cu8, 0x1cu8, 0x22u8) };
+            // Accent bar in Luma's orange (theme ACCENT 0xff5a3c).
+            let (cr, cg, cb) = if x < 4 { (0xffu8, 0x5au8, 0x3cu8) } else { (0x1cu8, 0x1cu8, 0x22u8) };
             let i = ((y as u32 * w + x as u32) * 4) as usize;
             px[i] = (cb as f32 * a) as u8;
             px[i + 1] = (cg as f32 * a) as u8;

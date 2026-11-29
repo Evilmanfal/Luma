@@ -62,6 +62,59 @@ pub struct Process {
     pub exe: String,
 }
 
+/// The name a program gives itself in its file details ("FileDescription",
+/// else "ProductName"), like Explorer's Properties → Details; "" if none.
+pub fn exe_description(path: &std::path::Path) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let p = wide(&path.to_string_lossy());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(p.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return String::new();
+        }
+        let mut data = vec![0u8; size as usize];
+        if GetFileVersionInfoW(p.as_ptr(), 0, size, data.as_mut_ptr() as *mut _) == 0 {
+            return String::new();
+        }
+        // The first language the file has strings for.
+        let mut tr: *mut u16 = std::ptr::null_mut();
+        let mut len = 0u32;
+        let lang = if VerQueryValueW(data.as_ptr() as *const _, wide("\\VarFileInfo\\Translation").as_ptr(), &mut tr as *mut _ as *mut _, &mut len) != 0 && len >= 4 {
+            format!("{:04x}{:04x}", *tr, *tr.add(1))
+        } else {
+            "040904b0".to_string()
+        };
+        for key in ["FileDescription", "ProductName"] {
+            let q = wide(&format!("\\StringFileInfo\\{lang}\\{key}"));
+            let mut v: *mut u16 = std::ptr::null_mut();
+            let mut n = 0u32;
+            if VerQueryValueW(data.as_ptr() as *const _, q.as_ptr(), &mut v as *mut _ as *mut _, &mut n) != 0 && n > 1 {
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(v, n as usize - 1)).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+/// A process's full exe path (needs only "limited query" access, which games allow).
+pub fn process_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
 /// Every running process (Toolhelp; no helper processes are spawned).
 pub fn processes() -> Vec<Process> {
     let mut out = Vec::new();
