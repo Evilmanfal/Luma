@@ -62,8 +62,17 @@ fn record_test(args: &[String]) {
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
     rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
-    std::thread::sleep(std::time::Duration::from_secs(secs));
-    rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
+    // `--session`: a full-length recording started right away (as the hotkey
+    // does when nothing was recording yet), stopped after `secs`.
+    if args.iter().any(|a| a == "--session") {
+        let req = capture::ClipRequest { game: "Test".into(), trigger: "session".into(), ..Default::default() };
+        println!("session started: {}", rec.toggle_session(dir.clone(), req.clone()));
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        rec.toggle_session(dir, req);
+    } else {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
+    }
     while let Ok(ev) = rx.recv_blocking() {
         println!("{ev:?}");
         if matches!(ev, capture::RecorderEvent::ClipSaved { .. } | capture::RecorderEvent::Error(_)) {
@@ -319,6 +328,24 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("--installed-games") {
         for g in launchers::installed().iter() {
             println!("{}	{}", g.name, g.dir);
+        }
+        return;
+    }
+    // `luma --audio-levels <clip>`: each audio track's name (as stored) and how
+    // loud it is, to check which sound went into which track.
+    if args.get(1).map(|s| s.as_str()) == Some("--audio-levels") {
+        let p = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        let names = media::audio_track_names(&p);
+        match media::read_audio(&p) {
+            Ok(tracks) => {
+                println!("{} audio track(s)", tracks.len());
+                for (k, t) in tracks.iter().enumerate() {
+                    let peak = t.iter().map(|s| s[0].unsigned_abs().max(s[1].unsigned_abs())).max().unwrap_or(0);
+                    let rms = (t.iter().map(|s| (s[0] as f64).powi(2)).sum::<f64>() / t.len().max(1) as f64).sqrt();
+                    println!("  track {k}: name {:?}, {:.1}s, peak {peak}, rms {rms:.0}", names.get(k).cloned().unwrap_or_default(), t.len() as f64 / 48_000.0);
+                }
+            }
+            Err(e) => println!("read failed: {e:#}"),
         }
         return;
     }

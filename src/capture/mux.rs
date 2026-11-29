@@ -65,7 +65,7 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
         let vs = writer.AddStream(&vt).context("add video stream")?;
         writer.SetInputMediaType(vs, &vt, None)?;
         let mut audio_streams = Vec::new();
-        for (fmt, _) in &clip.audio {
+        for (fmt, _, _) in &clip.audio {
             let at = media_type_for(fmt)?;
             let s = writer.AddStream(&at).context("add audio stream")?;
             writer.SetInputMediaType(s, &at, None)?;
@@ -96,6 +96,108 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
         }
         writer.Finalize().context("finish MP4")?;
     }
+    let names: Vec<&str> = clip.audio.iter().map(|(_, _, n)| *n).collect();
+    if let Err(e) = name_audio_tracks(&tmp, &names) {
+        crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+    }
     std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Names the audio tracks of a finished MP4 (`names` in the order the tracks
+/// were added), the way Medal's files do: a `udta/name` box in each track.
+/// Windows' MP4 writer can't write these, and without them players (Luma,
+/// Medal) guess which track is which by position, and Windows can hand the
+/// tracks back in another order. Only rewrites the track index (`moov`), and
+/// only when it's at the end of the file, where Windows' writer puts it.
+pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = f.metadata()?.len();
+    // Find the top-level moov box.
+    let mut off = 0u64;
+    let mut moov = None;
+    while off + 8 <= len {
+        f.seek(SeekFrom::Start(off))?;
+        let mut h = [0u8; 8];
+        f.read_exact(&mut h)?;
+        let mut size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+        if size == 1 {
+            let mut big = [0u8; 8];
+            f.read_exact(&mut big)?;
+            size = u64::from_be_bytes(big);
+        } else if size == 0 {
+            size = len - off;
+        }
+        if size < 8 {
+            break;
+        }
+        if &h[4..8] == b"moov" {
+            moov = Some((off, size));
+        }
+        off += size;
+    }
+    let Some((moov_at, moov_size)) = moov else { return Ok(()) };
+    if moov_at + moov_size != len || moov_size > 64 << 20 {
+        return Ok(()); // not at the end (or odd): leave the file alone
+    }
+    let mut buf = vec![0u8; moov_size as usize];
+    f.seek(SeekFrom::Start(moov_at))?;
+    f.read_exact(&mut buf)?;
+    // The boxes directly inside buf[start..end]: (type, offset, size).
+    fn children(buf: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+        let mut out = Vec::new();
+        let mut o = start;
+        while o + 8 <= end {
+            let size = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) as usize;
+            if size < 8 || o + size > end {
+                break;
+            }
+            out.push(([buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]], o, size));
+            o += size;
+        }
+        out
+    }
+    let is_audio = |t_off: usize, t_size: usize| -> bool {
+        children(&buf, t_off + 8, t_off + t_size).iter().filter(|c| &c.0 == b"mdia").any(|m| {
+            children(&buf, m.1 + 8, m.1 + m.2).iter().any(|c| &c.0 == b"hdlr" && c.2 >= 20 && &buf[c.1 + 16..c.1 + 20] == b"soun")
+        })
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(buf.len() + names.len() * 64);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(b"moov");
+    let mut k = 0;
+    for (typ, o, size) in children(&buf, 8, buf.len()) {
+        let name = (&typ == b"trak" && is_audio(o, size)).then(|| {
+            k += 1;
+            names.get(k - 1).copied()
+        });
+        match name.flatten() {
+            Some(n) => {
+                let n = n.as_bytes();
+                let name_box = 8 + n.len();
+                let udta = 8 + name_box;
+                out.extend_from_slice(&((size + udta) as u32).to_be_bytes());
+                out.extend_from_slice(&buf[o + 4..o + size]);
+                out.extend_from_slice(&(udta as u32).to_be_bytes());
+                out.extend_from_slice(b"udta");
+                out.extend_from_slice(&(name_box as u32).to_be_bytes());
+                out.extend_from_slice(b"name");
+                out.extend_from_slice(n);
+            }
+            None => out.extend_from_slice(&buf[o..o + size]),
+        }
+    }
+    if k == 0 {
+        return Ok(());
+    }
+    let total = out.len() as u32;
+    out[0..4].copy_from_slice(&total.to_be_bytes());
+    f.set_len(moov_at)?;
+    f.seek(SeekFrom::Start(moov_at))?;
+    f.write_all(&out)?;
     Ok(())
 }

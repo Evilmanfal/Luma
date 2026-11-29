@@ -34,7 +34,20 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (vf, sf, mf_) = formats.ok_or_else(|| anyhow!("recording hasn't started yet"))?;
+    let (vf, mut sf, mut mf_) = formats.ok_or_else(|| anyhow!("recording hasn't started yet"))?;
+    // Started together with the recording, the sound devices can still be
+    // opening: a track missing here would be left out of the whole file. Give
+    // them a moment (what's recorded meanwhile waits in the channel).
+    for _ in 0..40 {
+        if sf.is_some() && mf_.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let r = ring.lock();
+        sf = sf.or_else(|| r.system.format.clone());
+        mf_ = mf_.or_else(|| r.mic.format.clone());
+    }
+    let names = ring.lock().track_names();
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -47,19 +60,20 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
         a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         a.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
         let w = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create recording file")?;
-        let add = |f: &super::ring::StreamFormat| -> Result<u32> {
+        let add = |f: &super::ring::StreamFormat, name: Option<&str>| -> Result<u32> {
             let t = media_type_for(f)?;
+            let _ = name; // (named after writing: see mux::name_audio_tracks)
             let s = w.AddStream(&t)?;
             w.SetInputMediaType(s, &t, None)?;
             Ok(s)
         };
-        let vs = add(&vf)?;
+        let vs = add(&vf, None)?;
         let ss = match &sf {
-            Some(f) => Some(add(f)?),
+            Some(f) => Some(add(f, Some(names.0))?),
             None => None,
         };
         let ms = match &mf_ {
-            Some(f) => Some(add(f)?),
+            Some(f) => Some(add(f, Some(names.1))?),
             None => None,
         };
         w.BeginWriting()?;
@@ -96,6 +110,11 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
             last_time = last_time.max(t + p.dur);
         }
         w.Finalize().context("finish recording file")?;
+        // Name the audio tracks (in the order they were added).
+        let added: Vec<&str> = [ss.map(|_| names.0), ms.map(|_| names.1)].into_iter().flatten().collect();
+        if let Err(e) = super::mux::name_audio_tracks(&tmp, &added) {
+            crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+        }
     }
     std::fs::rename(&tmp, &path)?;
     Ok((path, last_time as f64 / 1e7))

@@ -111,6 +111,9 @@ pub struct AppView {
     pub update: UpdateState,
     /// The game (pid) whose window couldn't be captured; its screen is used if it's full screen.
     window_capture_failed: Option<u32>,
+    /// "Whole monitor": the monitor the game was last seen on (kept while the
+    /// game has no window for a moment, so recording doesn't restart).
+    game_monitor: Option<(u32, isize)>,
     /// An older clip shown in the popout over the Clips page.
     pub popout: Option<PathBuf>,
     /// The "…" menu under the big clip is open.
@@ -234,6 +237,7 @@ impl AppView {
             scroll: Default::default(),
             update: UpdateState::Idle,
             window_capture_failed: None,
+            game_monitor: None,
             popout: None,
             more_open: false,
             context_menu: None,
@@ -667,7 +671,20 @@ impl AppView {
                     Source::Window(h)
                 }
             }),
-            (Some(g), _) if game_allowed => Some(g.window.map(Source::MonitorOf).unwrap_or(Source::PrimaryMonitor)),
+            // "Whole monitor": the monitor the game is on, by the monitor itself,
+            // not the game's window. The game swapping windows or briefly having
+            // none (loading screens, Roblox between places) used to look like a
+            // new source and restart recording: the sound devices reopened, the
+            // replay emptied and a full recording ended.
+            (Some(g), _) if game_allowed => {
+                if let Some(h) = g.window {
+                    self.game_monitor = Some((g.pid, win::monitor_of(h)));
+                }
+                match self.game_monitor {
+                    Some((pid, m)) if pid == g.pid => Some(Source::Monitor(m)),
+                    _ => Some(Source::PrimaryMonitor),
+                }
+            }
             _ => Some(
                 crate::capture::d3d::monitors()
                     .into_iter()

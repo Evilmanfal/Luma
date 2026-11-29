@@ -3093,7 +3093,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "luma"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "luma-hook"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",

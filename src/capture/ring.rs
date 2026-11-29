@@ -135,11 +135,21 @@ impl Ring {
 /// times rebased so the clip starts at 0.
 pub struct ClipData {
     pub video: (StreamFormat, Vec<Packet>),
-    pub audio: Vec<(StreamFormat, Vec<Packet>)>,
+    /// Each audio track with its name ("Game", "Mic", or "All Audio" when the
+    /// mic is mixed into the game sound), in the order they're written.
+    pub audio: Vec<(StreamFormat, Vec<Packet>, &'static str)>,
     pub duration: i64,
 }
 
 impl Ring {
+    /// The names written for the system-sound and mic tracks. Players (Luma,
+    /// Medal) go by these: without names they guess by position, and Windows
+    /// can hand the tracks back in another order. With no mic track, the
+    /// system track holds everything (the mic mixed in, or no mic at all).
+    pub fn track_names(&self) -> (&'static str, &'static str) {
+        if self.mic.format.is_some() { ("Game", "Mic") } else { ("All Audio", "Mic") }
+    }
+
     /// Copies `[from, to)` out of the buffer. `None` if there's no video yet.
     pub fn snapshot(&self, from: i64, to: i64) -> Option<ClipData> {
         let vfmt = self.video.format.clone()?;
@@ -150,7 +160,8 @@ impl Ring {
         }
         let end = video.last().map(|p| p.time + p.dur).unwrap_or(0);
         let mut audio = Vec::new();
-        for track in [&self.system, &self.mic] {
+        let names = self.track_names();
+        for (track, name) in [(&self.system, names.0), (&self.mic, names.1)] {
             if let Some(fmt) = track.format.clone() {
                 let mut packets: Vec<Packet> =
                     track.range(t0, t0 + end, false).into_iter().filter(|p| p.time >= t0).collect();
@@ -158,7 +169,7 @@ impl Ring {
                     p.time -= t0;
                 }
                 if !packets.is_empty() {
-                    audio.push((fmt, packets));
+                    audio.push((fmt, packets, name));
                 }
             }
         }

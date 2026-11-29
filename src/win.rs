@@ -165,6 +165,12 @@ pub fn main_window_of(pid: u32) -> Option<Hwnd> {
 }
 
 /// The monitor rectangle a window is on: (x, y, w, h).
+/// The monitor (HMONITOR) a window is on.
+pub fn monitor_of(h: Hwnd) -> isize {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    unsafe { MonitorFromWindow(h as HWND, MONITOR_DEFAULTTOPRIMARY) as isize }
+}
+
 pub fn monitor_rect_of(h: Hwnd) -> (i32, i32, i32, i32) {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     unsafe {
@@ -179,23 +185,44 @@ pub fn monitor_rect_of(h: Hwnd) -> (i32, i32, i32, i32) {
 
 /// Opens a file or folder with its default app (Explorer for folders).
 pub fn shell_open(path: &str) {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let p = wide(path);
-    let verb = wide("open");
-    unsafe {
-        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-    }
+    let path = path.to_string();
+    shell_execute_in_background(move || {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let p = wide(&path);
+        let verb = wide("open");
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        }
+    });
 }
 
 /// Shows a file selected in Explorer.
 pub fn reveal_in_explorer(path: &str) {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let args = wide(&format!("/select,\"{path}\""));
-    let exe = wide("explorer.exe");
-    let verb = wide("open");
-    unsafe {
-        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
-    }
+    let path = path.to_string();
+    shell_execute_in_background(move || {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let args = wide(&format!("/select,\"{path}\""));
+        let exe = wide("explorer.exe");
+        let verb = wide("open");
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+        }
+    });
+}
+
+/// Runs a ShellExecute call on its own thread. On the window's thread it
+/// would run Windows' message loop while it works, feeding Luma's window its
+/// own events in the middle of a click, which crashed Luma ("RefCell already
+/// borrowed"). Windows wants COM set up on the thread that calls it.
+fn shell_execute_in_background(f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+        f();
+        if com {
+            unsafe { CoUninitialize() };
+        }
+    });
 }
 
 /// Puts a file on the clipboard (CF_HDROP) so it can be pasted into Discord etc.

@@ -136,8 +136,11 @@ pub fn stream_audio(url: &str, from: f64, stop: &AtomicBool, mut out: impl FnMut
     if from > 0.05 {
         r.seek(from)?;
     }
+    let w = r.width();
     while !stop.load(Ordering::Relaxed) {
         let Some((t, s)) = r.next()? else { break };
+        // Several tracks side by side: add them up into one stereo signal.
+        let s = if w == 2 { s } else { s.chunks_exact(w).flat_map(|f| { let (mut l, mut rr) = (0.0, 0.0); for k in 0..w / 2 { l += f[2 * k]; rr += f[2 * k + 1]; } [l, rr] }).collect() };
         if !out(t, s) {
             break;
         }
@@ -149,11 +152,26 @@ pub fn stream_audio(url: &str, from: f64, stop: &AtomicBool, mut out: impl FnMut
 /// stereo float, piece by piece, and can jump to any time. Picks "All Audio"
 /// when the clip has several tracks (like the editor), else the first.
 pub struct AudioReader {
+    /// One reader per track played: just "All Audio" when the clip has it
+    /// (Medal's clips: it's already the mix), else every track (Luma's own
+    /// clips: game sound and mic, mixed by the player with each one's volume).
+    parts: Vec<TrackPart>,
+    /// Which of the clip's tracks (as `read_audio` numbers them) each part is.
+    pub tracks: Vec<usize>,
+    /// The time of the next frame `next` hands out (every part is lined up on it).
+    pos: f64,
+}
+
+struct TrackPart {
     r: IMFSourceReader,
     stream: u32,
-    /// Which of the clip's audio tracks this is (as `read_audio` numbers them).
-    pub track: usize,
+    /// Decoded frames from `pos` on.
+    buf: std::collections::VecDeque<[f32; 2]>,
+    ended: bool,
 }
+
+/// Frames handed out per `next` (about 21 ms).
+const AUDIO_PIECE: usize = 1024;
 
 impl AudioReader {
     pub fn open(path: &Path) -> Result<AudioReader> {
@@ -164,40 +182,97 @@ impl AudioReader {
             return Err(anyhow!("no sound in this clip"));
         }
         let names = stream_names(&r, &streams);
-        let track = names.iter().position(|n| n.eq_ignore_ascii_case("all audio")).unwrap_or(0);
-        let stream = streams[track];
-        unsafe {
-            r.SetStreamSelection(ANY_STREAM, false)?;
-            r.SetStreamSelection(stream, true)?;
-            r.SetCurrentMediaType(stream, None, &pcm_type()?)?;
+        let tracks: Vec<usize> = match names.iter().position(|n| n.eq_ignore_ascii_case("all audio")) {
+            Some(k) => vec![k],
+            None => (0..streams.len()).collect(),
+        };
+        let mut parts = Vec::new();
+        for (i, &k) in tracks.iter().enumerate() {
+            // The first part uses the reader already open; the others get their own.
+            let r = if i == 0 { r.clone() } else { reader(path, false)? };
+            let stream = streams[k];
+            unsafe {
+                r.SetStreamSelection(ANY_STREAM, false)?;
+                r.SetStreamSelection(stream, true)?;
+                r.SetCurrentMediaType(stream, None, &pcm_type()?)?;
+            }
+            parts.push(TrackPart { r, stream, buf: Default::default(), ended: false });
         }
-        Ok(AudioReader { r, stream, track })
+        Ok(AudioReader { parts, tracks, pos: 0.0 })
+    }
+
+    /// Numbers per frame in what `next` hands out: left and right of each track.
+    pub fn width(&self) -> usize {
+        2 * self.parts.len()
     }
 
     pub fn seek(&mut self, secs: f64) -> Result<()> {
-        unsafe { self.r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((secs.max(0.0) * SEC as f64) as i64))? };
+        let secs = secs.max(0.0);
+        for p in &mut self.parts {
+            unsafe { p.r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((secs * SEC as f64) as i64))? };
+            p.buf.clear();
+            p.ended = false;
+        }
+        self.pos = secs;
         Ok(())
     }
 
-    /// The next piece: (time in seconds, interleaved stereo samples). None at the end.
-    pub fn next(&mut self) -> Result<Option<(f64, Vec<f32>)>> {
+    /// Decodes more of one part, lined up on the shared timeline: a gap before
+    /// a piece becomes silence, sound from before where it should be is cut.
+    fn fill(p: &mut TrackPart, pos: f64) {
         unsafe {
             loop {
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample = None;
-                if self.r.ReadSample(self.stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                    return Ok(None); // Medal clips can end with an error instead of "end of stream"
-                }
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    return Ok(None);
+                // (Medal clips can end with an error instead of "end of stream".)
+                if p.r.ReadSample(p.stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    p.ended = true;
+                    return;
                 }
                 let Some(sample) = sample else { continue };
-                let bytes = mf::sample_bytes(&sample)?;
-                let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4).to_vec();
-                return Ok(Some((ts as f64 / SEC as f64, floats)));
+                let Ok(bytes) = mf::sample_bytes(&sample) else { continue };
+                let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
+                let t = ts as f64 / SEC as f64;
+                let expected = pos + p.buf.len() as f64 / 48_000.0;
+                let mut skip = 0usize;
+                if t > expected + 0.005 {
+                    let gap = ((t - expected) * 48_000.0) as usize;
+                    p.buf.extend(std::iter::repeat([0.0f32; 2]).take(gap));
+                } else if t < expected - 0.005 {
+                    skip = ((expected - t) * 48_000.0) as usize;
+                }
+                for f in floats.chunks_exact(2).skip(skip) {
+                    p.buf.push_back([f[0], f[1]]);
+                }
+                return;
             }
         }
+    }
+
+    /// The next piece: (time in seconds, frames of `width()` numbers: each
+    /// track's left and right side by side). None at the end.
+    pub fn next(&mut self) -> Result<Option<(f64, Vec<f32>)>> {
+        for p in &mut self.parts {
+            while p.buf.len() < AUDIO_PIECE && !p.ended {
+                Self::fill(p, self.pos);
+            }
+        }
+        if self.parts.iter().all(|p| p.ended && p.buf.is_empty()) {
+            return Ok(None);
+        }
+        let n = self.parts.len();
+        let mut out = vec![0.0f32; AUDIO_PIECE * 2 * n];
+        for (k, p) in self.parts.iter_mut().enumerate() {
+            let take = p.buf.len().min(AUDIO_PIECE);
+            for (i, f) in p.buf.drain(..take).enumerate() {
+                out[(i * n + k) * 2] = f[0];
+                out[(i * n + k) * 2 + 1] = f[1];
+            }
+        }
+        let t = self.pos;
+        self.pos += AUDIO_PIECE as f64 / 48_000.0;
+        Ok(Some((t, out)))
     }
 }
 
