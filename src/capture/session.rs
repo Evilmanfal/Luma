@@ -18,7 +18,11 @@ use super::ring::{Packet, Ring};
 
 /// Writes packets from the ring's tap until the channel closes.
 /// Returns the finished file's path and its length in seconds.
-pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) -> Result<(PathBuf, f64)> {
+/// A full recording stopped before its first picture with sound.
+pub const CANCELLED: &str = "stopped before it started";
+
+pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, started: impl FnOnce()) -> Result<(PathBuf, f64)> {
+    let mut started = Some(started);
     mf::init_thread();
     // Formats are known once each encoder has produced something.
     let mut formats = None;
@@ -36,10 +40,15 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
     }
     let (vf, mut sf, mut mf_) = formats.ok_or_else(|| anyhow!("recording hasn't started yet"))?;
     // Started together with the recording, the sound devices can still be
-    // opening: a track missing here would be left out of the whole file. Give
-    // them a moment (what's recorded meanwhile waits in the channel).
-    for _ in 0..40 {
-        if sf.is_some() && mf_.is_some() {
+    // opening (a Bluetooth headset can take seconds): a track missing here
+    // would be left out of the whole file. Wait for the tracks this recording
+    // started, up to 10 s (what's recorded meanwhile waits in the channel).
+    let (want_sys, want_mic) = {
+        let r = ring.lock();
+        (r.expect_system, r.expect_mic)
+    };
+    for _ in 0..200 {
+        if (sf.is_some() || !want_sys) && (mf_.is_some() || !want_mic) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -78,17 +87,62 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
         };
         w.BeginWriting()?;
         let mut t0: Option<i64> = None;
+        // When each audio track first delivered sound, and the first video seen.
+        let (mut first_sys, mut first_mic, mut first_video): (Option<i64>, Option<i64>, Option<i64>) = (None, None, None);
+        // Sound that arrived before the start was chosen (it may belong just after it),
+        // and packets waiting to be written.
+        let mut early: Vec<(u8, super::ring::Packet)> = Vec::new();
+        let mut pending: std::collections::VecDeque<(u8, super::ring::Packet)> = Default::default();
         loop {
-            let (kind, p) = match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(x) => x,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
+            let (kind, p) = match pending.pop_front() {
+                Some(x) => x,
+                None => match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(x) => x,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
             };
-            // Start on a video keyframe.
+            // Start on a video keyframe, once every audio track is capturing.
+            // Started with the recording itself, a sound device can take a few
+            // seconds to wake up (Bluetooth headsets especially): starting at
+            // the first picture left the file's start silent (and played that
+            // way in Luma, while some players shift the sound to 0:00 and put
+            // it out of sync). A device that never delivers is waited for at
+            // most 10 s.
             if t0.is_none() {
-                if kind == 0 && p.key {
-                    t0 = Some(p.time);
-                } else {
+                match kind {
+                    1 | 2 => {
+                        if kind == 1 {
+                            first_sys.get_or_insert(p.time);
+                        } else {
+                            first_mic.get_or_insert(p.time);
+                        }
+                        // Keep the last few seconds of it.
+                        let newest = p.time;
+                        early.push((kind, p));
+                        early.retain(|(_, e)| newest - e.time < 3 * 10_000_000);
+                        continue;
+                    }
+                    _ => {
+                        let first = *first_video.get_or_insert(p.time);
+                        let sound_from = [ss.map(|_| first_sys), ms.map(|_| first_mic)].into_iter().flatten().collect::<Option<Vec<i64>>>().map(|v| v.into_iter().max().unwrap_or(0));
+                        let gave_up = p.time - first > 10 * 10_000_000;
+                        let ready = match sound_from {
+                            Some(from) => p.time >= from,
+                            None => gave_up,
+                        };
+                        if p.key && ready {
+                            t0 = Some(p.time);
+                            // Now it's really recording: tell Luma (start sound, timer).
+                            if let Some(f) = started.take() {
+                                f();
+                            }
+                            // The early sound from the start on goes in too.
+                            pending.extend(early.drain(..));
+                        }
+                    }
+                }
+                if t0.is_none() {
                     continue;
                 }
             }
@@ -108,6 +162,12 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>) 
             }
             w.WriteSample(stream, &s)?;
             last_time = last_time.max(t + p.dur);
+        }
+        if t0.is_none() {
+            // Never started: no file.
+            drop(w);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!(CANCELLED));
         }
         w.Finalize().context("finish recording file")?;
         // Name the audio tracks (in the order they were added).

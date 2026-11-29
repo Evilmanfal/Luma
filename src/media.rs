@@ -123,7 +123,14 @@ pub fn audio_track_names(path: &Path) -> Vec<String> {
     mf::init_thread();
     let Ok(r) = reader(path, false) else { return Vec::new() };
     let streams = audio_streams(&r);
-    stream_names(&r, &streams)
+    let names = stream_names(&r, &streams);
+    // Luma before v0.2.8 wrote two unnamed tracks, game sound then mic, and
+    // Windows reads them back the other way round: the first is the mic.
+    // (Named tracks, Medal's and Luma's now, are used as named.)
+    if names.len() == 2 && names.iter().all(|n| n.is_empty()) {
+        return vec!["Mic".into(), "Game".into()];
+    }
+    names
 }
 
 /// Streams a clip's audio from a web address as 48 kHz stereo float, starting

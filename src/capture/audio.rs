@@ -405,6 +405,10 @@ impl Denoise {
 pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, running: Arc<AtomicBool>, clock: Instant) -> Result<()> {
     mf::init_thread();
     let source = cfg.source;
+    // Testing: act like a sound device that's slow to wake up (Bluetooth headsets).
+    if let Some(ms) = std::env::var("LUMA_TEST_AUDIO_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     unsafe {
         let (client, fmt) = open_client(&cfg, &shared)?;
         let cap: IAudioCaptureClient = client.GetService()?;

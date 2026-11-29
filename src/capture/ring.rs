@@ -102,6 +102,10 @@ pub struct Ring {
     /// While a full-length recording runs, every new packet is also sent here
     /// (0 = video, 1 = system audio, 2 = mic).
     pub tap: Option<std::sync::mpsc::Sender<(u8, Packet)>>,
+    /// The audio tracks this recording started (system sound, mic): a full
+    /// recording waits for these before it lays out its file.
+    pub expect_system: bool,
+    pub expect_mic: bool,
 }
 
 impl Ring {

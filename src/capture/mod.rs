@@ -82,7 +82,9 @@ pub struct Recorder {
     /// The settings the running recording was started with.
     started_with: Mutex<Option<(Recording, Audio, Option<u32>)>>,
     /// A full-length recording in progress: when it started and its request.
-    session: Mutex<Option<(Instant, ClipRequest)>>,
+    /// A full-length recording: when its file really started (None while it
+    /// waits for the first picture with sound), and what it's for.
+    session: Mutex<Option<(Option<Instant>, ClipRequest)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,6 +269,14 @@ impl Recorder {
                 crate::paths::log(format!("no {src:?} audio device: {e:#}"));
                 continue;
             }
+            {
+                // (In single-track mode the mic has no track of its own.)
+                let mut r = self.ring.lock();
+                match src {
+                    AudioSource::System => r.expect_system = true,
+                    AudioSource::Mic => r.expect_mic = !acfg.mic_into_mix,
+                }
+            }
             let (ring, running) = (self.ring.clone(), self.running.clone());
             threads.push(
                 std::thread::Builder::new()
@@ -344,8 +354,15 @@ impl Recorder {
         });
     }
 
+    /// How long the full-length recording has run (zero while it's starting).
     pub fn session_running(&self) -> Option<Duration> {
-        self.session.lock().as_ref().map(|(t, _)| t.elapsed())
+        self.session.lock().as_ref().map(|(t, _)| t.map(|t| t.elapsed()).unwrap_or(Duration::ZERO))
+    }
+
+    /// A full-length recording was asked for but hasn't written its first
+    /// picture yet (it waits for the sound devices to be capturing).
+    pub fn session_starting(&self) -> bool {
+        matches!(self.session.lock().as_ref(), Some((None, _)))
     }
 
     /// Starts a full-length recording, or stops the one running. Returns true if one started.
@@ -360,20 +377,31 @@ impl Recorder {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.ring.lock().tap = Some(tx);
-        *self.session.lock() = Some((Instant::now(), req.clone()));
+        *self.session.lock() = Some((None, req.clone()));
         let me = self.clone();
         let game = if req.game.is_empty() { "Desktop".to_string() } else { req.game.clone() };
         let name = session::file_name(&req.name_pattern, &game, "Recording");
         let path = session::unique_path(&dir, &game, &name, "mp4");
         let ring = self.ring.clone();
-        let _ = self.events.try_send(RecorderEvent::SessionStarted);
         std::thread::spawn(move || {
-            let r = session::write(path, ring, rx);
+            // Announced (start sound, notice, timer) when the file really starts.
+            let started = {
+                let me = me.clone();
+                move || {
+                    if let Some(s) = me.session.lock().as_mut() {
+                        s.0 = Some(Instant::now());
+                    }
+                    let _ = me.events.try_send(RecorderEvent::SessionStarted);
+                }
+            };
+            let r = session::write(path, ring, rx, started);
             let req = me.session.lock().take().map(|(_, r)| r).unwrap_or_default();
             match r {
                 Ok((path, _)) => {
                     let _ = me.events.try_send(RecorderEvent::ClipSaved { path, request: ClipRequest { trigger: "session".into(), ..req } });
                 }
+                // Stopped before it really started: nothing to save, nothing to say.
+                Err(e) if e.to_string() == session::CANCELLED => {}
                 Err(e) => {
                     crate::paths::log(format!("full recording failed: {e:#}"));
                     let _ = me.events.try_send(RecorderEvent::Error(format!("Full recording failed: {e:#}")));

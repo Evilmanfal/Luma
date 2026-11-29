@@ -1,6 +1,6 @@
 [package]
 name = "luma-hook"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 description = "Luma's in-game overlay: a DirectX 11 Present hook that draws Luma's notices. Only ever loaded into games without anti-cheat."
 

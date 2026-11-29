@@ -841,10 +841,13 @@ impl AppView {
                     self.tick(cx);
                 }
                 let req = self.request("session", 0, 0);
+                let was_starting = self.recorder.session_starting();
                 let started = self.recorder.toggle_session(self.clips_dir(), req);
                 if started {
-                    self.play(Alert::SessionStart);
-                    self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
+                    // The start sound and notice come when it really starts
+                    // (RecorderEvent::SessionStarted); "Starting…" meanwhile.
+                } else if was_starting {
+                    self.overlay.toast("Full recording cancelled", "Stopped before it started");
                 } else {
                     self.play(Alert::SessionStop);
                     self.overlay.toast("Full recording stopped", "Saving…");
@@ -962,7 +965,13 @@ impl AppView {
                 self.overlay.toast("Luma", e.clone());
                 self.notify(e, false, cx);
             }
-            RecorderEvent::SessionStarted | RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
+            RecorderEvent::SessionStarted => {
+                // The full recording's file has really started (sound devices awake).
+                self.play(Alert::SessionStart);
+                self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
+                cx.notify();
+            }
+            RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
         }
     }
 
@@ -1134,7 +1143,9 @@ impl AppView {
         let rec = self.recorder.is_recording();
         let session = self.recorder.session_running();
         let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
-        let (pill_text, live): (String, bool) = if let (true, Some(d)) = (rec, session) {
+        let (pill_text, live): (String, bool) = if rec && self.recorder.session_starting() {
+            (format!("Starting {what}…"), true)
+        } else if let (true, Some(d)) = (rec, session) {
             (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
         } else if rec {
             {
