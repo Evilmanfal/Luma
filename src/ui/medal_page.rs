@@ -588,8 +588,8 @@ fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> An
     clip_cards(this, list, feed, cx)
 }
 
-/// Clip cards (thumbnail, title, who/what, like, comments, watch, copy link).
-/// Click the thumbnail or Watch to play it in Luma; click the poster's name for their profile.
+/// Clip cards (thumbnail, title, who/what, like, comments, copy link).
+/// Click the thumbnail to play it in Luma; click the poster's name for their profile.
 fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mut Context<AppView>) -> AnyElement {
     let feed = show_author;
     let mut grid = div().flex().flex_wrap().gap(px(14.));
@@ -634,19 +634,6 @@ fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mu
             button(SharedString::from(format!("cm-{id}")), format!("💬 {}", count(c.comments))).px(px(8.)).py(px(4.)).text_size(px(12.)).on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| open_comments(this, id.clone(), cx)
-            })),
-        );
-        actions = actions.child(
-            button(SharedString::from(format!("open-{id}")), match loading {
-                Some(p) => format!("Loading {}%", p / 10),
-                None => "▶ Watch".to_string(),
-            })
-            .px(px(8.))
-            .py(px(4.))
-            .text_size(px(12.))
-            .on_click(cx.listener({
-                let c = c.clone();
-                move |this, _, _, cx| watch(this, c.clone(), cx)
             })),
         );
         actions = actions.child(button(SharedString::from(format!("lnk-{id}")), "Copy link").px(px(8.)).py(px(4.)).text_size(px(12.)).on_click(cx.listener({
