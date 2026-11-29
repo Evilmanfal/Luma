@@ -456,8 +456,30 @@ impl Client {
             }
         }
         let v = self.get(&format!("content/{id}")).unwrap_or(json!({ "contentId": id }));
+        // A share link is only worth giving out once anyone can open it.
+        // Medal can take a moment to process the clip, so wait for it.
+        if u.privacy != "private" && !self.wait_until_viewable(&id) {
+            crate::paths::log(format!("upload: Medal clip {id} isn't viewable after the upload"));
+            bail!("Medal took the video, but the clip can't be opened yet. Try again later");
+        }
         progress.store(1000, Ordering::Relaxed);
         Ok(Content::from(&v))
+    }
+
+    /// Whether someone who isn't signed in can open the clip, asked every few
+    /// seconds for up to two minutes.
+    fn wait_until_viewable(&self, id: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let open = self.http.get(format!("{BASE}/content/{id}")).send().map(|r| r.status().is_success()).unwrap_or(false);
+            if open {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
     }
 
     /// The clip's picture: a simple (non-resumable) upload checked with CRC32C, like Medal's.
