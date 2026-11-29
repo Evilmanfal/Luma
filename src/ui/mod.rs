@@ -246,13 +246,12 @@ impl AppView {
             ticks: 0,
         };
         this.setup_tray(cx);
-        // Updates: one may already be downloaded; otherwise look soon after
-        // starting, then every 6 hours.
+        // Updates: one may already be downloaded; otherwise look right away
+        // (in the background, so starting isn't slowed), then every 6 hours.
         if let Some((v, _)) = crate::updater::staged() {
             this.update = UpdateState::Ready(v);
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(20)).await;
             loop {
                 let go_on = this.update(cx, |this, cx| {
                     if this.settings.app.auto_update {

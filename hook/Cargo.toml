@@ -1,6 +1,6 @@
 [package]
 name = "luma-hook"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Luma's in-game overlay: a DirectX 11 Present hook that draws Luma's notices. Only ever loaded into games without anti-cheat."
 
@@ -24,3 +24,6 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.61"
+
+[build-dependencies]
+winresource = "0.1"

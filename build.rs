@@ -10,8 +10,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id("assets/luma.ico", "1");
-        res.set("FileDescription", "Luma");
+        // Full publisher details (Explorer → Properties → Details). Antivirus
+        // programs trust an exe with complete, honest details more than a bare one.
+        res.set("FileDescription", "Luma - game clipping for Windows");
         res.set("ProductName", "Luma");
+        res.set("CompanyName", "Evilmanfal");
+        res.set("LegalCopyright", "Copyright (c) 2026 Evilmanfal");
+        res.set("OriginalFilename", "luma.exe");
+        res.set("InternalName", "luma");
+        res.set("Comments", "Records and clips games. Source: https://github.com/Evilmanfal/Luma");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the icon: {e}");
         }
