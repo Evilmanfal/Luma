@@ -47,6 +47,14 @@ pub fn installed() -> bool {
     db_path().is_some()
 }
 
+/// When Medal's library last changed (its file or its write-ahead log), to
+/// re-read it only when Medal saved something.
+pub fn db_stamp() -> Option<std::time::SystemTime> {
+    let p = db_path()?;
+    let wal = PathBuf::from(format!("{}-wal", p.display()));
+    [p, wal].iter().filter_map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()).max()
+}
+
 fn open(read_only: bool) -> Result<Connection> {
     let path = db_path().ok_or_else(|| anyhow!("Medal's library wasn't found on this PC"))?;
     let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE } | OpenFlags::SQLITE_OPEN_NO_MUTEX;

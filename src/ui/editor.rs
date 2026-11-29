@@ -58,6 +58,14 @@ pub struct Editor {
     pub speed: f64,
     /// The speed menu is open.
     speed_open: bool,
+    /// This player's id (its redraw loop runs while it's the one open).
+    uid: u64,
+    /// When Play was pressed on a stream (LUMA_PERF: time to the first picture).
+    play_pressed_at: Option<Instant>,
+    /// A stream that was told to play but has no picture yet: the frame
+    /// count when Play was pressed. The clock and the sound start with the
+    /// first picture, so the play bar doesn't run ahead while it loads.
+    waiting_for_picture: Option<u64>,
     pub start: f64,
     pub end: f64,
     /// Sections removed from the middle.
@@ -107,6 +115,9 @@ pub struct Editor {
     stop: Arc<AtomicBool>,
 }
 
+/// Ids for players, so each redraw loop knows its own.
+static NEXT_EDITOR_UID: AtomicU64 = AtomicU64::new(1);
+
 impl Editor {
     pub fn open(clip: Clip, cx: &mut Context<AppView>) -> Editor {
         let info = media::info(&clip.path).unwrap_or_default();
@@ -134,41 +145,18 @@ impl Editor {
         Self::build(clip, info, Vec::new(), Arc::new(Mutex::new(None)), Some(url), cx)
     }
 
-    fn build(clip: Clip, info: Info, track_names: Vec<String>, audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, stream: Option<String>, cx: &mut Context<AppView>) -> Editor {
-        let info_codec_hevc = info.codec == "HEVC";
-        let (tx, rx) = mpsc::channel();
-        let latest = Arc::new(Mutex::new(None));
-        let seq = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        {
-            // A stream's picture comes from the same address (the decoder opens it on its own thread).
-            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
-            let (latest, seq, stop) = (latest.clone(), seq.clone(), stop.clone());
-            std::thread::spawn(move || decoder(path, rx, latest, seq, stop));
-        }
-        let _ = tx.send(Cmd::Seek(0.0));
-        // The sound, opened now (not when Play is pressed) so it starts with the picture.
-        let (feed, feed_rx) = mpsc::channel();
-        let feed_track = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        {
-            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
-            let (track, stop) = (feed_track.clone(), stop.clone());
-            std::thread::spawn(move || audio_feed(path, feed_rx, track, stop));
-        }
-        let tracks = info.audio_tracks.max(1) as usize;
-        let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
-        let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
-            Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
-            _ => 1.0,
-        }).collect();
-        // Redraw while the editor is open (playback, export progress).
+    /// Redraws while this player (`uid`) is the one open: advances the clock,
+    /// skips cut parts, and repaints (playback, export progress). Stops by
+    /// itself when another player takes its place or it closes.
+    pub fn start_ticker(uid: u64, cx: &mut Context<AppView>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             let alive = this
                 .update(cx, |this, cx| {
-                    let Some(ed) = this.editor.as_mut() else { return false };
+                    let Some(ed) = this.editor.as_mut().filter(|e| e.uid == uid) else { return false };
                     let mut redraw = ed.seq.load(Ordering::Relaxed) != ed.shown_seq || ed.export.is_some();
                     if ed.playing {
+                        ed.picture_arrived();
                         if let Some((at, from)) = ed.play_from {
                             ed.position = from + at.elapsed().as_secs_f64() * ed.speed;
                             if ed.position >= ed.end {
@@ -192,6 +180,49 @@ impl Editor {
             }
         })
         .detach();
+    }
+
+    /// Whether the player has a picture to show yet (a stream takes a moment).
+    pub fn has_picture(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// This player's id (see `start_ticker`).
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    fn build(clip: Clip, info: Info, track_names: Vec<String>, audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, stream: Option<String>, cx: &mut Context<AppView>) -> Editor {
+        let info_codec_hevc = info.codec == "HEVC";
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let seq = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            // A stream's picture comes from the same address (the decoder opens it on its own thread).
+            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
+            let (latest, seq, stop) = (latest.clone(), seq.clone(), stop.clone());
+            // (60 when unknown, e.g. a stream: only used to space frames when sped up.)
+            let fps = if info.fps > 1.0 { info.fps } else { 60.0 };
+            std::thread::spawn(move || decoder(path, rx, latest, seq, stop, fps));
+        }
+        let _ = tx.send(Cmd::Seek(0.0));
+        // The sound, opened now (not when Play is pressed) so it starts with the picture.
+        let (feed, feed_rx) = mpsc::channel();
+        let feed_track = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
+            let (track, stop) = (feed_track.clone(), stop.clone());
+            std::thread::spawn(move || audio_feed(path, feed_rx, track, stop));
+        }
+        let tracks = info.audio_tracks.max(1) as usize;
+        let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
+        let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
+            Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
+            _ => 1.0,
+        }).collect();
+        let uid = NEXT_EDITOR_UID.fetch_add(1, Ordering::Relaxed);
+        Editor::start_ticker(uid, cx);
         let end = info.duration.max(0.1);
         Editor {
             volumes: volumes.clone(),
@@ -216,6 +247,9 @@ impl Editor {
             play_from: None,
             speed: last_speed(),
             speed_open: false,
+            uid,
+            play_pressed_at: None,
+            waiting_for_picture: None,
             start: 0.0,
             end,
             cuts: Vec::new(),
@@ -285,9 +319,39 @@ impl Editor {
 
     fn seek_play(&mut self, t: f64) {
         self.position = t;
-        self.play_from = Some((Instant::now(), t));
         let _ = self.cmd.send(Cmd::Play(t, self.speed));
+        if self.stream.is_some() {
+            // Loads over the network: start the clock when the picture comes.
+            self.play_from = None;
+            self.audio_stop.store(true, Ordering::Relaxed);
+            self.waiting_for_picture = Some(self.seq.load(Ordering::Relaxed));
+            self.play_pressed_at = Some(Instant::now());
+            return;
+        }
+        self.play_from = Some((Instant::now(), t));
         self.start_audio(t);
+    }
+
+    /// A stream's first picture after Play arrived: start the clock and the sound.
+    fn picture_arrived(&mut self) {
+        if let Some(at_play) = self.waiting_for_picture {
+            if self.seq.load(Ordering::Relaxed) != at_play {
+                self.waiting_for_picture = None;
+                if let Some(at) = self.play_pressed_at.take() {
+                    if std::env::var_os("LUMA_PERF").is_some() {
+                        crate::paths::log(format!("perf stream: picture {:.0} ms after Play", at.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
+                let t = self.position;
+                self.play_from = Some((Instant::now(), t));
+                self.start_audio(t);
+            }
+        }
+    }
+
+    /// Hands over the picture being shown (to free it when the clip closes).
+    pub fn take_image(&mut self) -> Option<Arc<RenderImage>> {
+        self.image.take()
     }
 
     /// Changes the playback speed; playing carries on from where it is.
@@ -312,8 +376,29 @@ impl Editor {
     pub fn pause(&mut self) {
         self.playing = false;
         self.play_from = None;
+        self.waiting_for_picture = None;
         let _ = self.cmd.send(Cmd::Pause);
         self.audio_stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Sound back on (the popout taking over a muted feed clip).
+    pub fn unmute(&mut self) {
+        for k in 0..self.volumes.len() {
+            if self.volumes[k] <= 0.001 {
+                self.volumes[k] = if self.vol_before_mute[k] > 0.001 { self.vol_before_mute[k] } else { 1.0 };
+            }
+        }
+        self.sync_volume();
+    }
+
+    /// Silences every track (the Medal feed's clips start muted, like Medal's);
+    /// the speaker button or the volume slider brings the sound back.
+    pub fn mute(&mut self) {
+        for k in 0..self.volumes.len() {
+            self.vol_before_mute[k] = 1.0;
+            self.volumes[k] = 0.0;
+        }
+        self.sync_volume();
     }
 
     /// Hands the playback thread each track's volume.
@@ -380,11 +465,21 @@ impl Drop for Editor {
     }
 }
 
-fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
+fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>, fps: f64) {
     let Ok(mut reader) = FrameReader::open_scaled(&path, PLAYER_WIDTH) else { return };
     // When playback (re)started, from where, and at what speed.
     let mut playing: Option<(Instant, f64, f64)> = None;
     let mut last_shown = Instant::now();
+    // Sped up, frames come faster than the screen can show them: only the ones
+    // from this clip time on get copied off the graphics card (the ones in
+    // between are decoded and skipped). At 2x that's every other frame, so the
+    // picture updates as often as at normal speed instead of falling behind.
+    let mut next_show = f64::MIN;
+    // The first frame after Play hasn't come yet.
+    let mut first = false;
+    // LUMA_PERF: frames shown per second while playing, and how far behind the clock.
+    let perf = std::env::var_os("LUMA_PERF").is_some();
+    let (mut perf_n, mut perf_t, mut perf_behind) = (0u32, Instant::now(), 0f64);
     // Where the picture is, to carry on from there after reopening at another size.
     let mut shown_at = 0.0f64;
     let publish = |f: Frame, shown_at: &mut f64| {
@@ -416,6 +511,8 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                     Some(Cmd::Play(t, sp)) => {
                         let _ = reader.seek(t);
                         playing = Some((Instant::now(), t, sp));
+                        next_show = f64::MIN;
+                        first = true;
                     }
                     Some(Cmd::Width(w)) => {
                         if let Ok(r) = FrameReader::open_scaled(&path, w) {
@@ -431,6 +528,8 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
             Some(Cmd::Play(t, sp)) => {
                 let _ = reader.seek(t);
                 playing = Some((Instant::now(), t, sp));
+                next_show = f64::MIN;
+                first = true;
             }
             Some(Cmd::Pause) => playing = None,
             None => {}
@@ -442,6 +541,7 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                             let t = from + at.elapsed().as_secs_f64() * sp;
                             let _ = reader.seek(t);
                             playing = Some((Instant::now(), t, sp));
+                            next_show = f64::MIN;
                         }
                         None => {
                             if let Ok(Some(f)) = reader.frame_at(shown_at) {
@@ -452,12 +552,17 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                 }
             }
         }
-        if let Some((at, from, sp)) = playing {
-            match reader.next_from(from) {
+        if let Some((mut at, mut from, sp)) = playing {
+            match reader.next_from(if sp > 1.0 { next_show.max(from) } else { from }) {
                 Ok(Some(f)) if f.bgra.is_empty() => {}
                 Ok(Some(f)) => {
                     if f.time + 0.02 < from {
                         continue; // frames before the seek point (decoded from the keyframe)
+                    }
+                    if std::mem::take(&mut first) {
+                        // Playback is timed from here.
+                        (at, from) = (Instant::now(), f.time);
+                        playing = Some((at, from, sp));
                     }
                     // When this frame is due, in real time (sooner when sped up).
                     let due = (f.time - from) / sp;
@@ -468,6 +573,16 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                         continue; // running late: drop this frame (but never freeze the picture)
                     }
                     last_shown = Instant::now();
+                    // The next frame worth copying (next_from keeps frames up to 0.02 s early).
+                    next_show = f.time + (sp - 0.5) / fps + 0.02;
+                    if perf {
+                        perf_n += 1;
+                        perf_behind = perf_behind.max(at.elapsed().as_secs_f64() * sp - (f.time - from));
+                        if perf_t.elapsed() >= Duration::from_secs(2) {
+                            crate::paths::log(format!("perf video: {:.0} frames/s shown at {sp}x, up to {:.0} ms behind", perf_n as f64 / perf_t.elapsed().as_secs_f64(), perf_behind * 1000.0));
+                            (perf_n, perf_t, perf_behind) = (0, Instant::now(), 0.0);
+                        }
+                    }
                     publish(f, &mut shown_at);
                 }
                 _ => playing = None,
@@ -732,7 +847,12 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::
             }
             let data = render.GetBuffer(free)? as *mut f32;
             // The volume of the track the feed plays ("All Audio" on Medal's clips).
-            let g = vol.lock().get(track.load(Ordering::Relaxed)).copied().unwrap_or(1.0);
+            // A stream has a single volume (its "All Audio" track can sit at any
+            // index in the file): use it whatever track the sound comes from.
+            let g = {
+                let v = vol.lock();
+                v.get(track.load(Ordering::Relaxed)).or(v.first()).copied().unwrap_or(1.0)
+            };
             // Sound that starts a little in the future: wait for it with silence.
             let wait = if head > now() + 0.01 { (((head - now()) * RATE) as usize).min(free as usize) } else { 0 };
             for i in 0..free as usize {
@@ -894,7 +1014,7 @@ fn speed_control(ed: &Editor, id: &'static str, up: bool, cx: &mut Context<AppVi
     holder.into_any_element()
 }
 
-fn to_image(f: &Frame) -> Option<Arc<RenderImage>> {
+pub(crate) fn to_image(f: &Frame) -> Option<Arc<RenderImage>> {
     // GPUI's RenderImage wants BGRA, which is what the decoder gives.
     let buf = image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone())?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
@@ -994,7 +1114,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // The video takes whatever height the window has left after the controls,
     // so it grows and shrinks with the window.
-    let player = video_surface(ed, &nav, false, cx).flex_1().min_w(px(0.)).rounded(px(10.));
+    let player = video_surface(ed, &nav, false, false, cx).flex_1().min_w(px(0.)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -1453,7 +1573,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .w(viewport.width)
             .h(viewport.height)
             .bg(rgb(0x000000))
-            .child(video_surface(ed, &nav, false, cx).w_full().flex_1().min_h(px(0.)))
+            .child(video_surface(ed, &nav, false, false, cx).w_full().flex_1().min_h(px(0.)))
             .child(bar)
             .into_any_element();
     }
@@ -1749,7 +1869,9 @@ pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &
 
 /// The video picture: click it to play or pause; the corner has the volume
 /// and the full-screen button. `in_popout`: it's the Clips page's popout.
-fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popout: bool, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+/// `in_feed`: the Medal feed's player: no full-screen button, and clicks are left
+/// to the feed (it opens the popout) instead of playing and pausing.
+fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popout: bool, in_feed: bool, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
     let fullscreen = ed.fullscreen;
     let (prev, next) = nav.clone();
     let video_box = ed.video_box.clone();
@@ -1817,7 +1939,7 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
                     cx,
                 )
                 .child(master_slider(ed, cx))
-                .child(
+                .when(!in_feed, |d| d.child(
                     icon_button("maximize", "maximize", 36.).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         // From the popout, full screen happens on the Editor page.
@@ -1828,15 +1950,17 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
                         set_fullscreen(this, true, window);
                         cx.notify();
                     })),
-                ),
+                )),
             )
         })
-        .on_click(cx.listener(|this, _, window, cx| {
-            // Clicking the video also lets Space control playback.
-            this.focus.focus(window);
-            toggle_play(this);
-            cx.notify();
-        }))
+        .when(!in_feed, |d| {
+            d.on_click(cx.listener(|this, _, window, cx| {
+                // Clicking the video also lets Space control playback.
+                this.focus.focus(window);
+                toggle_play(this);
+                cx.notify();
+            }))
+        })
 }
 
 pub fn toggle_play(this: &mut AppView) {
@@ -2031,7 +2155,7 @@ fn fit(frame: gpui::Size<gpui::DevicePixels>, space: gpui::Size<Pixels>) -> (f32
 
 /// The clip playing in the Clips page's popout, if it's `path`.
 fn popout_editor<'a>(this: &'a mut AppView, path: &std::path::Path) -> Option<&'a mut Editor> {
-    this.editor.as_mut().filter(|e| e.watch.is_none() && e.clip.path == path)
+    this.editor.as_mut().filter(|e| e.clip.path == path)
 }
 
 /// Starts playing `path` in the popout. A clip already open in the editor
@@ -2068,7 +2192,27 @@ pub fn popout_video(this: &mut AppView, path: &std::path::Path, window: &mut Win
     let ed = popout_editor(this, path)?;
     take_new_frame(ed, window);
     let ed = this.editor.as_ref()?;
-    Some(master_drag_handlers(video_surface(ed, &(None, None), true, cx).size_full(), cx).into_any_element())
+    Some(master_drag_handlers(video_surface(ed, &(None, None), true, false, cx).size_full(), cx).into_any_element())
+}
+
+/// The Medal feed's player for `path` (a post playing by itself): the video
+/// and its volume, no full-screen button. A click on it goes to `on_click`
+/// (the feed opens the post's popout), not play/pause.
+pub fn feed_video(
+    this: &mut AppView,
+    path: &std::path::Path,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+    on_click: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) -> Option<AnyElement> {
+    let ed = popout_editor(this, path)?;
+    take_new_frame(ed, window);
+    let ed = this.editor.as_ref()?;
+    Some(
+        master_drag_handlers(video_surface(ed, &(None, None), true, true, cx).size_full(), cx)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .into_any_element(),
+    )
 }
 
 /// The popout's play button, time and seek bar, when `path` is loaded.

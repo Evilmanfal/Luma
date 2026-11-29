@@ -81,6 +81,7 @@ pub fn neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Op
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     let viewport_h = f32::from(window.viewport_size().height);
+    show_preview_frame(this, window);
     let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
 
     // The big clip is always the newest; older clips open in the popout.
@@ -732,6 +733,9 @@ fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<
 
 /// Game filter pills (with counts) and quiet folder actions.
 fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> AnyElement {
+    if this.select_mode {
+        return select_bar(this, cx);
+    }
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
@@ -808,10 +812,12 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .items_center()
         .gap(px(8.))
         .child(row.flex_1())
-        .child(quiet("rescan", "refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| {
-            let dir = std::path::PathBuf::from(this.settings.clips_dir());
-            this.library.rescan(&dir);
-            this.library.save();
+        .child(quiet("select", "check-circle", "Select").on_click(cx.listener(|this, _, _, cx| {
+            close_popout(this);
+            close_menus(this);
+            this.select_mode = true;
+            this.picked.clear();
+            this.confirm_bulk_delete = false;
             cx.notify();
         })))
         .child(quiet("open-folder", "folder", "Open folder").on_click(cx.listener(|this, _, _, _| {
@@ -961,8 +967,10 @@ fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx:
         };
         let row = &shown[range];
         let mut r = div().flex().gap(px(14.));
+        let selecting = this.select_mode;
         for c in row {
-            let is_sel = open == Some(c.path.as_path());
+            let picked = selecting && this.picked.contains(&c.path);
+            let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) };
             let path = c.path.clone();
             let path_r = c.path.clone();
             let id = SharedString::from(format!("st-{}", c.path.display()));
@@ -978,6 +986,10 @@ fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx:
                     .overflow_hidden()
                     .cursor_pointer()
                     .child(cover(c, 10., cx))
+                    // Hovered for a moment: the clip plays here, muted.
+                    .children(this.hover_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone()).map(|i| {
+                        div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover))
+                    }))
                     // Darkens the bottom for the title, exactly over the picture.
                     .child(
                         div()
@@ -1004,9 +1016,33 @@ fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx:
                             .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
                     )
                     .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.duration)))))
-                    .child(star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx))
-                    .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
+                    // Picked: dimmed a little, so the tick and the outline stand out.
+                    .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).bg(rgba(0xff5a3c22))))
+                    .child(if selecting { pick_mark(picked) } else { star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx).into_any_element() })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.select_mode {
+                            if !this.picked.remove(&path) {
+                                this.picked.insert(path.clone());
+                            }
+                            this.confirm_bulk_delete = false;
+                            cx.notify();
+                        } else {
+                            open_clip(this, path.clone(), window, cx)
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
+                    .on_hover(cx.listener({
+                        let path = c.path.clone();
+                        let video = !c.screenshot;
+                        move |this, hovered: &bool, window, cx| {
+                            if *hovered && video {
+                                hover_start(this, path.clone(), cx);
+                            } else if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
+                                hover_stop(this, window);
+                                cx.notify();
+                            }
+                        }
+                    })),
             );
         }
         // Keep a short row's tiles the same width as the others.
@@ -1238,4 +1274,261 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
         holder = holder.child(div().absolute().right_0().top(px(44.)).child(deferred(panel).with_priority(1)));
     }
     holder.into_any_element()
+}
+
+/// The round tick on a tile in select mode.
+fn pick_mark(picked: bool) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(6.))
+        .top(px(6.))
+        .size(px(24.))
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_2()
+        .when(picked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 14., rgb(ON_ACCENT))))
+        .when(!picked, |d| d.bg(rgba(0x0a0a0b99)).border_color(rgba(0xf4f1ecd0)))
+        .into_any_element()
+}
+
+/// Leaves select mode (Done, Esc).
+pub fn end_select(this: &mut AppView) {
+    this.select_mode = false;
+    this.picked.clear();
+    this.confirm_bulk_delete = false;
+}
+
+/// The bar shown instead of the filters while picking clips: how many are
+/// picked, and what to do with them.
+fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let n = this.picked.len();
+    let shown: Vec<std::path::PathBuf> = shown_clips(this, cx).map(|c| c.path.clone()).collect();
+    let all_picked = !shown.is_empty() && shown.iter().all(|p| this.picked.contains(p));
+    let all_fav = n > 0 && this.library.clips.iter().filter(|c| this.picked.contains(&c.path)).all(|c| c.favorite);
+    let confirming = this.confirm_bulk_delete;
+    let label = |t: String| div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).child(t);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(label(match n {
+            0 => "Pick clips".to_string(),
+            1 => "1 clip selected".to_string(),
+            n => format!("{n} clips selected"),
+        }))
+        .child(muted(if n == 0 { "Click clips to pick them".to_string() } else { String::new() }))
+        .child(div().flex_1())
+        .child(button("sel-all", if all_picked { "Select none" } else { "Select all" }).on_click(cx.listener(move |this, _, _, cx| {
+            if all_picked {
+                this.picked.clear();
+            } else {
+                this.picked.extend(shown.iter().cloned());
+            }
+            this.confirm_bulk_delete = false;
+            cx.notify();
+        })))
+        .when(n > 0, |d| {
+            d.child(button("sel-fav", if all_fav { "Unfavourite" } else { "Favourite" }).on_click(cx.listener(move |this, _, _, cx| {
+                let picked = this.picked.clone();
+                for c in this.library.clips.iter_mut().filter(|c| picked.contains(&c.path)) {
+                    c.favorite = !all_fav;
+                }
+                this.library.save();
+                this.confirm_bulk_delete = false;
+                cx.notify();
+            })))
+            .child(
+                danger("sel-del", if confirming { format!("Delete {n}? Click again") } else { format!("Delete {n}") }).on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.confirm_bulk_delete {
+                        this.confirm_bulk_delete = true;
+                        cx.notify();
+                        return;
+                    }
+                    delete_picked(this, window, cx);
+                })),
+            )
+        })
+        .child(primary("sel-done", "Done").on_click(cx.listener(|this, _, _, cx| {
+            end_select(this);
+            cx.notify();
+        })))
+        .into_any_element()
+}
+
+/// Moves the picked clips to the Recycle Bin (like deleting one).
+fn delete_picked(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    let picked: Vec<std::path::PathBuf> = this.picked.drain().collect();
+    this.confirm_bulk_delete = false;
+    // A clip open in the player holds its file: close it first.
+    if this.editor.as_ref().map(|e| picked.contains(&e.clip.path)).unwrap_or(false) {
+        if let Some(mut ed) = this.editor.take() {
+            ed.pause();
+            if let Some(img) = ed.take_image() {
+                let _ = window.drop_image(img);
+            }
+        }
+    }
+    if this.popout.as_ref().map(|p| picked.contains(p)).unwrap_or(false) {
+        this.popout = None;
+    }
+    let (mut ok, mut failed) = (0, 0);
+    for p in &picked {
+        if this.library.delete(p) {
+            ok += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let plural = |n: usize| if n == 1 { "clip" } else { "clips" };
+    if failed == 0 {
+        this.notify(format!("Moved {ok} {} to the Recycle Bin", plural(ok)), true, cx);
+    } else {
+        this.notify(format!("Moved {ok} {} to the Recycle Bin; {failed} couldn't be deleted", plural(ok)), false, cx);
+    }
+    if this.library.clips.is_empty() {
+        end_select(this);
+    }
+    cx.notify();
+}
+
+/// A muted preview of a clip, playing in its tile while the mouse is on it.
+pub struct HoverPreview {
+    pub path: PathBuf,
+    /// The newest decoded frame, and a count that goes up with each one.
+    latest: std::sync::Arc<parking_lot::Mutex<Option<crate::media::Frame>>>,
+    seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    shown_seq: u64,
+    /// The frame on screen.
+    pub image: Option<std::sync::Arc<gpui::RenderImage>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// LUMA_PERF: frames shown since `perf_t`.
+    perf_n: u32,
+    perf_t: std::time::Instant,
+}
+
+impl Drop for HoverPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How long the mouse rests on a tile before its preview starts (so moving
+/// across the grid doesn't start a preview on every tile it passes).
+const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// The mouse came onto a tile: after a short pause, play its preview.
+fn hover_start(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
+    if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
+        return;
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let latest = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if std::env::var_os("LUMA_PERF").is_some() {
+        crate::paths::log(format!("perf preview: start {}", path.display()));
+    }
+    // Replaces any other preview (dropping it stops its decoder).
+    this.hover_preview = Some(HoverPreview { path: path.clone(), latest: latest.clone(), seq: seq.clone(), shown_seq: 0, image: None, stop: stop.clone(), perf_n: 0, perf_t: std::time::Instant::now() });
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(HOVER_DELAY).await;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        {
+            let (path, latest, seq, stop) = (path.clone(), latest.clone(), seq.clone(), stop.clone());
+            std::thread::spawn(move || preview_decoder(path, latest, seq, stop));
+        }
+        // From here the page redraws with the monitor while the preview
+        // plays (see show_preview_frame): one nudge starts that.
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+/// The mouse left the tile: stop its preview and free its picture.
+fn hover_stop(this: &mut AppView, window: &mut Window) {
+    if let Some(mut h) = this.hover_preview.take() {
+        if std::env::var_os("LUMA_PERF").is_some() {
+            crate::paths::log("perf preview: stop");
+        }
+        if let Some(img) = h.image.take() {
+            let _ = window.drop_image(img);
+        }
+    }
+}
+
+/// Turns the preview's newest decoded frame into the picture on screen, and
+/// keeps the page redrawing with the monitor while the preview plays.
+fn show_preview_frame(this: &mut AppView, window: &mut Window) {
+    let Some(h) = this.hover_preview.as_mut() else { return };
+    if h.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    window.request_animation_frame();
+    let seq = h.seq.load(std::sync::atomic::Ordering::Relaxed);
+    if seq == h.shown_seq {
+        return;
+    }
+    h.shown_seq = seq;
+    let Some(f) = h.latest.lock().take() else { return };
+    // The frame's pixels go straight into the picture (no extra copy).
+    let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { return };
+    let img = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(buf)]));
+    if let Some(old) = h.image.replace(img) {
+        let _ = window.drop_image(old);
+    }
+    if std::env::var_os("LUMA_PERF").is_some() {
+        h.perf_n += 1;
+        if h.perf_t.elapsed() >= std::time::Duration::from_secs(2) {
+            crate::paths::log(format!("perf preview: {:.0} frames/s shown", h.perf_n as f64 / h.perf_t.elapsed().as_secs_f64()));
+            (h.perf_n, h.perf_t) = (0, std::time::Instant::now());
+        }
+    }
+}
+
+/// Decodes a clip small (fine for a tile) and hands out frames in real time,
+/// from the start, looping, until stopped. No sound.
+fn preview_decoder(
+    path: PathBuf,
+    latest: std::sync::Arc<parking_lot::Mutex<Option<crate::media::Frame>>>,
+    seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let Ok(reader) = crate::media::FrameReader::open_scaled(&path, 480) else { return };
+    // Up to 60 pictures a second, like normal playback.
+    let gap = 1.0 / 60.0;
+    'replay: while !stop.load(Ordering::Relaxed) {
+        if reader.seek(0.0).is_err() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut next_show = f64::MIN;
+        let mut first: Option<f64> = None;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match reader.next_from(next_show) {
+                Ok(Some(f)) if f.bgra.is_empty() => {}
+                Ok(Some(f)) => {
+                    let t0 = *first.get_or_insert(f.time);
+                    let due = f.time - t0;
+                    let now = started.elapsed().as_secs_f64();
+                    if due > now {
+                        std::thread::sleep(std::time::Duration::from_secs_f64((due - now).min(0.5)));
+                    }
+                    // Skip copying frames closer together than `gap` (next_from keeps 0.02 s early).
+                    next_show = f.time + gap + 0.02 - 0.005;
+                    *latest.lock() = Some(f);
+                    seq.fetch_add(1, Ordering::Relaxed);
+                }
+                // The end: start over (unless nothing could be read at all).
+                _ if first.is_none() => return,
+                _ => continue 'replay,
+            }
+        }
+    }
 }

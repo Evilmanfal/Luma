@@ -285,7 +285,7 @@ impl Client {
         let v = self.get(&format!("feeds/content/now?includeTypes=FOLLOWED_USER&limit={limit}"))?;
         let mut out: Vec<Content> = Vec::new();
         for item in list(&v) {
-            let author = s(&item["author"], &["name"]);
+            let author = s(&item["author"], &["displayName", "name", "userName"]);
             let mut clips: Vec<&Value> = item["initialContents"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
             if clips.is_empty() && item["latestContent"].is_object() {
                 clips.push(&item["latestContent"]);
@@ -294,6 +294,12 @@ impl Client {
                 let mut content = Content::from(c);
                 if content.author.is_empty() {
                     content.author = author.clone();
+                }
+                if content.author_id.is_empty() {
+                    content.author_id = s(&item["author"], &["userId", "id"]);
+                }
+                if content.author_avatar.is_empty() {
+                    content.author_avatar = s(&item["author"], &["thumbnail", "avatar", "avatarUrl"]);
                 }
                 if !content.id.is_empty() && !out.iter().any(|o| o.id == content.id) {
                     out.push(content);
@@ -696,9 +702,14 @@ pub struct Content {
     pub game: String,
     pub author: String,
     pub author_id: String,
+    /// The poster's picture (a web address), "" if Medal didn't send it.
+    pub author_avatar: String,
     pub thumbnail: String,
     pub url: String,
     pub video_url: String,
+    /// A smaller version (720p, else 480p) for the feed: much less to load
+    /// before it starts. The full `video_url` when Medal has no smaller one.
+    pub video_url_small: String,
     pub views: i64,
     pub likes: i64,
     pub comments: i64,
@@ -725,9 +736,18 @@ impl From<&Value> for Content {
                 let a = s(&v["poster"], &["displayName", "userName"]);
                 if a.is_empty() { s(v, &["posterName", "userName"]) } else { a }
             },
-            author_id: s(v, &["posterId", "userId"]),
+            author_id: {
+                // Top level on some replies, inside "poster" on others (the feeds).
+                let id = s(v, &["posterId", "userId"]);
+                if id.is_empty() { s(&v["poster"], &["userId", "id"]) } else { id }
+            },
+            author_avatar: s(&v["poster"], &["thumbnail", "avatar", "avatarUrl"]),
             thumbnail: s(v, &["thumbnail480p", "thumbnail360p", "thumbnail720p", "thumbnail", "thumbnail1080p"]),
             video_url: s(v, &["contentUrl1080p", "contentUrl720p", "contentUrl", "videoUrl"]),
+            video_url_small: {
+                let small = s(v, &["contentUrl720p", "contentUrl480p", "contentUrl360p"]);
+                if small.is_empty() { s(v, &["contentUrl1080p", "contentUrl", "videoUrl"]) } else { small }
+            },
             views: n(v, &["views", "viewCount"]),
             likes: n(v, &["likes", "likeCount"]),
             comments: n(v, &["comments", "commentCount"]),
@@ -831,8 +851,13 @@ impl From<&Value> for Notification {
 pub struct Comment {
     pub id: String,
     pub author: String,
+    pub author_id: String,
+    /// The poster's picture (a web address), "" if none.
+    pub avatar: String,
     pub text: String,
     pub likes: i64,
+    /// When it was posted (Unix seconds), 0 if unknown.
+    pub created: i64,
 }
 
 impl From<&Value> for Comment {
@@ -840,8 +865,18 @@ impl From<&Value> for Comment {
         Comment {
             id: s(v, &["commentId", "id"]),
             author: s(&v["poster"], &["displayName", "userName"]),
-            text: s(v, &["content", "text", "body"]),
+            author_id: {
+                let id = s(&v["poster"], &["userId", "id"]);
+                if id.is_empty() { s(v, &["posterId", "userId"]) } else { id }
+            },
+            avatar: s(&v["poster"], &["thumbnail", "avatar", "avatarUrl"]),
+            text: s(v, &["comment", "rawComment", "content", "text", "body"]),
             likes: n(v, &["likes", "likeCount"]),
+            // Medal gives milliseconds; older replies gave seconds.
+            created: {
+                let t = n(v, &["timestamp", "created", "createdAt", "createdTimestamp"]);
+                if t > 10_000_000_000 { t / 1000 } else { t }
+            },
         }
     }
 }

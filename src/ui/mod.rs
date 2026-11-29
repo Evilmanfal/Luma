@@ -118,6 +118,17 @@ pub struct AppView {
     /// A right-click menu: which clip, and where the mouse was.
     pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
     pub confirm_delete: Option<PathBuf>,
+    /// Picking several clips on the Clips page (Select), and the ones picked.
+    pub select_mode: bool,
+    pub picked: std::collections::HashSet<PathBuf>,
+    /// "Delete" was pressed once for the picked clips (a second press deletes).
+    pub confirm_bulk_delete: bool,
+    /// The clip tile being hovered, playing a muted preview.
+    pub hover_preview: Option<clips::HoverPreview>,
+    /// A background check of the clips folder is running.
+    folder_check_running: bool,
+    /// When Medal's library was last read (its file's time).
+    medal_db_seen: Option<std::time::SystemTime>,
 
     pub editor: Option<editor::Editor>,
     pub medal: medal_page::MedalState,
@@ -227,6 +238,12 @@ impl AppView {
             more_open: false,
             context_menu: None,
             confirm_delete: None,
+            select_mode: false,
+            picked: Default::default(),
+            confirm_bulk_delete: false,
+            folder_check_running: false,
+            hover_preview: None,
+            medal_db_seen: None,
             editor: None,
             medal: medal_page::MedalState::new(cx),
             uploads: Vec::new(),
@@ -480,6 +497,33 @@ impl AppView {
         }
     }
 
+    /// Picks up changes to the clips folder and to Medal's library without
+    /// blocking the window; replaces the old Refresh button.
+    fn refresh_clips(&mut self, cx: &mut Context<Self>) {
+        if !self.folder_check_running {
+            self.folder_check_running = true;
+            let dir = PathBuf::from(self.settings.clips_dir());
+            let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+            spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
+                this.folder_check_running = false;
+                if changed.unwrap_or(false) {
+                    let dir = PathBuf::from(this.settings.clips_dir());
+                    this.library.rescan(&dir);
+                    this.library.save();
+                    this.picked.retain(|p| p.exists());
+                    cx.notify();
+                }
+            });
+        }
+        if self.settings.storage.show_medal_clips {
+            let stamp = crate::medal_local::db_stamp();
+            if stamp.is_some() && stamp != self.medal_db_seen {
+                self.medal_db_seen = stamp;
+                self.sync_medal_clips(cx);
+            }
+        }
+    }
+
     /// Shows the Medal app's clips (read from its library on this PC).
     pub fn sync_medal_clips(&mut self, cx: &mut Context<Self>) {
         if !self.settings.storage.show_medal_clips {
@@ -681,11 +725,13 @@ impl AppView {
             self.overlay.toast("Luma", msg.clone());
             self.notify(msg, true, cx);
         }
-        // The Medal app's library: new Medal clips every 2 minutes; Luma clips
-        // (new ones and edits) are added every 30 seconds.
-        if self.ticks % 120 == 60 {
-            self.sync_medal_clips(cx);
+        // Every 3 seconds, in the background: clips added to or removed from
+        // the clips folder (rescanned only when something changed), and the
+        // Medal app's clips when Medal's library changed.
+        if self.ticks % 3 == 0 {
+            self.refresh_clips(cx);
         }
+        // Luma clips (new ones and edits) are added to Medal every 30 seconds.
         if self.ticks % 30 == 15 {
             self.push_to_medal(cx);
         }
@@ -699,6 +745,10 @@ impl AppView {
                     self.overlay.toast("Disk almost full", format!("{} free where clips are saved", crate::library::human_size(free)));
                 }
             }
+        }
+        // The Medal page reloads what it shows every 3 seconds while it's open.
+        if self.page == Page::Medal && self.ticks % 3 == 0 {
+            self.medal.refresh_shown(cx);
         }
         // New Medal notifications (checked every 3 minutes).
         if self.ticks % 180 == 90 && self.medal.signed_in() {
@@ -1009,6 +1059,15 @@ impl AppView {
     /// Plays a clip someone posted on Medal in the player, streamed from
     /// Medal (nothing downloaded), without the editing tools.
     pub fn open_watch(&mut self, c: crate::medal::Content, cx: &mut Context<Self>) {
+        let ed = Self::stream_player(&c, &c.video_url, cx);
+        self.editor = Some(ed);
+        self.page = Page::Editor;
+        cx.notify();
+    }
+
+    /// A player streaming a Medal clip from `url` (not shown yet: it opens the
+    /// stream and gets its first picture and sound ready).
+    pub fn stream_player(c: &crate::medal::Content, url: &str, cx: &mut Context<Self>) -> editor::Editor {
         let clip = crate::library::Clip {
             path: PathBuf::from(&c.id),
             title: if c.title.is_empty() { "Untitled".into() } else { c.title.clone() },
@@ -1016,11 +1075,9 @@ impl AppView {
             duration: c.duration,
             ..Default::default()
         };
-        let mut ed = editor::Editor::open_stream(clip, c.video_url.clone(), c.duration, cx);
+        let mut ed = editor::Editor::open_stream(clip, url.to_string(), c.duration, cx);
         ed.watch = Some(editor::Watch { author: c.author.clone(), author_id: c.author_id.clone(), views: c.views, url: c.url.clone() });
-        self.editor = Some(ed);
-        self.page = Page::Editor;
-        cx.notify();
+        ed
     }
 
     pub fn upload_state(&self, path: &std::path::Path) -> Option<&Upload> {
@@ -1176,10 +1233,8 @@ impl AppView {
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
-                    .when(self.editor.is_some(), |d| {
-                        let label = if self.editor.as_ref().map(|e| e.watch.is_some()).unwrap_or(false) { "Player" } else { "Editor" };
-                        d.child(tab("nav-editor", label, Page::Editor, self.page == Page::Editor, None))
-                    })
+                    // (A Medal clip plays in the Medal page's popout: no tab for it.)
+                    .when(self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
                     .child(tab("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
                     .child(tab("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None)),
             )
@@ -1258,6 +1313,15 @@ impl Render for AppView {
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
         let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);
+        // ...or in the Medal page's popout.
+        let in_popout = in_popout
+            || (self.page == Page::Medal
+                && self.medal.popout.as_ref().map(|c| self.editor.as_ref().map(|e| e.clip.path == std::path::Path::new(&c.id)).unwrap_or(false)).unwrap_or(false))
+            // ...or playing by itself in the Medal feed.
+            || (self.page == Page::Medal && medal_page::autoplaying(self));
+        if self.page != Page::Medal {
+            medal_page::drop_preloaded(self, window);
+        }
         if self.page != Page::Editor && !in_popout {
             if let Some(ed) = self.editor.as_mut() {
                 if ed.playing {
@@ -1275,7 +1339,7 @@ impl Render for AppView {
                 e
             }
             Page::Editor => editor::render(self, window, cx),
-            Page::Medal => medal_page::render(self, cx),
+            Page::Medal => medal_page::render(self, window, cx),
             Page::Settings => settings_page::render(self, cx),
         };
         let scroll_body = div()
@@ -1293,6 +1357,12 @@ impl Render for AppView {
         let page_body = if self.page == Page::Clips {
             let tracked = scroll_body.track_scroll(&self.scroll.handle);
             scroller::wrap(self, tracked, window, cx)
+        } else if self.page == Page::Medal {
+            // The Medal page's top row (bell, your picture) stays put; the rest scrolls.
+            match medal_page::top_bar(self, cx) {
+                Some(bar) => div().flex_1().min_h(px(0.)).flex().flex_col().child(bar).child(scroll_body).into_any_element(),
+                None => scroll_body.into_any_element(),
+            }
         } else {
             scroll_body.into_any_element()
         };
@@ -1359,6 +1429,27 @@ impl Render for AppView {
                     }
                     return;
                 }
+                // The same for a Medal clip playing over the Medal page.
+                if this.page == Page::Medal && this.medal.popout.is_some() {
+                    let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            medal_page::close_popout(this, Some(window));
+                            cx.notify();
+                        }
+                        "space" if !typing => {
+                            editor::toggle_play(this);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if this.page == Page::Clips && this.select_mode && e.keystroke.key == "escape" {
+                    clips::end_select(this);
+                    cx.notify();
+                    return;
+                }
                 if this.page != Page::Editor || this.editor.is_none() {
                     return;
                 }
@@ -1393,6 +1484,7 @@ impl Render for AppView {
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
+            .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(toast)
     }
 }

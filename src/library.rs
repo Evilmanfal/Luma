@@ -279,3 +279,13 @@ pub fn human_size(bytes: u64) -> String {
         format!("{:.0} KB", b / 1e3)
     }
 }
+
+/// Whether the clips folder has files `known` doesn't list, or `known` lists
+/// files that are gone: one walk of the folder and a check per known clip,
+/// done in the background every few seconds instead of a full rescan.
+pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
+    let mut files = Vec::new();
+    collect(dir, 0, &mut files);
+    let set: std::collections::HashSet<&PathBuf> = known.iter().collect();
+    files.iter().any(|f| !f.to_string_lossy().ends_with(".part.mp4") && !set.contains(f)) || known.iter().any(|p| !p.exists())
+}
