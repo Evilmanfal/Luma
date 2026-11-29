@@ -1533,7 +1533,8 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut
         .overflow_hidden()
         .cursor_pointer()
         .child(match &ed.image {
-            Some(i) => img(i.clone()).absolute().top_0().left_0().right_0().bottom_0().object_fit(ObjectFit::Contain).into_any_element(),
+            // The picture keeps its shape, centred in whatever size the player has.
+            Some(i) => div().absolute().top_0().left_0().right_0().bottom_0().child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
             None if ed.hevc_missing => hevc_missing_notice(ed, cx),
             None => muted("Loading…").into_any_element(),
         })
