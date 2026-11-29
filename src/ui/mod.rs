@@ -946,9 +946,12 @@ impl AppView {
                         this.library.save();
                         let what = if public { "Posted to your Medal profile" } else { "Medal share link ready" };
                         if copy_link {
-                            crate::win::copy_text_to_clipboard(&content.url);
-                            this.notify(format!("{what} — link copied"), true, cx);
-                            this.overlay.toast("Share link copied", content.url.clone());
+                            if crate::win::copy_text_to_clipboard(&content.url) {
+                                this.notify(format!("{what} — link copied"), true, cx);
+                                this.overlay.toast("Share link copied", content.url.clone());
+                            } else {
+                                this.notify(format!("{what}, but the link couldn't be copied"), false, cx);
+                            }
                         } else {
                             this.notify(what, true, cx);
                         }

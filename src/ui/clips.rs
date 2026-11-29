@@ -399,8 +399,11 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                 .flex()
                 .gap(px(8.))
                 .child(icon_button("f-link", "link", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal share link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
-                    crate::win::copy_text_to_clipboard(&url);
-                    this.notify("Medal share link copied", true, cx);
+                    if crate::win::copy_text_to_clipboard(&url) {
+                        this.notify("Medal share link copied", true, cx);
+                    } else {
+                        this.notify("Couldn't copy the link. Try again.", false, cx);
+                    }
                 })))
                 .child(
                     div()
@@ -533,9 +536,12 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
         let public = c.medal_public;
         vec![
             item("m-link", "link", "Copy Medal share link".into(), TEXT).on_click(cx.listener(move |this, _, _, cx| {
-                crate::win::copy_text_to_clipboard(&url);
                 close_menus(this);
-                this.notify("Medal share link copied", true, cx);
+                if crate::win::copy_text_to_clipboard(&url) {
+                    this.notify("Medal share link copied", true, cx);
+                } else {
+                    this.notify("Couldn't copy the link. Try again.", false, cx);
+                }
             })),
             item("m-profile", if public { "x" } else { "upload" }, if public { "Take off my profile".into() } else { "Post to my profile".into() }, TEXT).on_click(cx.listener({
                 let path = path.clone();
