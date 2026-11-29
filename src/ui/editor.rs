@@ -816,7 +816,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // The video takes whatever height the window has left after the controls,
     // so it grows and shrinks with the window.
-    let player = video_surface(ed, &nav, cx).w_full().flex_grow().flex_shrink_0().flex_basis(px(0.)).min_h(px(MIN_PLAYER_H)).rounded(px(10.));
+    let player = video_surface(ed, &nav, cx).flex_1().min_w(px(0.)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -965,14 +965,16 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         })))
     };
 
-    // Audio tracks.
-    // Audio tracks: mute button, volume slider (0–200 %) and the value.
+    // Audio tracks: the name and value, then a mute button and a volume
+    // slider (0–200 %). The list scrolls when there are more than fit.
     let mut tracks = div()
         .id("tracks")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .child(caps("AUDIO TRACKS"))
+        .gap(px(14.))
         // Dragging keeps working when the mouse slides off the slider.
         .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             let Some(ed) = this.editor.as_mut() else { return };
@@ -1005,9 +1007,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let slider = div()
             .id(SharedString::from(format!("vol-{k}")))
             .relative()
-            .w(px(280.))
+            .flex_1()
+            .min_w(px(0.))
             .h(px(24.))
-            .flex_none()
             .cursor_pointer()
             .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
             // Track, filled part, a mark at 100 %, and the knob.
@@ -1047,38 +1049,44 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             }));
         tracks = tracks.child(
             div()
+                .flex_none()
                 .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(div().w(px(170.)).flex_none().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name))
-                .child(mute_btn)
-                .child(slider)
-                .child(div().w(px(48.)).text_size(px(13.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) })),
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name))
+                        .child(div().flex_none().text_size(px(12.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) })),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(mute_btn).child(slider)),
         );
     }
 
     // Export.
     let kept = ed.kept_length();
     let exporting = ed.export.as_ref().map(|(t, _)| t.progress.load(Ordering::Relaxed));
-    let mut export_row = div().flex().items_center().gap(px(8.)).child(caps("EXPORT"));
+    let mut sizes = div().flex().gap(px(6.));
     for (label, h) in [("Original", 0u32), ("1080p", 1080), ("720p", 720)] {
-        export_row = export_row.child(chip(SharedString::from(format!("exh-{h}")), label, ed.export_height == h).on_click(cx.listener(move |this, _, _, cx| {
+        sizes = sizes.child(chip(SharedString::from(format!("exh-{h}")), label, ed.export_height == h).on_click(cx.listener(move |this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
                 ed.export_height = h;
             }
             cx.notify();
         })));
     }
-    export_row = export_row.child(div().flex_1()).child(muted(format!("New length {}", duration_precise(kept))));
-    export_row = match exporting {
-        Some(p) => export_row.child(muted(format!("Exporting… {}%", p / 10))).child(button("cancel-export", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+    let actions = div().flex().items_center().gap(px(8.));
+    let actions = match exporting {
+        Some(p) => actions.child(div().flex_1().child(muted(format!("Exporting… {}%", p / 10)))).child(button("cancel-export", "Cancel").on_click(cx.listener(|this, _, _, cx| {
             if let Some((t, _)) = this.editor.as_ref().and_then(|e| e.export.as_ref()) {
                 t.cancel.store(true, Ordering::Relaxed);
             }
             cx.notify();
         }))),
-        None => export_row
-            .child(button("save-frame", "Save frame").on_click(cx.listener(|this, _, _, cx| {
+        None => actions
+            .child(button("save-frame", "Save frame").flex_1().on_click(cx.listener(|this, _, _, cx| {
                 let Some(ed) = this.editor.as_ref() else { return };
                 let Some(f) = &ed.last_frame else { return };
                 let out = ed.clip.path.with_file_name(format!("{} frame {:.1}s.png", ed.clip.file_name(), f.time));
@@ -1091,7 +1099,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     Err(e) => this.notify(format!("Couldn't save the frame: {e}"), false, cx),
                 }
             })))
-            .child(primary("export", "Export clip").on_click(cx.listener(|this, _, _, cx| {
+            .child(primary("export", "Export clip").flex_1().on_click(cx.listener(|this, _, _, cx| {
                 let Some(ed) = this.editor.as_mut() else { return };
                 ed.pause();
                 let out = unique_output(&ed.clip.path);
@@ -1107,6 +1115,34 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 cx.notify();
             }))),
     };
+    let export_box = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .pt(px(14.))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .child(caps("EXPORT"))
+        .child(sizes)
+        .child(muted(format!("New length {}", duration_precise(kept))))
+        .child(actions);
+    // The panel beside the video: audio tracks on top, export at the bottom.
+    let side_panel = div()
+        .w(px(SIDE_PANEL_W))
+        .flex_none()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .p(px(18.))
+        .rounded(px(12.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(caps("AUDIO TRACKS"))
+        .child(tracks)
+        .child(export_box);
 
     let header = if let Some(w) = ed.watch.clone() {
         let author_id = w.author_id.clone();
@@ -1259,11 +1295,22 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .flex_col()
             .gap(px(14.))
             .child(header)
-            .child(player)
+            // The video top left and, when editing, the audio and export panel
+            // on the right; the timeline and controls run along the bottom.
+            .child(
+                div()
+                    .flex()
+                    .gap(px(16.))
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .flex_basis(px(0.))
+                    .min_h(px(MIN_PLAYER_H))
+                    .child(player)
+                    .when(!watching, |d| d.child(side_panel)),
+            )
             .children(lane)
             .child(timeline)
-            .child(controls)
-            .when(!watching, |d| d.child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))),
+            .child(controls),
         cx,
     )
     .into_any_element()
@@ -1271,6 +1318,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
 /// The player never gets shorter than this; below it, the page scrolls.
 const MIN_PLAYER_H: f32 = 220.;
+/// The width of the audio and export panel beside the video.
+const SIDE_PANEL_W: f32 = 340.;
 
 /// Keeps a volume drag going while the mouse moves anywhere over `el`.
 fn master_drag_handlers(el: gpui::Stateful<gpui::Div>, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
