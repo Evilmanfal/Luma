@@ -74,6 +74,8 @@ pub struct Editor {
     audio_vol: Arc<Mutex<Vec<f32>>>,
     /// Where the full-screen volume slider is on screen.
     master_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the video box is on screen, to fit the picture inside it.
+    video_box: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The full-screen volume slider is being dragged.
     master_drag: bool,
     timeline: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -173,7 +175,8 @@ impl Editor {
                         }
                         redraw = true;
                     }
-                    if redraw && this.page == Page::Editor {
+                    let in_popout = this.page == Page::Clips && this.popout.as_ref() == Some(&ed.clip.path);
+                    if redraw && (this.page == Page::Editor || in_popout) {
                         cx.notify();
                     }
                     true
@@ -193,6 +196,7 @@ impl Editor {
             vol_before_mute: vec![1.0; tracks],
             audio_vol: Arc::new(Mutex::new(volumes)),
             master_bounds: Rc::new(Cell::new(None)),
+            video_box: Rc::new(Cell::new(None)),
             master_drag: false,
             clip,
             info,
@@ -739,22 +743,8 @@ fn unique_output(src: &std::path::Path) -> PathBuf {
     dir.join(format!("{stem} (edit {}).mp4", crate::paths::unix_now()))
 }
 
-pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
-    // The clips before and after this one, for the arrows on the video.
-    let nav = match this.editor.as_ref() {
-        Some(ed) if ed.watch.is_none() => super::clips::neighbours(this, &ed.clip.path, cx),
-        _ => (None, None),
-    };
-    // The quick clip picker beside Close (not while watching Medal clips).
-    let quick = match this.editor.as_ref().filter(|e| e.watch.is_none()).map(|e| e.clip.path.clone()) {
-        Some(p) => super::clips::quick_picker(this, &p, cx),
-        None => div().into_any_element(),
-    };
-    let Some(ed) = this.editor.as_mut() else {
-        return div().px(px(28.)).py(px(24.)).child(muted("Open a clip from the Clips page to edit it.")).into_any_element();
-    };
-
-    // New frame from the decoder → new image (and free the old one).
+/// New frame from the decoder → new image (and free the old one).
+fn take_new_frame(ed: &mut Editor, window: &mut Window) {
     let seq = ed.seq.load(Ordering::Relaxed);
     if seq != ed.shown_seq {
         ed.shown_seq = seq;
@@ -772,6 +762,28 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             ed.last_frame = Some(f);
         }
     }
+    // Playing: draw in step with the monitor's refresh, so frames come out evenly.
+    if ed.playing {
+        window.request_animation_frame();
+    }
+}
+
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+    // The clips before and after this one, for the arrows on the video.
+    let nav = match this.editor.as_ref() {
+        Some(ed) if ed.watch.is_none() => super::clips::neighbours(this, &ed.clip.path, cx),
+        _ => (None, None),
+    };
+    // The quick clip picker beside Close (not while watching Medal clips).
+    let quick = match this.editor.as_ref().filter(|e| e.watch.is_none()).map(|e| e.clip.path.clone()) {
+        Some(p) => super::clips::quick_picker(this, &p, cx),
+        None => div().into_any_element(),
+    };
+    let Some(ed) = this.editor.as_mut() else {
+        return div().px(px(28.)).py(px(24.)).child(muted("Open a clip from the Clips page to edit it.")).into_any_element();
+    };
+
+    take_new_frame(ed, window);
 
     // Export finished?
     let mut finished: Option<Result<PathBuf, String>> = None;
@@ -807,16 +819,12 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     }
     let Some(ed) = this.editor.as_mut() else { return div().into_any_element() };
 
-    // Playing: draw in step with the monitor's refresh, so frames come out evenly.
-    if ed.playing {
-        window.request_animation_frame();
-    }
     let dur = ed.duration();
     let pct = |t: f64| (t / dur).clamp(0.0, 1.0) as f32;
 
     // The video takes whatever height the window has left after the controls,
     // so it grows and shrinks with the window.
-    let player = video_surface(ed, &nav, cx).flex_1().min_w(px(0.)).rounded(px(10.));
+    let player = video_surface(ed, &nav, false, cx).flex_1().min_w(px(0.)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -1219,20 +1227,16 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     if ed.fullscreen {
         let viewport = window.viewport_size();
         let playing = ed.playing;
+        // The bar sits under the video, so it never covers the picture.
         let bar = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
+            .flex_none()
             .px(px(24.))
-            .pt(px(40.))
+            .pt(px(12.))
             .pb(px(18.))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .bg(gpui::linear_gradient(180., gpui::linear_color_stop(rgba(0x00000000), 0.0), gpui::linear_color_stop(rgba(0x000000cc), 1.0)))
-            // Clicks on the bar (the timeline, its buttons) mustn't reach the video below.
-            .occlude()
+            .bg(rgb(0x000000))
             .id("fs-bar");
         // Dragging the volume keeps working when the mouse slides off it.
         let bar = master_drag_handlers(bar, cx)
@@ -1272,11 +1276,12 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             );
         return div()
             .id("fs")
-            .relative()
+            .flex()
+            .flex_col()
             .w(viewport.width)
             .h(viewport.height)
             .bg(rgb(0x000000))
-            .child(video_surface(ed, &nav, cx).size_full())
+            .child(video_surface(ed, &nav, false, cx).w_full().flex_1().min_h(px(0.)))
             .child(bar)
             .into_any_element();
     }
@@ -1488,7 +1493,6 @@ fn friendly_track_name(n: &str) -> String {
     }
 }
 
-/// The video picture: click it to play or pause; the corner button maximizes it.
 /// Shown in place of the picture when the clip is HEVC and Windows can't
 /// decode HEVC: why, and a button to Microsoft's free add-on.
 fn hevc_missing_notice(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
@@ -1520,6 +1524,8 @@ fn hevc_missing_notice(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
                 .child(button("hevc-retry", "I've installed it, try again").on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if media::hevc_supported() {
+                        // Open it again from scratch, now that it can be decoded.
+                        this.editor = None;
                         this.open_editor(path.clone(), cx);
                     } else {
                         this.notify("HEVC support isn't installed yet", false, cx);
@@ -1569,9 +1575,23 @@ pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &
     cx.notify();
 }
 
-fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+/// The video picture: click it to play or pause; the corner has the volume
+/// and the full-screen button. `in_popout`: it's the Clips page's popout.
+fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popout: bool, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
     let fullscreen = ed.fullscreen;
     let (prev, next) = nav.clone();
+    let video_box = ed.video_box.clone();
+    // The whole picture, as big as fits and centred: black bars fill the rest.
+    let picture = match (&ed.image, ed.video_box.get()) {
+        (Some(i), Some(b)) => {
+            let (fw, fh) = fit(i.size(0), b.size);
+            Some(img(i.clone()).absolute().left(px((f32::from(b.size.width) - fw) / 2.)).top(px((f32::from(b.size.height) - fh) / 2.)).w(px(fw)).h(px(fh)).object_fit(ObjectFit::Fill).into_any_element())
+        }
+        // The box isn't measured yet: draw it next frame.
+        (Some(_), None) => None,
+        (None, _) if ed.hevc_missing => Some(hevc_missing_notice(ed, cx)),
+        (None, _) => Some(muted("Loading…").into_any_element()),
+    };
     div()
         .id("video")
         .relative()
@@ -1581,12 +1601,21 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut
         .justify_center()
         .overflow_hidden()
         .cursor_pointer()
-        .child(match &ed.image {
-            // The picture keeps its shape, centred in whatever size the player has.
-            Some(i) => div().absolute().top_0().left_0().right_0().bottom_0().child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
-            None if ed.hevc_missing => hevc_missing_notice(ed, cx),
-            None => muted("Loading…").into_any_element(),
-        })
+        // Measure the box; when it changes size, draw again with the new size.
+        .child(
+            canvas(
+                move |b, window, _| {
+                    if video_box.get() != Some(b) {
+                        video_box.set(Some(b));
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .children(picture)
         // A play sign while paused, so it's clear a click will start it.
         .when(!ed.playing && ed.image.is_some(), |d| {
             d.child(
@@ -1617,8 +1646,13 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut
                 )
                 .child(master_slider(ed, cx))
                 .child(
-                    icon_button("maximize", "maximize", 36.).on_click(cx.listener(|this, _, window, cx| {
+                    icon_button("maximize", "maximize", 36.).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
+                        // From the popout, full screen happens on the Editor page.
+                        if in_popout {
+                            this.popout = None;
+                            this.page = Page::Editor;
+                        }
                         set_fullscreen(this, true, window);
                         cx.notify();
                     })),
@@ -1813,4 +1847,141 @@ fn events_lane(ed: &Editor, dur: f64, cx: &mut Context<AppView>) -> Option<gpui:
         lane = lane.child(div().absolute().top_0().left(gpui::relative((at / dur).clamp(0.0, 1.0) as f32)).ml(px(-11.)).child(pill));
     }
     Some(lane)
+}
+
+/// The size of a `frame`-sized picture shrunk or grown to fit `space`, keeping its shape.
+fn fit(frame: gpui::Size<gpui::DevicePixels>, space: gpui::Size<Pixels>) -> (f32, f32) {
+    let (iw, ih) = (i32::from(frame.width).max(1) as f32, i32::from(frame.height).max(1) as f32);
+    let (sw, sh) = (f32::from(space.width), f32::from(space.height));
+    let scale = (sw / iw).min(sh / ih);
+    (iw * scale, ih * scale)
+}
+
+/// The clip playing in the Clips page's popout, if it's `path`.
+fn popout_editor<'a>(this: &'a mut AppView, path: &std::path::Path) -> Option<&'a mut Editor> {
+    this.editor.as_mut().filter(|e| e.watch.is_none() && e.clip.path == path)
+}
+
+/// Starts playing `path` in the popout. A clip already open in the editor
+/// is kept as it is; another one is closed.
+pub fn play_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
+    if popout_editor(this, &path).is_none() {
+        let Some(clip) = this.library.clips.iter().find(|c| c.path == path).cloned() else { return };
+        if clip.screenshot {
+            return;
+        }
+        if let Some(mut old) = this.editor.take() {
+            old.pause();
+            if let Some(img) = old.image.take() {
+                let _ = window.drop_image(img);
+            }
+        }
+        this.editor = Some(Editor::open(clip, cx));
+    }
+    if let Some(ed) = this.editor.as_mut() {
+        ed.play();
+    }
+    cx.notify();
+}
+
+/// Pauses the clip in the popout (when it closes).
+pub fn pause_popout(this: &mut AppView, path: &std::path::Path) {
+    if let Some(ed) = popout_editor(this, path) {
+        ed.pause();
+    }
+}
+
+/// The popout's video, when `path` is the clip loaded in the player.
+pub fn popout_video(this: &mut AppView, path: &std::path::Path, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    let ed = popout_editor(this, path)?;
+    take_new_frame(ed, window);
+    let ed = this.editor.as_ref()?;
+    Some(master_drag_handlers(video_surface(ed, &(None, None), true, cx).size_full(), cx).into_any_element())
+}
+
+/// The popout's play button, time and seek bar, when `path` is loaded.
+pub fn popout_controls(this: &mut AppView, path: &std::path::Path, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    let ed = popout_editor(this, path)?;
+    let dur = ed.duration();
+    let f = (ed.position / dur).clamp(0.0, 1.0) as f32;
+    let playing = ed.playing;
+    let tl_bounds = ed.timeline.clone();
+    let seek_x = |this: &mut AppView, x: Pixels| -> Option<f64> {
+        let ed = this.editor.as_mut()?;
+        let b = ed.timeline.get()?;
+        Some(((x - b.origin.x) / b.size.width).clamp(0.0, 1.0) as f64 * ed.duration())
+    };
+    let bar = div()
+        .id("popout-seek")
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(24.))
+        .cursor_pointer()
+        .child(canvas(move |b, _, _| tl_bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+        .child(div().absolute().left_0().right_0().top(px(10.)).h(px(4.)).rounded(px(2.)).bg(rgb(BORDER_2)))
+        .child(div().absolute().left_0().top(px(10.)).h(px(4.)).rounded(px(2.)).w(gpui::relative(f)).bg(rgb(ACCENT)))
+        .child(div().absolute().left(gpui::relative(f)).top(px(5.)).ml(px(-7.)).size(px(14.)).rounded(px(99.)).bg(rgb(TEXT)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+            if let Some(t) = seek_x(this, e.position.x) {
+                if let Some(ed) = this.editor.as_mut() {
+                    ed.begin_scrub(t);
+                }
+            }
+            cx.notify();
+        }))
+        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            let scrubbing = this.editor.as_ref().map(|ed| ed.scrubbing).unwrap_or(false);
+            if !scrubbing {
+                return;
+            }
+            if e.pressed_button == Some(MouseButton::Left) {
+                if let Some(t) = seek_x(this, e.position.x) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.scrub_to(t);
+                    }
+                }
+            } else if let Some(ed) = this.editor.as_mut() {
+                ed.end_scrub();
+            }
+            cx.notify();
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(ed) = this.editor.as_mut().filter(|ed| ed.scrubbing) {
+                ed.end_scrub();
+                cx.notify();
+            }
+        }))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(ed) = this.editor.as_mut().filter(|ed| ed.scrubbing) {
+                ed.end_scrub();
+                cx.notify();
+            }
+        }));
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("popout-play")
+                    .size(px(40.))
+                    .flex_none()
+                    .rounded(px(99.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(TEXT))
+                    .cursor_pointer()
+                    .child(icon(if playing { "pause" } else { "play" }, 18., rgb(BG)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        toggle_play(this);
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_none().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(ed.position), duration_precise(dur))))
+            .child(bar)
+            .into_any_element(),
+    )
 }

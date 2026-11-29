@@ -983,6 +983,13 @@ impl AppView {
     }
 
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // Already open (say, playing in the popout): carry on from there.
+        if self.editor.as_ref().map(|e| e.watch.is_none() && e.clip.path == path).unwrap_or(false) {
+            self.popout = None;
+            self.page = Page::Editor;
+            cx.notify();
+            return;
+        }
         let clip = self.library.clips.iter().find(|c| c.path == path).cloned();
         if let Some(clip) = clip {
             if clip.screenshot {
@@ -1245,8 +1252,10 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Left the editor (another tab, a link to the Medal page...): stop the clip.
-        if self.page != Page::Editor {
+        // Left the editor (another tab, a link to the Medal page...): stop the
+        // clip, unless it's playing in the Clips page's popout.
+        let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);
+        if self.page != Page::Editor && !in_popout {
             if let Some(ed) = self.editor.as_mut() {
                 if ed.playing {
                     ed.pause();
@@ -1326,14 +1335,25 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                // Esc closes the clip popout (or its rename box first).
-                if this.page == Page::Clips && this.popout.is_some() && e.keystroke.key == "escape" {
-                    if this.rename.is_some() {
-                        this.rename = None;
-                    } else {
-                        clips::close_popout(this);
+                // Esc closes the clip popout (or its rename box first); Space
+                // plays or pauses its clip.
+                if this.page == Page::Clips && this.popout.is_some() {
+                    let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            if this.rename.is_some() {
+                                this.rename = None;
+                            } else {
+                                clips::close_popout(this);
+                            }
+                            cx.notify();
+                        }
+                        "space" if !typing => {
+                            editor::toggle_play(this);
+                            cx.notify();
+                        }
+                        _ => {}
                     }
-                    cx.notify();
                     return;
                 }
                 if this.page != Page::Editor || this.editor.is_none() {
