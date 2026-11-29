@@ -404,10 +404,13 @@ impl Client {
     /// 1. `POST users/@me/content` creates the clip (kept in the library at first);
     /// 2. `POST content/:id` sets how it was published and who can comment;
     /// 3. `POST uploads/content?contentId=` gives a Google Cloud Storage
-    ///    address, a resumable session is started there and the file is PUT;
-    /// 4. `POST content/:id` sets the real privacy (unlisted = a share link
+    ///    address and a task id; a resumable session is started there and the
+    ///    file is PUT;
+    /// 4. `POST tasks/:taskId/checksum` hands Medal the file's CRC32C. Without
+    ///    it Medal never processes the clip, and its link stays "not found";
+    /// 5. `POST content/:id` sets the real privacy (unlisted = a share link
     ///    only, public = on your profile) and the clip's length;
-    /// 5. the thumbnail goes up the same way (`uploads/contentThumbnail`).
+    /// 6. the thumbnail goes up the same way (`uploads/contentThumbnail`).
     pub fn upload(&self, u: &UploadClip, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
         use std::sync::atomic::Ordering;
         let size = std::fs::metadata(&u.path)?.len();
@@ -436,16 +439,28 @@ impl Client {
         // The video: a resumable Google Cloud Storage upload, sent in one go.
         let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" }))?;
         let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("Medal gave no upload address"))?;
+        let task_id = s(&res, &["taskId"]);
+        if task_id.is_empty() {
+            bail!("Medal gave no upload task");
+        }
         let gcs = reqwest::blocking::Client::builder().timeout(None).build()?;
         let start = gcs.post(signed).header("content-length", "0").header("content-type", "video/mp4").header("x-goog-resumable", "start").send().context("couldn't start the upload")?;
         let session = start.headers().get("location").and_then(|v| v.to_str().ok()).map(String::from).ok_or_else(|| anyhow!("the upload didn't start ({})", start.status()))?;
         progress.store(50, Ordering::Relaxed);
         let file = std::fs::File::open(&u.path)?;
-        let body = reqwest::blocking::Body::sized(ProgressReader { inner: file, done: 0, total: size, progress: progress.clone(), window: std::time::Instant::now(), window_bytes: 0 }, size);
+        let crc = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(!0));
+        let body = reqwest::blocking::Body::sized(ProgressReader { inner: file, done: 0, total: size, progress: progress.clone(), window: std::time::Instant::now(), window_bytes: 0, crc: crc.clone() }, size);
         let up = gcs.put(&session).header("content-length", size.to_string()).header("content-type", "video/mp4").body(body).send().context("the upload stopped")?;
         if !up.status().is_success() {
             bail!("the upload failed ({})", up.status());
         }
+        // Tell Medal the file's checksum, once Google agrees it got the same file.
+        let checksum = base64_4((!crc.load(Ordering::Relaxed)).to_be_bytes());
+        let stored = up.headers().get_all("x-goog-hash").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).find_map(|p| p.trim().strip_prefix("crc32c=").map(String::from));
+        if stored.as_deref().is_some_and(|g| g != checksum) {
+            bail!("the upload was damaged on the way (checksum mismatch)");
+        }
+        self.post(&format!("tasks/{task_id}/checksum"), json!({ "crc32c": checksum })).context("Medal didn't accept the upload's checksum")?;
         progress.store(980, Ordering::Relaxed);
 
         // Now it's up: its real privacy and details.
@@ -529,6 +544,8 @@ struct ProgressReader {
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     window: std::time::Instant,
     window_bytes: u64,
+    /// The CRC32C of what was read so far (before the final inversion).
+    crc: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl std::io::Read for ProgressReader {
@@ -549,6 +566,8 @@ impl std::io::Read for ProgressReader {
         let n = self.inner.read(&mut buf[..len])?;
         self.done += n as u64;
         self.window_bytes += n as u64;
+        let crc = crc32c_update(self.crc.load(std::sync::atomic::Ordering::Relaxed), &buf[..n]);
+        self.crc.store(crc, std::sync::atomic::Ordering::Relaxed);
         let p = 50 + (self.done as f64 / self.total.max(1) as f64 * 930.0) as u32;
         self.progress.store(p, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
@@ -557,6 +576,11 @@ impl std::io::Read for ProgressReader {
 
 /// CRC-32C (Castagnoli), which Google Cloud Storage checks uploads with.
 fn crc32c(data: &[u8]) -> u32 {
+    !crc32c_update(!0, data)
+}
+
+/// Adds `data` to a running CRC32C (start at `!0`, invert at the end).
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
@@ -569,11 +593,10 @@ fn crc32c(data: &[u8]) -> u32 {
         }
         t
     });
-    let mut crc = !0u32;
     for &b in data {
         crc = table[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
 }
 
 /// Base64 of four bytes (how the checksum is sent).
