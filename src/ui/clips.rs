@@ -1,6 +1,6 @@
-//! The Clips page, "Theatre" layout: the selected clip big at the top with
-//! its actions, tonight's clips beside it, and game filters with a strip of
-//! every clip underneath.
+//! The Clips page, "Theatre" layout: the newest clip big at the top with its
+//! actions, tonight's clips beside it, and game filters with a strip of every
+//! clip underneath. An older clip opens in a popout over the page.
 
 use std::path::PathBuf;
 
@@ -83,8 +83,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let viewport_h = f32::from(window.viewport_size().height);
     let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
 
-    // The big clip: the selected one if it's still shown, else the newest.
-    let selected = this.selected.as_ref().and_then(|p| shown.iter().find(|c| &c.path == p)).or(shown.first()).cloned();
+    // The big clip is always the newest; older clips open in the popout.
+    let newest = shown.first().cloned();
+    let open = this.popout.clone();
 
     // Right-click menu, floating where the mouse was; clicking elsewhere closes it.
     let context_menu = this.context_menu.clone().and_then(|(path, at)| {
@@ -110,15 +111,163 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .gap(px(24.))
                 .h(px(470.))
                 .flex_none()
-                .child(featured(this, selected.as_ref(), cx))
-                .child(tonight(this, selected.as_ref(), cx)),
+                .child(featured(this, newest.as_ref(), cx))
+                .child(tonight(this, open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
-        .child(strip(this, &shown, selected.as_ref(), cx))
+        .child(strip(this, &shown, open.as_deref(), cx))
         .children(context_menu)
         .into_any_element()
 }
 
+/// An older clip over the Clips page: it plays right there, with its
+/// controls, details and buttons under it. Click outside it, the X or Esc
+/// to close it.
+pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    let path = this.popout.clone()?;
+    let Some(clip) = this.library.clips.iter().find(|c| c.path == path).cloned() else {
+        this.popout = None;
+        return None;
+    };
+    // The video at 16:9, as big as the window allows with the details under it.
+    let vp = window.viewport_size();
+    let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+    let w = (vw - 2. * POPOUT_MARGIN).min((vh - 2. * POPOUT_MARGIN - POPOUT_DETAILS_H) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
+    let video_h = w * 9. / 16.;
+
+    let video = match super::editor::popout_video(this, &path, window, cx) {
+        Some(v) => v,
+        // Not loaded (a screenshot, or renamed from the menu): the picture,
+        // and for a video a play button that starts it here.
+        None => {
+            let pic = match &clip.thumb {
+                Some(t) => Some(t.clone()),
+                None => images::clip_hero(&clip.path, clip.screenshot, cx),
+            };
+            let pic = match pic {
+                Some(p) => img(p).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                None => cover(&clip, 0., cx),
+            };
+            let path = path.clone();
+            div()
+                .size_full()
+                .relative()
+                .child(pic)
+                .when(!clip.screenshot, |d| {
+                    d.child(
+                        div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
+                            div()
+                                .id("popout-start")
+                                .size(px(76.))
+                                .rounded(px(99.))
+                                .bg(rgba(0xf4f1ecf2))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(TEXT)))
+                                .child(icon("play", 28., rgb(BG)))
+                                .on_click(cx.listener(move |this, _, window, cx| super::editor::play_in_popout(this, path.clone(), window, cx))),
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
+    };
+    let controls = super::editor::popout_controls(this, &path, cx);
+    let (info, actions) = clip_details(this, &clip, cx);
+    let more = this.more_open.then(|| div().absolute().right(px(20.)).bottom(px(80.)).child(clip_menu(this, &clip, cx)));
+
+    let card = div()
+        .id("popout")
+        .relative()
+        .w(px(w))
+        .flex()
+        .flex_col()
+        .rounded(px(14.))
+        .overflow_hidden()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .shadow_lg()
+        .child(div().relative().w_full().h(px(video_h)).flex_none().bg(rgb(0x000000)).child(video))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .p(px(20.))
+                .children(controls)
+                .child(div().flex().items_end().gap(px(24.)).child(info).child(actions)),
+        )
+        .child(
+            div().absolute().top(px(14.)).right(px(14.)).child(
+                icon_button("popout-close", "x", 40.).bg(rgba(0x0a0a0bb0)).on_click(cx.listener(|this, _, _, cx| {
+                    close_popout(this);
+                    cx.notify();
+                })),
+            ),
+        )
+        .children(more)
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            close_popout(this);
+            cx.notify();
+        }));
+    Some(
+        div()
+            .id("popout-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000b8))
+            .occlude()
+            .child(card)
+            .into_any_element(),
+    )
+}
+
+/// Space kept around the popout, its widest size, and about how tall the
+/// controls and details under its video are.
+const POPOUT_MARGIN: f32 = 48.;
+const POPOUT_MAX_W: f32 = 1400.;
+const POPOUT_DETAILS_H: f32 = 210.;
+
+/// Closes the popout and pauses its clip.
+pub fn close_popout(this: &mut AppView) {
+    if let Some(p) = this.popout.take() {
+        super::editor::pause_popout(this, &p);
+    }
+    this.rename = None;
+    close_menus(this);
+}
+
+/// Clicking a clip in the lists: the newest is already big at the top, so
+/// scroll up to it; an older one opens in the popout and plays there.
+fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
+    let newest = shown_clips(this, cx).next().map(|c| c.path.clone());
+    close_menus(this);
+    this.rename = None;
+    if newest.as_ref() == Some(&path) {
+        this.popout = None;
+        if this.scroll.pos() > 0.0 {
+            super::scroller::glide_to(this, 0.0, cx);
+        }
+    } else {
+        if let Some(old) = this.popout.take() {
+            super::editor::pause_popout(this, &old);
+        }
+        this.popout = Some(path.clone());
+        super::editor::play_in_popout(this, path, window, cx);
+    }
+    cx.notify();
+}
+
+/// The big clip view: the newest clip at the top of the page.
 fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
     let base = div().flex_1().min_w(px(0.)).h_full().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
     let Some(c) = clip else {
@@ -141,6 +290,53 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     };
     let path = c.path.clone();
     let key = path.to_string_lossy().to_string();
+    let (info, actions) = clip_details(this, c, cx);
+    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).child(info).child(actions);
+
+    // The "…" menu shows on the popout while it's open, else on the big clip.
+    let more_menu = (this.more_open && this.popout.is_none()).then(|| more_menu(this, c, &key, cx));
+
+    // A sharp large picture (Medal's own for Medal clips); the small one shows until it's ready.
+    let hero_pic = match &c.thumb {
+        Some(t) => Some(t.clone()),
+        None => images::clip_hero(&c.path, c.screenshot, cx),
+    };
+    let hero = match hero_pic {
+        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+        None => cover(c, 14., cx),
+    };
+    base.id(SharedString::from(format!("featured-{key}")))
+        .child(hero)
+        // Darken the bottom so the text reads on any picture.
+        .child(div().absolute().top_0().left_0().right_0().bottom_0().bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
+        .child(
+            div().absolute().top_0().left_0().right_0().bottom(px(90.)).flex().items_center().justify_center().child(
+                div()
+                    .id("f-play")
+                    .size(px(76.))
+                    .rounded(px(99.))
+                    .bg(rgba(0xf4f1ecf2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(TEXT)))
+                    .child(icon(if c.screenshot { "search" } else { "play" }, 28., rgb(BG)))
+                    .on_click(cx.listener({
+                        let path = path.clone();
+                        move |this, _, _, cx| this.open_editor(path.clone(), cx)
+                    })),
+            ),
+        )
+        .child(bottom)
+        .children(more_menu)
+        .into_any_element()
+}
+
+/// A clip's tags, title (or rename box), details and upload error, and its
+/// buttons (Edit, copy, share, "…"): for the big clip and the popout.
+fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div, Div) {
+    let path = c.path.clone();
     let (tag, hot) = tag_of(c);
     let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path).map(|(_, i)| i.clone());
     let upload = this.upload_state(&c.path).map(|u| (u.progress.load(std::sync::atomic::Ordering::Relaxed), u.done, u.error.clone()));
@@ -203,8 +399,11 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
                 .flex()
                 .gap(px(8.))
                 .child(icon_button("f-link", "link", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal share link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
-                    crate::win::copy_text_to_clipboard(&url);
-                    this.notify("Medal share link copied", true, cx);
+                    if crate::win::copy_text_to_clipboard(&url) {
+                        this.notify("Medal share link copied", true, cx);
+                    } else {
+                        this.notify("Couldn't copy the link. Try again.", false, cx);
+                    }
                 })))
                 .child(
                     div()
@@ -292,62 +491,14 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
 
     let upload_error = upload.and_then(|(_, done, e)| if done { e } else { None });
 
-    let bottom = div()
-        .absolute()
-        .left(px(28.))
-        .right(px(28.))
-        .bottom(px(24.))
-        .flex()
-        .items_end()
-        .gap(px(24.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(tags)
-                .child(title_el)
-                .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
-                .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}")))),
-        )
-        .child(actions);
-
-    let more_menu = this.more_open.then(|| more_menu(this, c, &key, cx));
-
-    // A sharp large picture (Medal's own for Medal clips); the small one shows until it's ready.
-    let hero_pic = match &c.thumb {
-        Some(t) => Some(t.clone()),
-        None => images::clip_hero(&c.path, c.screenshot, cx),
-    };
-    let hero = match hero_pic {
-        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-        None => cover(c, 14., cx),
-    };
-    base.id(SharedString::from(format!("featured-{key}")))
-        .child(hero)
-        // Darken the bottom so the text reads on any picture.
-        .child(div().absolute().top_0().left_0().right_0().bottom_0().bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
-        .child(
-            div().absolute().top_0().left_0().right_0().bottom(px(90.)).flex().items_center().justify_center().child(
-                div()
-                    .id("f-play")
-                    .size(px(76.))
-                    .rounded(px(99.))
-                    .bg(rgba(0xf4f1ecf2))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(TEXT)))
-                    .child(icon(if c.screenshot { "search" } else { "play" }, 28., rgb(BG)))
-                    .on_click(cx.listener({
-                        let path = path.clone();
-                        move |this, _, _, cx| this.open_editor(path.clone(), cx)
-                    })),
-            ),
-        )
-        .child(bottom)
-        .children(more_menu)
-        .into_any_element()
+    let info = div()
+        .flex_1()
+        .min_w(px(0.))
+        .child(tags)
+        .child(title_el)
+        .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
+        .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
+    (info, actions)
 }
 
 /// The "…" menu under the big clip.
@@ -385,9 +536,12 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
         let public = c.medal_public;
         vec![
             item("m-link", "link", "Copy Medal share link".into(), TEXT).on_click(cx.listener(move |this, _, _, cx| {
-                crate::win::copy_text_to_clipboard(&url);
                 close_menus(this);
-                this.notify("Medal share link copied", true, cx);
+                if crate::win::copy_text_to_clipboard(&url) {
+                    this.notify("Medal share link copied", true, cx);
+                } else {
+                    this.notify("Couldn't copy the link. Try again.", false, cx);
+                }
             })),
             item("m-profile", if public { "x" } else { "upload" }, if public { "Take off my profile".into() } else { "Post to my profile".into() }, TEXT).on_click(cx.listener({
                 let path = path.clone();
@@ -426,11 +580,14 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
         .child(item("m-rename", "pencil", "Rename".into(), TEXT).on_click(cx.listener({
             let path = path.clone();
             move |this, _, window, cx| {
-                // Renaming happens on the big clip, so show this one there.
+                // Renaming happens on the big clip, or in the popout for an older clip.
                 let input = cx.new(|cx| TextInput::new(cx, "Clip title", &title));
                 let fh = input.read(cx).focus_handle(cx);
                 fh.focus(window);
-                this.selected = Some(path.clone());
+                let newest = shown_clips(this, cx).next().map(|c| c.path.clone());
+                if newest.as_ref() != Some(&path) {
+                    this.popout = Some(path.clone());
+                }
                 this.rename = Some((path.clone(), input));
                 close_menus(this);
                 cx.notify();
@@ -463,8 +620,8 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 }
                 let ok = this.library.delete(&path);
                 close_menus(this);
-                if this.selected.as_ref() == Some(&path) {
-                    this.selected = None;
+                if this.popout.as_ref() == Some(&path) {
+                    this.popout = None;
                 }
                 this.notify(if ok { "Moved to the Recycle Bin" } else { "Couldn't delete the file" }, ok, cx);
             }
@@ -520,7 +677,7 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 }
 
 /// "Tonight": the latest few clips (today's, or the newest if none today).
-fn tonight(this: &mut AppView, selected: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
+fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     let now = crate::paths::unix_now();
     let today: Vec<Clip> = this.library.clips.iter().filter(|c| now - c.created < 12 * 3600).take(4).cloned().collect();
     let (heading, list) = if today.is_empty() { ("Recent", this.library.clips.iter().take(4).cloned().collect()) } else { ("Tonight", today) };
@@ -529,7 +686,7 @@ fn tonight(this: &mut AppView, selected: Option<&Clip>, cx: &mut Context<AppView
         col = col.child(muted("Your newest clips show up here."));
     }
     for c in list {
-        let is_sel = selected.map(|s| s.path == c.path).unwrap_or(false);
+        let is_sel = open == Some(c.path.as_path());
         let path = c.path.clone();
         let path_r = c.path.clone();
         let (tag, _) = tag_of(&c);
@@ -566,19 +723,11 @@ fn tonight(this: &mut AppView, selected: Option<&Clip>, cx: &mut Context<AppView
                         .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| select(this, path.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
     }
     col.into_any_element()
-}
-
-fn select(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
-    this.selected = Some(path);
-    this.more_open = false;
-    this.rename = None;
-    this.confirm_delete = None;
-    cx.notify();
 }
 
 /// Game filter pills (with counts) and quiet folder actions.
@@ -741,8 +890,8 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
 }
 
 /// Every clip as a picture, six to a row, under a heading for the month it
-/// was clipped in (like Medal); click one to show it big.
-fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
+/// was clipped in (like Medal); click an older one to open it in the popout.
+fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
@@ -813,7 +962,7 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
         let row = &shown[range];
         let mut r = div().flex().gap(px(14.));
         for c in row {
-            let is_sel = selected.map(|s| s.path == c.path).unwrap_or(false);
+            let is_sel = open == Some(c.path.as_path());
             let path = c.path.clone();
             let path_r = c.path.clone();
             let id = SharedString::from(format!("st-{}", c.path.display()));
@@ -856,11 +1005,7 @@ fn strip(this: &mut AppView, shown: &[Clip], selected: Option<&Clip>, cx: &mut C
                     )
                     .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.duration)))))
                     .child(star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        select(this, path.clone(), cx);
-                        // From far down the library: glide up to the big player.
-                        super::scroller::show_selected(this, cx);
-                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
             );
         }

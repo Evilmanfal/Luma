@@ -24,8 +24,6 @@ pub struct Scroller {
     auto: Option<(Point<Pixels>, Point<Pixels>)>,
     /// The clip grid's top, in page coordinates (unaffected by scrolling).
     pub grid_top: Rc<Cell<Option<f32>>>,
-    /// After jumping up to a clip: where to go back to in the library.
-    pub return_to: Option<f32>,
     /// Bumped to cancel a running glide.
     glide_gen: u64,
     /// Autoscroll's previous frame (it moves by real time, so speed doesn't depend on frame rate).
@@ -39,7 +37,7 @@ impl Scroller {
         f32::from(self.handle.max_offset().height).max(0.0)
     }
 
-    fn pos(&self) -> f32 {
+    pub fn pos(&self) -> f32 {
         (-f32::from(self.handle.offset().y)).clamp(0.0, self.max())
     }
 
@@ -208,36 +206,6 @@ pub fn wrap(this: &mut AppView, body: impl IntoElement, window: &mut gpui::Windo
         root = root.child(bar);
     }
 
-    // After jumping up to a clip: a way straight back down to where you were.
-    if let Some(back) = s.return_to.filter(|b| s.pos() < b - 300.0) {
-        root = root.child(
-            div().absolute().bottom(px(24.)).left_0().right_0().flex().justify_center().child(
-                div()
-                    .id("scroll-back")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(16.))
-                    .py(px(10.))
-                    .rounded(px(99.))
-                    .bg(rgb(TEXT))
-                    .text_color(rgb(BG))
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .shadow_lg()
-                    .cursor_pointer()
-                    .hover(|st| st.opacity(0.9))
-                    .child(icon("chevron-down", 16., rgb(BG)))
-                    .child("Back to where you were")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.scroll.return_to = None;
-                        glide_to(this, back, cx);
-                    })),
-            ),
-        );
-    }
-
     // The autoscroll marker where the wheel was pressed.
     if let Some((a, _)) = s.auto {
         root = root.child(gpui::deferred(
@@ -289,14 +257,3 @@ pub fn glide_to(this: &mut AppView, to: f32, cx: &mut Context<AppView>) {
     })
     .detach();
 }
-
-/// Shows a clip from far down the library: glide up to the big player, and
-/// remember the spot so "Back to where you were" can return to it.
-pub fn show_selected(this: &mut AppView, cx: &mut Context<AppView>) {
-    let here = this.scroll.pos();
-    if here > 200.0 {
-        this.scroll.return_to = Some(here);
-        glide_to(this, 0.0, cx);
-    }
-}
-

@@ -200,7 +200,6 @@ pub fn reveal_in_explorer(path: &str) {
 
 /// Puts a file on the clipboard (CF_HDROP) so it can be pasted into Discord etc.
 pub fn copy_file_to_clipboard(path: &str) -> bool {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;
     #[repr(C)]
@@ -222,18 +221,12 @@ pub fn copy_file_to_clipboard(path: &str) -> bool {
         std::ptr::write_unaligned(p as *mut DropFiles, df);
         std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(std::mem::size_of::<DropFiles>()), w.len() * 2);
         GlobalUnlock(h);
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        EmptyClipboard();
-        let ok = !SetClipboardData(CF_HDROP, h as _).is_null();
-        CloseClipboard();
-        ok
+        set_clipboard(CF_HDROP, h)
     }
 }
 
+/// Puts text on the clipboard. Returns false when Windows refused it.
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
     let w = wide(text);
@@ -245,14 +238,38 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         let p = GlobalLock(h) as *mut u16;
         std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
         GlobalUnlock(h);
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        EmptyClipboard();
-        let ok = !SetClipboardData(CF_UNICODETEXT, h as _).is_null();
-        CloseClipboard();
-        ok
+        set_clipboard(CF_UNICODETEXT, h)
     }
+}
+
+/// Puts `h` (moveable global memory) on the clipboard as `format`. Another
+/// app (a clipboard manager, Discord...) can hold the clipboard for a
+/// moment, so opening it is tried a few times. On failure `h` is freed.
+unsafe fn set_clipboard(format: u32, h: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    // With no owner window, Windows may refuse the data after EmptyClipboard.
+    let owner = GetActiveWindow();
+    let mut open = false;
+    for _ in 0..20 {
+        if OpenClipboard(owner) != 0 {
+            open = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !open {
+        GlobalFree(h);
+        return false;
+    }
+    let ok = EmptyClipboard() != 0 && !SetClipboardData(format, h as _).is_null();
+    CloseClipboard();
+    if !ok {
+        // The clipboard only takes ownership of `h` when SetClipboardData works.
+        GlobalFree(h);
+    }
+    ok
 }
 
 /// Short system sound when a clip is saved.
