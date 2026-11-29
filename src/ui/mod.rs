@@ -111,8 +111,8 @@ pub struct AppView {
     pub update: UpdateState,
     /// The game (pid) whose window couldn't be captured; its screen is used if it's full screen.
     window_capture_failed: Option<u32>,
-    /// The clip shown big on the Clips page.
-    pub selected: Option<PathBuf>,
+    /// An older clip shown in the popout over the Clips page.
+    pub popout: Option<PathBuf>,
     /// The "…" menu under the big clip is open.
     pub more_open: bool,
     /// A right-click menu: which clip, and where the mouse was.
@@ -223,7 +223,7 @@ impl AppView {
             scroll: Default::default(),
             update: UpdateState::Idle,
             window_capture_failed: None,
-            selected: None,
+            popout: None,
             more_open: false,
             context_menu: None,
             confirm_delete: None,
@@ -990,6 +990,7 @@ impl AppView {
                 return;
             }
             self.editor = Some(editor::Editor::open(clip, cx));
+            self.popout = None;
             self.page = Page::Editor;
             cx.notify();
         }
@@ -1140,7 +1141,7 @@ impl AppView {
         };
 
         div()
-            .h(px(56.))
+            .h(px(HEADER_H))
             .flex_none()
             .flex()
             .items_center()
@@ -1325,6 +1326,16 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                // Esc closes the clip popout (or its rename box first).
+                if this.page == Page::Clips && this.popout.is_some() && e.keystroke.key == "escape" {
+                    if this.rename.is_some() {
+                        this.rename = None;
+                    } else {
+                        clips::close_popout(this);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if this.page != Page::Editor || this.editor.is_none() {
                     return;
                 }
@@ -1358,9 +1369,13 @@ impl Render for AppView {
             }))
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
             .child(page_body)
+            .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .children(toast)
     }
 }
+
+/// The height of the bar with the tabs at the top of the window.
+pub const HEADER_H: f32 = 56.;
 
 pub type Shared<T> = Arc<Mutex<T>>;
 

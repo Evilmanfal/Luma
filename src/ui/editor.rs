@@ -814,7 +814,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let dur = ed.duration();
     let pct = |t: f64| (t / dur).clamp(0.0, 1.0) as f32;
 
-    let player = video_surface(ed, &nav, cx).w_full().h(px(440.)).rounded(px(10.));
+    // The video takes whatever height the window has left after the controls,
+    // so it grows and shrinks with the window.
+    let player = video_surface(ed, &nav, cx).w_full().flex_grow().flex_shrink_0().flex_basis(px(0.)).min_h(px(MIN_PLAYER_H)).rounded(px(10.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -1195,25 +1197,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .bg(gpui::linear_gradient(180., gpui::linear_color_stop(rgba(0x00000000), 0.0), gpui::linear_color_stop(rgba(0x000000cc), 1.0)))
             // Clicks on the bar (the timeline, its buttons) mustn't reach the video below.
             .occlude()
-            .id("fs-bar")
-            // Dragging the volume keeps working when the mouse slides off it.
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                let Some(ed) = this.editor.as_mut() else { return };
-                if !ed.master_drag {
-                    return;
-                }
-                if e.pressed_button != Some(MouseButton::Left) {
-                    ed.master_drag = false;
-                    return;
-                }
-                set_master_at(ed, e.position.x);
-                cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
-                if let Some(ed) = this.editor.as_mut() {
-                    ed.master_drag = false;
-                }
-            }))
+            .id("fs-bar");
+        // Dragging the volume keeps working when the mouse slides off it.
+        let bar = master_drag_handlers(bar, cx)
             .children(lane)
             .child(timeline.h(px(34.)).bg(rgba(0xf4f1ec26)))
             .child(
@@ -1260,21 +1246,51 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     }
 
     let watching = ed.watch.is_some();
-    div()
-        .px(px(28.)).py(px(24.))
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(header)
-        .child(if watching { player.h(px(560.)) } else { player })
-        .children(lane)
-        .child(timeline)
-        .child(controls)
-        .when(!watching, |d| {
-            d.child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))
-                .child(muted("Tip: click or drag on the timeline to move; \"Cut from here\" then \"End cut here\" removes a section."))
-        })
-        .into_any_element()
+    // At least the window's height under the app header, so the video fills
+    // the room between the header and the controls.
+    let page_h = (f32::from(window.viewport_size().height) - super::HEADER_H).max(0.);
+    master_drag_handlers(
+        div()
+            .id("editor-page")
+            .min_h(px(page_h))
+            .px(px(28.))
+            .py(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(header)
+            .child(player)
+            .children(lane)
+            .child(timeline)
+            .child(controls)
+            .when(!watching, |d| d.child(card().flex().flex_col().gap(px(12.)).child(tracks).child(export_row))),
+        cx,
+    )
+    .into_any_element()
+}
+
+/// The player never gets shorter than this; below it, the page scrolls.
+const MIN_PLAYER_H: f32 = 220.;
+
+/// Keeps a volume drag going while the mouse moves anywhere over `el`.
+fn master_drag_handlers(el: gpui::Stateful<gpui::Div>, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+    el.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+        let Some(ed) = this.editor.as_mut() else { return };
+        if !ed.master_drag {
+            return;
+        }
+        if e.pressed_button != Some(MouseButton::Left) {
+            ed.master_drag = false;
+            return;
+        }
+        set_master_at(ed, e.position.x);
+        cx.notify();
+    }))
+    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+        if let Some(ed) = this.editor.as_mut() {
+            ed.master_drag = false;
+        }
+    }))
 }
 
 struct Tip(String);
@@ -1340,6 +1356,7 @@ fn master_slider(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Div {
                 .hover(|d| d.bg(rgba(0xf4f1ec1f)))
                 .child(icon(if muted { "mute" } else { "volume" }, 18., rgb(if muted { MUTED } else { TEXT })))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     let Some(ed) = this.editor.as_mut() else { return };
                     if ed.volumes[k] > 0.001 {
                         ed.vol_before_mute[k] = ed.volumes[k];
@@ -1496,7 +1513,6 @@ pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &
             let _ = window.drop_image(img);
         }
     }
-    this.selected = Some(path.clone());
     this.open_editor(path, cx);
     if let Some(ed) = this.editor.as_mut() {
         ed.fullscreen = fullscreen;
@@ -1517,7 +1533,7 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut
         .overflow_hidden()
         .cursor_pointer()
         .child(match &ed.image {
-            Some(i) => img(i.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+            Some(i) => img(i.clone()).absolute().top_0().left_0().right_0().bottom_0().object_fit(ObjectFit::Contain).into_any_element(),
             None if ed.hevc_missing => hevc_missing_notice(ed, cx),
             None => muted("Loading…").into_any_element(),
         })
@@ -1532,9 +1548,26 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), cx: &mut
         .when_some(prev, |d, p| d.child(nav_arrow("prev-clip", "chevron-left", p, true, cx)))
         .when_some(next, |d, p| d.child(nav_arrow("next-clip", "chevron-right", p, false, cx)))
         .when(!fullscreen, |d| {
+            // Volume, then full screen, in the bottom-right corner.
             d.child(
-                div().absolute().right(px(12.)).bottom(px(12.)).child(
-                    icon_button("maximize", "maximize", 36.).bg(rgba(0x0a0a0bb0)).on_click(cx.listener(|this, _, window, cx| {
+                master_drag_handlers(
+                    div()
+                        .id("corner-controls")
+                        .absolute()
+                        .right(px(12.))
+                        .bottom(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .rounded(px(10.))
+                        .bg(rgba(0x0a0a0bb0))
+                        .occlude(),
+                    cx,
+                )
+                .child(master_slider(ed, cx))
+                .child(
+                    icon_button("maximize", "maximize", 36.).on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         set_fullscreen(this, true, window);
                         cx.notify();
