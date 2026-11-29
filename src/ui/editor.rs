@@ -22,7 +22,8 @@ use crate::text_input::{Submitted, TextInput};
 
 enum Cmd {
     Seek(f64),
-    Play(f64),
+    /// Play from a time at a speed (1.0 = normal).
+    Play(f64, f64),
     Pause,
     /// Decode at most this many pixels wide (more when maximized).
     Width(u32),
@@ -53,6 +54,10 @@ pub struct Editor {
     pub position: f64,
     pub playing: bool,
     play_from: Option<(Instant, f64)>,
+    /// Playback speed (1.0 = normal); the picture and the sound both follow it.
+    pub speed: f64,
+    /// The speed menu is open.
+    speed_open: bool,
     pub start: f64,
     pub end: f64,
     /// Sections removed from the middle.
@@ -163,7 +168,7 @@ impl Editor {
                     let mut redraw = ed.seq.load(Ordering::Relaxed) != ed.shown_seq || ed.export.is_some();
                     if ed.playing {
                         if let Some((at, from)) = ed.play_from {
-                            ed.position = from + at.elapsed().as_secs_f64();
+                            ed.position = from + at.elapsed().as_secs_f64() * ed.speed;
                             if ed.position >= ed.end {
                                 ed.pause();
                                 ed.position = ed.end;
@@ -205,6 +210,8 @@ impl Editor {
             position: 0.0,
             playing: false,
             play_from: None,
+            speed: last_speed(),
+            speed_open: false,
             start: 0.0,
             end,
             cuts: Vec::new(),
@@ -275,8 +282,18 @@ impl Editor {
     fn seek_play(&mut self, t: f64) {
         self.position = t;
         self.play_from = Some((Instant::now(), t));
-        let _ = self.cmd.send(Cmd::Play(t));
+        let _ = self.cmd.send(Cmd::Play(t, self.speed));
         self.start_audio(t);
+    }
+
+    /// Changes the playback speed; playing carries on from where it is.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(0.25, 2.0);
+        LAST_SPEED.store(self.speed.to_bits(), Ordering::Relaxed);
+        if self.playing {
+            let p = self.position;
+            self.seek_play(p);
+        }
     }
 
     pub fn play(&mut self) {
@@ -307,19 +324,20 @@ impl Editor {
         self.sync_volume();
         let (audio, vol) = (self.audio.clone(), self.audio_vol.clone());
         let started = Instant::now();
+        let speed = self.speed;
         // Sound straight away from the feed: always for a Medal stream, and for a
         // file until its full audio (every track, for the volume sliders) is loaded.
         if self.stream.is_some() || self.audio.lock().is_none() {
             let (feed, track) = (self.feed.clone(), self.feed_track.clone());
             std::thread::spawn(move || {
-                if let Err(e) = play_audio_stream(feed, track, vol, from, started, stop) {
+                if let Err(e) = play_audio_stream(feed, track, vol, from, started, speed, stop) {
                     crate::paths::log(format!("sound (feed) stopped: {e:#}"));
                 }
             });
             return;
         }
         std::thread::spawn(move || {
-            if let Err(e) = play_audio(audio, vol, from, started, stop) {
+            if let Err(e) = play_audio(audio, vol, from, started, speed, stop) {
                 crate::paths::log(format!("sound (full mix) stopped: {e:#}"));
             }
         });
@@ -360,7 +378,8 @@ impl Drop for Editor {
 
 fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
     let Ok(mut reader) = FrameReader::open_scaled(&path, PLAYER_WIDTH) else { return };
-    let mut playing: Option<(Instant, f64)> = None;
+    // When playback (re)started, from where, and at what speed.
+    let mut playing: Option<(Instant, f64, f64)> = None;
     let mut last_shown = Instant::now();
     // Where the picture is, to carry on from there after reopening at another size.
     let mut shown_at = 0.0f64;
@@ -390,9 +409,9 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                     publish(f, &mut shown_at);
                 }
                 match next {
-                    Some(Cmd::Play(t)) => {
+                    Some(Cmd::Play(t, sp)) => {
                         let _ = reader.seek(t);
-                        playing = Some((Instant::now(), t));
+                        playing = Some((Instant::now(), t, sp));
                     }
                     Some(Cmd::Width(w)) => {
                         if let Ok(r) = FrameReader::open_scaled(&path, w) {
@@ -405,9 +424,9 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                     _ => {}
                 }
             }
-            Some(Cmd::Play(t)) => {
+            Some(Cmd::Play(t, sp)) => {
                 let _ = reader.seek(t);
-                playing = Some((Instant::now(), t));
+                playing = Some((Instant::now(), t, sp));
             }
             Some(Cmd::Pause) => playing = None,
             None => {}
@@ -415,10 +434,10 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                 if let Ok(r) = FrameReader::open_scaled(&path, w) {
                     reader = r;
                     match playing {
-                        Some((at, from)) => {
-                            let t = from + at.elapsed().as_secs_f64();
+                        Some((at, from, sp)) => {
+                            let t = from + at.elapsed().as_secs_f64() * sp;
                             let _ = reader.seek(t);
-                            playing = Some((Instant::now(), t));
+                            playing = Some((Instant::now(), t, sp));
                         }
                         None => {
                             if let Ok(Some(f)) = reader.frame_at(shown_at) {
@@ -429,14 +448,15 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
                 }
             }
         }
-        if let Some((at, from)) = playing {
+        if let Some((at, from, sp)) = playing {
             match reader.next_from(from) {
                 Ok(Some(f)) if f.bgra.is_empty() => {}
                 Ok(Some(f)) => {
                     if f.time + 0.02 < from {
                         continue; // frames before the seek point (decoded from the keyframe)
                     }
-                    let due = f.time - from;
+                    // When this frame is due, in real time (sooner when sped up).
+                    let due = (f.time - from) / sp;
                     let now = at.elapsed().as_secs_f64();
                     if due > now {
                         std::thread::sleep(Duration::from_secs_f64((due - now).min(0.5)));
@@ -454,7 +474,7 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
 
 /// Plays the clip's audio (all tracks mixed with their volumes) from `from` seconds.
 /// `started`: when playback began, so audio that finishes loading late joins in sync.
-fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, speed: f64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     crate::capture::mf::init_thread();
@@ -486,11 +506,13 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
         let render: IAudioRenderClient = client.GetService()?;
         let size = client.GetBufferSize()?;
         // Start where the picture is now, not where it was when Play was pressed.
-        let mut pos = ((from + started.elapsed().as_secs_f64()) * 48_000.0) as usize;
+        let mut pos = ((from + started.elapsed().as_secs_f64() * speed) * 48_000.0) as usize;
         let len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
         let mut first_sound = false;
+        // Faster or slower than normal: stretched, keeping its pitch.
+        let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, pos as f64));
         client.Start()?;
-        while !stop.load(Ordering::Relaxed) && pos < len {
+        while !stop.load(Ordering::Relaxed) && stretch.as_ref().map(|st| (st.pos as usize) < len).unwrap_or(pos < len) {
             let pad = client.GetCurrentPadding()?;
             let free = size - pad;
             if free < 480 {
@@ -499,15 +521,23 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
             }
             let data = render.GetBuffer(free)? as *mut f32;
             let v = vol.lock().clone();
-            for i in 0..free as usize {
+            // Every track mixed with its volume, at one sample.
+            let mix = |p: usize| {
                 let (mut l, mut r) = (0f32, 0f32);
                 for (k, t) in tracks.iter().enumerate() {
-                    if let Some(s) = t.get(pos + i) {
+                    if let Some(s) = t.get(p) {
                         let g = v.get(k).copied().unwrap_or(1.0);
                         l += s[0] as f32 / 32768.0 * g;
                         r += s[1] as f32 / 32768.0 * g;
                     }
                 }
+                [l, r]
+            };
+            for i in 0..free as usize {
+                let [l, r] = match stretch.as_mut() {
+                    Some(st) => st.next(&mut |p| mix(p)),
+                    None => mix(pos + i),
+                };
                 *data.add(i * 2) = soft_limit(l);
                 *data.add(i * 2 + 1) = soft_limit(r);
                 if !first_sound && (l != 0.0 || r != 0.0) {
@@ -631,7 +661,7 @@ fn audio_feed(path: PathBuf, rx: mpsc::Receiver<FeedCmd>, track: Arc<std::sync::
     }
 }
 
-fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::AtomicUsize>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::AtomicUsize>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, speed: f64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use std::collections::VecDeque;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -643,7 +673,10 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::
     }
     crate::capture::mf::init_thread();
     // Where the picture is now.
-    let now = || from + started.elapsed().as_secs_f64();
+    let now = || from + started.elapsed().as_secs_f64() * speed;
+    // Faster or slower than normal: stretched, keeping its pitch (positions are
+    // counted from the front of the queue).
+    let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, 0.0));
     unsafe {
         let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -681,6 +714,9 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::
                 let drop = ((behind * RATE) as usize * 2).min(queue.len()) & !1;
                 queue.drain(..drop);
                 head += drop as f64 / 2.0 / RATE;
+                if let Some(st) = stretch.as_mut() {
+                    st.pos = (st.pos - (drop / 2) as f64).max(0.0);
+                }
             }
             if ended && queue.is_empty() {
                 break;
@@ -696,7 +732,17 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::
             // Sound that starts a little in the future: wait for it with silence.
             let wait = if head > now() + 0.01 { (((head - now()) * RATE) as usize).min(free as usize) } else { 0 };
             for i in 0..free as usize {
-                let (l, r) = if i >= wait && queue.len() >= 2 {
+                let (l, r) = if let Some(st) = stretch.as_mut() {
+                    // Another slice once there's enough sound queued for it.
+                    if st.ready.is_empty() && i >= wait && queue.len() / 2 >= st.pos as usize + STRETCH_GRAIN {
+                        st.step(&mut |k| [queue[2 * k], queue[2 * k + 1]]);
+                        let used = st.pos as usize;
+                        queue.drain(..2 * used);
+                        head += used as f64 / RATE;
+                        st.pos -= used as f64;
+                    }
+                    st.ready.pop_front().map(|[l, r]| (l, r)).unwrap_or((0.0, 0.0))
+                } else if i >= wait && queue.len() >= 2 {
                     let l = queue.pop_front().unwrap_or(0.0);
                     let r = queue.pop_front().unwrap_or(0.0);
                     head += 1.0 / RATE;
@@ -718,6 +764,130 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<std::sync::atomic::
         let _ = client.Stop();
     }
     Ok(())
+}
+
+/// Length of one slice of sound in the stretcher (40 ms), and how far apart
+/// slices are played (half that: each overlaps the next by half).
+const STRETCH_GRAIN: usize = 1920;
+const STRETCH_HOP: usize = 960;
+
+/// Plays sound faster or slower without changing its pitch (no chipmunk
+/// voices at 2×): overlapping 40 ms slices are played 20 ms apart but taken
+/// `speed` × 20 ms apart from the sound, and blended with a smooth window.
+struct Stretch {
+    speed: f64,
+    /// Where the next slice starts in the sound (in samples).
+    pos: f64,
+    /// Blended slices waiting to be played.
+    acc: Vec<[f32; 2]>,
+    ready: std::collections::VecDeque<[f32; 2]>,
+}
+
+impl Stretch {
+    fn new(speed: f64, pos: f64) -> Self {
+        Stretch { speed, pos, acc: vec![[0.0; 2]; STRETCH_GRAIN], ready: Default::default() }
+    }
+
+    /// Adds the next slice; `read(i)` gives the sound's sample `i`.
+    fn step(&mut self, read: &mut dyn FnMut(usize) -> [f32; 2]) {
+        let start = self.pos as usize;
+        for n in 0..STRETCH_GRAIN {
+            // Periodic Hann window: two of them half-overlapped add up to exactly 1.
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / STRETCH_GRAIN as f32).cos();
+            let [l, r] = read(start + n);
+            self.acc[n][0] += l * w;
+            self.acc[n][1] += r * w;
+        }
+        self.ready.extend(self.acc.drain(..STRETCH_HOP));
+        self.acc.extend(std::iter::repeat([0.0; 2]).take(STRETCH_HOP));
+        self.pos += STRETCH_HOP as f64 * self.speed;
+    }
+
+    /// The next sample to play.
+    fn next(&mut self, read: &mut dyn FnMut(usize) -> [f32; 2]) -> [f32; 2] {
+        if self.ready.is_empty() {
+            self.step(read);
+        }
+        self.ready.pop_front().unwrap_or([0.0; 2])
+    }
+}
+
+/// The speed last picked, so the next clip opens at it too.
+static LAST_SPEED: AtomicU64 = AtomicU64::new(0x3ff0_0000_0000_0000); // 1.0
+
+fn last_speed() -> f64 {
+    f64::from_bits(LAST_SPEED.load(Ordering::Relaxed))
+}
+
+const SPEEDS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+fn speed_label(s: f64) -> String {
+    let t = format!("{s:.2}");
+    format!("{}×", t.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// The playback speed button ("1×") and its menu; `up`: the menu opens above
+/// the button (in the full-screen bar at the bottom of the screen).
+fn speed_control(ed: &Editor, id: &'static str, up: bool, cx: &mut Context<AppView>) -> AnyElement {
+    let current = ed.speed;
+    let btn = button(id, speed_label(current))
+        .min_w(px(52.))
+        .when(current != 1.0, |d| d.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
+        .tooltip(|_, cx| cx.new(|_| Tip("Playback speed".into())).into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            if let Some(ed) = this.editor.as_mut() {
+                ed.speed_open = !ed.speed_open;
+            }
+            cx.notify();
+        }));
+    let mut holder = div().relative().child(btn);
+    if ed.speed_open {
+        let mut menu = div()
+            .id(SharedString::from(format!("{id}-menu")))
+            .w(px(96.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .shadow_lg()
+            .flex()
+            .flex_col();
+        for s in SPEEDS {
+            let on = (s - current).abs() < 1e-6;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("{id}-{s}")))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(rgba(0xff5a3c26)).text_color(rgb(ACCENT)).font_weight(gpui::FontWeight::BOLD))
+                    .when(!on, |d| d.hover(|h| h.bg(rgb(PANEL_2))))
+                    .child(if s == 1.0 { "1× (normal)".to_string() } else { speed_label(s) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ed) = this.editor.as_mut() {
+                            ed.set_speed(s);
+                            ed.speed_open = false;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let menu = menu.occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            if let Some(ed) = this.editor.as_mut() {
+                ed.speed_open = false;
+            }
+            cx.notify();
+        }));
+        let place = div().absolute().left_0();
+        let place = if up { place.bottom(px(44.)) } else { place.top(px(40.)) };
+        holder = holder.child(place.child(gpui::deferred(menu).with_priority(2)));
+    }
+    holder.into_any_element()
 }
 
 fn to_image(f: &Frame) -> Option<Arc<RenderImage>> {
@@ -919,6 +1089,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             }
             cx.notify();
         })))
+        .child(speed_control(ed, "speed", false, cx))
         .child(div().text_size(px(13.)).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
         .child(div().flex_1());
     // Trimming and cutting: only for your own clips, not ones you're watching.
@@ -1240,6 +1411,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     .child(master_slider(ed, cx))
                     .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
                     .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(ed.clip.display_title()))
+                    .child(speed_control(ed, "fs-speed", true, cx))
                     .child(muted("Esc to exit"))
                     .child(
                         icon_button("fs-exit", "minimize", 40.).on_click(cx.listener(|this, _, window, cx| {
@@ -1730,4 +1902,34 @@ fn events_lane(ed: &Editor, dur: f64, cx: &mut Context<AppView>) -> Option<gpui:
         lane = lane.child(div().absolute().top_0().left(gpui::relative((at / dur).clamp(0.0, 1.0) as f32)).ml(px(-11.)).child(pill));
     }
     Some(lane)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stretch_keeps_normal_speed_intact_and_moves_faster_at_2x() {
+        let sound: Vec<[f32; 2]> = (0..48_000).map(|i| [(i as f32 * 0.01).sin(), (i as f32 * 0.02).cos()]).collect();
+        let mut read = |i: usize| sound.get(i).copied().unwrap_or([0.0; 2]);
+        // 1×: once the first slice has faded in, the output is the sound itself.
+        let mut st = Stretch::new(1.0, 0.0);
+        let out: Vec<[f32; 2]> = (0..10_000).map(|_| st.next(&mut read)).collect();
+        for i in STRETCH_HOP..10_000 {
+            assert!((out[i][0] - sound[i][0]).abs() < 1e-4 && (out[i][1] - sound[i][1]).abs() < 1e-4, "sample {i}");
+        }
+        // 2×: playing 9600 samples (0.2 s) uses 0.4 s of the sound.
+        let mut st = Stretch::new(2.0, 0.0);
+        for _ in 0..9_600 {
+            st.next(&mut read);
+        }
+        assert!((st.pos - 19_200.0).abs() <= (2 * STRETCH_HOP) as f64, "pos {}", st.pos);
+    }
+
+    #[test]
+    fn speed_labels() {
+        assert_eq!(speed_label(1.0), "1×");
+        assert_eq!(speed_label(0.25), "0.25×");
+        assert_eq!(speed_label(1.5), "1.5×");
+    }
 }

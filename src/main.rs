@@ -302,6 +302,7 @@ fn main() {
         let mut lib = library::Library::load();
         lib.rescan(std::path::Path::new(settings::load().clips_dir()));
         let mine: Vec<library::Clip> = lib.clips.iter().filter(|c| c.source != "medal").cloned().collect();
+        println!("clips folder: {} ({} clips in the library)", settings::load().clips_dir(), lib.clips.len());
         println!("luma clips: {}", mine.len());
         match medal_local::add_clips(&mine) {
             Ok(n) => println!("added to medal: {n}"),

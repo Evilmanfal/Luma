@@ -281,7 +281,17 @@ pub fn add_clips(clips: &[Clip]) -> Result<usize> {
     for clip in mine {
         let p = clip.path.to_string_lossy().to_string();
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![p], |r| r.get(0))?;
+        let info = if clip.screenshot { None } else { crate::media::info(&clip.path).ok() };
+        let codec = info.as_ref().map(|i| medal_codec(&i.codec)).unwrap_or("h264");
         if exists {
+            // Rows from older Luma versions said every clip was H.264, so Medal
+            // tried to play AV1/HEVC clips as H.264 and couldn't: correct them.
+            if !clip.screenshot {
+                tx.execute(
+                    "UPDATE contents SET metadata = jsonb_set(metadata, '$.codecName', ?2) WHERE video_path = ?1 AND json_extract(metadata, '$.reelClip') = 1 AND json_extract(metadata, '$.codecName') IS NOT ?2",
+                    params![p, codec],
+                )?;
+            }
             continue;
         }
         let category = category_for(&tx, &clip.game).unwrap_or_else(|| IMPORTED_CATEGORY.to_string());
@@ -291,11 +301,17 @@ pub fn add_clips(clips: &[Clip]) -> Result<usize> {
             "title": title,
             "isImport": true,
             "reelClip": true,
-            "clipDuration": clip.duration,
+            // From the file when Luma's list doesn't have them (clips it found in the folder).
+            "clipDuration": if clip.duration > 0.0 { clip.duration } else { info.as_ref().map(|i| i.duration).unwrap_or(0.0) },
             "tags": [],
-            "width": clip.width,
-            "height": clip.height,
-            "codecName": "h264",
+            "width": if clip.width > 0 { clip.width } else { info.as_ref().map(|i| i.width).unwrap_or(0) },
+            "height": if clip.height > 0 { clip.height } else { info.as_ref().map(|i| i.height).unwrap_or(0) },
+            "codecName": codec,
+            "colorSpace": "yuv420p",
+            // One entry per audio track, like Medal's own imports.
+            "audioStreams": (1..=info.as_ref().map(|i| i.audio_tracks).unwrap_or(0))
+                .map(|i| serde_json::json!({ "index": i, "codecName": "aac", "sampleRate": 48000 }))
+                .collect::<Vec<_>>(),
             "contentSize": size,
             "isFavorited": clip.favorite,
         });
@@ -310,6 +326,15 @@ pub fn add_clips(clips: &[Clip]) -> Result<usize> {
     }
     tx.commit()?;
     Ok(added)
+}
+
+/// Medal's name for a video codec (ffprobe's): "h264", "hevc" or "av1".
+fn medal_codec(codec: &str) -> &'static str {
+    match codec {
+        "AV1" => "av1",
+        "HEVC" => "hevc",
+        _ => "h264",
+    }
 }
 
 /// Takes back every clip Luma added to Medal's library.
