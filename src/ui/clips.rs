@@ -87,6 +87,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // The big clip is always the newest; older clips open in the popout.
     let newest = shown.first().cloned();
     let open = this.popout.clone();
+    hero_autoplay(this, newest.as_ref(), window, cx);
 
     // Right-click menu, floating where the mouse was; clicking elsewhere closes it.
     let context_menu = this.context_menu.clone().and_then(|(path, at)| {
@@ -99,6 +100,22 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     });
 
+    // The big clip leaves room for the filters, a month heading and two rows
+    // of the grid below it, between 300 px (small windows) and 470 px.
+    let below = 20. + 36. + 20. + 34. + 2. * 112. + 14. + 28.;
+    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
+    this.hero_h = hero_h;
+
+    // The big clip and the "Recent" ones beside it aren't repeated in the grid
+    // (except while picking clips, where every clip has to be pickable).
+    let hero_path = newest.as_ref().map(|c| c.path.clone());
+    let recent = recent_clips(this, hero_path.as_deref());
+    let grid: Vec<Clip> = if this.select_mode {
+        shown.clone()
+    } else {
+        shown.iter().filter(|c| Some(&c.path) != hero_path.as_ref() && !recent.iter().any(|r| r.path == c.path)).cloned().collect()
+    };
+
     div()
         .flex()
         .flex_col()
@@ -110,13 +127,13 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             div()
                 .flex()
                 .gap(px(24.))
-                .h(px(470.))
+                .h(px(hero_h))
                 .flex_none()
                 .child(featured(this, newest.as_ref(), cx))
-                .child(tonight(this, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx)),
+                .child(tonight(this, recent, open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
-        .child(strip(this, &shown, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
+        .child(strip(this, &grid, shown.is_empty(), newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
         .children(context_menu)
         .into_any_element()
 }
@@ -346,7 +363,6 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
             .justify_end()
             .p(px(28.))
             .gap(px(8.))
-            .bg(linear_gradient(135., linear_color_stop(rgb(0x2b3a55), 0.0), linear_color_stop(rgb(0x8a4b3a), 1.0)))
             .child(div().text_size(px(40.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child("No clips yet"))
             .child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(hint))
             .into_any_element();
@@ -368,8 +384,11 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
         None => cover(c, 14., cx),
     };
+    // Playing by itself (muted) over the still picture, once its first frame is in.
+    let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
     base.id(SharedString::from(format!("featured-{key}")))
         .child(hero)
+        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
         .child(
@@ -439,17 +458,20 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         None => div().text_size(px(40.)).line_height(px(42.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(c.display_title()).into_any_element(),
     };
 
-    let mut tags = div().flex().gap(px(8.)).mb(px(10.)).child(
-        div()
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(px(6.))
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::BOLD)
-            .when(hot, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-            .when(!hot, |d| d.bg(rgba(0x00000080)))
-            .child(tag),
-    );
+    // The trigger tag only when it says something ("Kill", "Screenshot"…), not a plain "Clip".
+    let mut tags = div().flex().gap(px(8.)).mb(px(10.)).when(tag != "Clip", |d| {
+        d.child(
+            div()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .when(hot, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
+                .when(!hot, |d| d.bg(rgba(0x00000080)))
+                .child(tag),
+        )
+    });
     if !c.screenshot && c.duration > 0.0 {
         tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x00000080)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(duration(c.play_length())));
     }
@@ -747,18 +769,23 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
     cx.notify();
 }
 
-/// "Tonight": the latest few clips (today's, or the newest if none today).
-fn tonight(this: &mut AppView, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let now = crate::paths::unix_now();
-    let today: Vec<Clip> = this.library.clips.iter().filter(|c| now - c.created < 12 * 3600).take(4).cloned().collect();
-    let (heading, list) = if today.is_empty() { ("Recent", this.library.clips.iter().take(4).cloned().collect()) } else { ("Tonight", today) };
+/// The clips just before the big one (which isn't repeated here), as many as
+/// fit beside it: "Earlier today" when they're all from today, else "Recent".
+fn recent_clips(this: &AppView, hero: Option<&std::path::Path>) -> Vec<Clip> {
+    // Each row is 80 px (68 px picture, 12 px gap) under a ~30 px heading.
+    let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 4);
+    this.library.clips.iter().filter(|c| hero != Some(c.path.as_path())).take(fits).cloned().collect()
+}
+
+fn tonight(_this: &mut AppView, list: Vec<Clip>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+    let today = local_date(crate::paths::unix_now());
+    let heading = if !list.is_empty() && list.iter().all(|c| local_date(c.created) == today) { "Earlier today" } else { "Recent" };
     let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(section(heading));
     if list.is_empty() {
-        col = col.child(muted("Your newest clips show up here."));
+        col = col.child(muted("Your earlier clips show up here."));
     }
     for c in list {
         let is_sel = open == Some(c.path.as_path());
-        let is_hero = hero == Some(c.path.as_path());
         let path = c.path.clone();
         let path_r = c.path.clone();
         let (tag, _) = tag_of(&c);
@@ -796,7 +823,6 @@ fn tonight(this: &mut AppView, hero: Option<&std::path::Path>, open: Option<&std
                         .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
                 )
-                .when(is_hero, |d| d.child(accent_ring(10.)))
                 .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
@@ -827,7 +853,6 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .border_1()
         .when(this.filter_game.is_some() || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
         .when(this.filter_game.is_none() && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
-        .child(caps("GAMES").text_color(if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
         .child(label)
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
         .on_click(cx.listener(|this, _, window, cx| {
@@ -970,8 +995,12 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
 
 /// Every clip as a picture, six to a row, under a heading for the month it
 /// was clipped in (like Medal); click an older one to open it in the popout.
-fn strip(this: &mut AppView, shown: &[Clip], hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
+        // Every clip is already above (the big one and "Recent"): nothing to repeat.
+        if !none_match {
+            return div().into_any_element();
+        }
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
     }
@@ -1496,28 +1525,59 @@ fn hover_start(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
     if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
         return;
     }
+    // Replaces any other preview (dropping it stops its decoder).
+    this.hover_preview = Some(start_preview(path, 480, HOVER_DELAY, cx));
+}
+
+/// A muted, looping preview of a clip, decoded at most `max_w` wide, that
+/// starts after `delay` (unless it's dropped first).
+fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut Context<AppView>) -> HoverPreview {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let latest = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     if std::env::var_os("LUMA_PERF").is_some() {
         crate::paths::log(format!("perf preview: start {}", path.display()));
     }
-    // Replaces any other preview (dropping it stops its decoder).
-    this.hover_preview = Some(HoverPreview { path: path.clone(), latest: latest.clone(), seq: seq.clone(), shown_seq: 0, image: None, stop: stop.clone(), perf_n: 0, perf_t: std::time::Instant::now() });
+    let preview = HoverPreview { path: path.clone(), latest: latest.clone(), seq: seq.clone(), shown_seq: 0, image: None, stop: stop.clone(), perf_n: 0, perf_t: std::time::Instant::now() };
     cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(HOVER_DELAY).await;
+        cx.background_executor().timer(delay).await;
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         {
             let (path, latest, seq, stop) = (path.clone(), latest.clone(), seq.clone(), stop.clone());
-            std::thread::spawn(move || preview_decoder(path, latest, seq, stop));
+            std::thread::spawn(move || preview_decoder(path, max_w, latest, seq, stop));
         }
         // From here the page redraws with the monitor while the preview
         // plays (see show_preview_frame): one nudge starts that.
         let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
+    preview
+}
+
+/// The big clip plays by itself, muted and looping, while Luma's window is
+/// the focused one and nothing is open over the page; it stops otherwise.
+fn hero_autoplay(this: &mut AppView, hero: Option<&Clip>, window: &mut Window, cx: &mut Context<AppView>) {
+    let want = hero
+        .filter(|c| !c.screenshot && window.is_window_active() && this.popout.is_none() && this.rename.is_none())
+        .map(|c| c.path.clone());
+    if this.hero_preview.as_ref().map(|h| &h.path) == want.as_ref() {
+        return;
+    }
+    hero_stop(this, window);
+    if let Some(path) = want {
+        this.hero_preview = Some(start_preview(path, 1280, std::time::Duration::from_millis(250), cx));
+    }
+}
+
+/// Stops the big clip's preview and frees its picture.
+pub fn hero_stop(this: &mut AppView, window: &mut Window) {
+    if let Some(mut h) = this.hero_preview.take() {
+        if let Some(img) = h.image.take() {
+            let _ = window.drop_image(img);
+        }
+    }
 }
 
 /// The mouse left the tile: stop its preview and free its picture.
@@ -1535,7 +1595,15 @@ fn hover_stop(this: &mut AppView, window: &mut Window) {
 /// Turns the preview's newest decoded frame into the picture on screen, and
 /// keeps the page redrawing with the monitor while the preview plays.
 fn show_preview_frame(this: &mut AppView, window: &mut Window) {
-    let Some(h) = this.hover_preview.as_mut() else { return };
+    if let Some(h) = this.hover_preview.as_mut() {
+        advance_preview(h, window);
+    }
+    if let Some(h) = this.hero_preview.as_mut() {
+        advance_preview(h, window);
+    }
+}
+
+fn advance_preview(h: &mut HoverPreview, window: &mut Window) {
     if h.stop.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1565,12 +1633,13 @@ fn show_preview_frame(this: &mut AppView, window: &mut Window) {
 /// from the start, looping, until stopped. No sound.
 fn preview_decoder(
     path: PathBuf,
+    max_w: u32,
     latest: std::sync::Arc<parking_lot::Mutex<Option<crate::media::Frame>>>,
     seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
-    let Ok(reader) = crate::media::FrameReader::open_scaled(&path, 480) else { return };
+    let Ok(reader) = crate::media::FrameReader::open_scaled(&path, max_w) else { return };
     // Up to 60 pictures a second, like normal playback.
     let gap = 1.0 / 60.0;
     'replay: while !stop.load(Ordering::Relaxed) {
