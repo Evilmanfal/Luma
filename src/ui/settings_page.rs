@@ -635,6 +635,32 @@ fn add_custom_game(this: &mut AppView, exe: String, name: String, cx: &mut Conte
     this.notify(format!("Added {name}"), true, cx);
 }
 
+/// Saves new clips to `dir` from now on, and adds the clips already in it
+/// to the library. Clips in the old folder stay where they are.
+fn set_clips_dir(this: &mut AppView, dir: String, cx: &mut Context<AppView>) {
+    if dir.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+        this.notify("Can't use that folder", false, cx);
+        return;
+    }
+    this.clips_dir_input.update(cx, |input, cx| input.set_text(&dir, cx));
+    this.settings.storage.clips_dir = dir.clone();
+    this.library.rescan(std::path::Path::new(&dir));
+    this.library.save();
+    this.save_settings(cx);
+    this.notify("Clip folder changed", true, cx);
+}
+
+/// Opens Windows' folder picker and saves clips to the folder picked.
+fn pick_clips_dir(cx: &mut Context<AppView>) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use folder".into()) });
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let Some(dir) = paths.into_iter().next() else { return };
+        let _ = this.update(cx, |this, cx| set_clips_dir(this, dir.to_string_lossy().into_owned(), cx));
+    })
+    .detach();
+}
+
 /// Opens Windows' file picker for the game's .exe and adds it.
 fn pick_game_exe(cx: &mut Context<AppView>) {
     let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add game".into()) });
@@ -820,18 +846,13 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         } else {
                             field(this.clips_dir_input.clone()).flex_1().into_any_element()
                         })
-                        .when(!this.settings.app.streamer_mode, |d| d.child(button("dir-save", "Use").on_click(cx.listener(|this, _, _, cx| {
-                            let d = this.clips_dir_input.read(cx).text().trim().to_string();
-                            if d.is_empty() || std::fs::create_dir_all(&d).is_err() {
-                                this.notify("Can't use that folder", false, cx);
-                                return;
-                            }
-                            this.settings.storage.clips_dir = d.clone();
-                            this.library.rescan(std::path::Path::new(&d));
-                            this.library.save();
-                            this.save_settings(cx);
-                            this.notify("Clip folder changed", true, cx);
-                        }))))
+                        .when(!this.settings.app.streamer_mode, |d| {
+                            d.child(button("dir-save", "Use").on_click(cx.listener(|this, _, _, cx| {
+                                let d = this.clips_dir_input.read(cx).text().trim().to_string();
+                                set_clips_dir(this, d, cx);
+                            })))
+                        })
+                        .child(button("dir-browse", "Browse").on_click(cx.listener(|_, _, _, cx| pick_clips_dir(cx))))
                         .child(button("dir-open", "Open").on_click(cx.listener(|this, _, _, _| {
                             let _ = std::fs::create_dir_all(&this.settings.storage.clips_dir);
                             crate::win::shell_open(&this.settings.storage.clips_dir);
