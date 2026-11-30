@@ -852,7 +852,8 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                 set_clips_dir(this, d, cx);
                             })))
                         })
-                        .child(button("dir-browse", "Browse").on_click(cx.listener(|_, _, _, cx| pick_clips_dir(cx))))
+                        // Not in streamer mode: Windows' folder picker shows the path.
+                        .when(!this.settings.app.streamer_mode, |d| d.child(button("dir-browse", "Browse").on_click(cx.listener(|_, _, _, cx| pick_clips_dir(cx)))))
                         .child(button("dir-open", "Open").on_click(cx.listener(|this, _, _, _| {
                             let _ = std::fs::create_dir_all(&this.settings.storage.clips_dir);
                             crate::win::shell_open(&this.settings.storage.clips_dir);
