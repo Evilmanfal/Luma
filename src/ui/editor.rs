@@ -93,6 +93,10 @@ pub struct Editor {
     master_drag: bool,
     timeline: Rc<Cell<Option<Bounds<Pixels>>>>,
     scrubbing: bool,
+    /// A trim edge is being dragged on the timeline: true for the start, false for the end.
+    trim_drag: Option<bool>,
+    /// Earlier trims and cuts, newest last, for Ctrl+Z.
+    undo: Vec<(f64, f64, Vec<(f64, f64)>)>,
     /// It was playing when the drag started.
     resume_after_scrub: bool,
     pub export: Option<(ExportTask, PathBuf)>,
@@ -285,6 +289,8 @@ impl Editor {
             audio_stop: Arc::new(AtomicBool::new(true)),
             timeline: Rc::new(Cell::new(None)),
             scrubbing: false,
+            trim_drag: None,
+            undo: Vec::new(),
             resume_after_scrub: false,
             export: None,
             export_height: 0,
@@ -301,6 +307,39 @@ impl Editor {
 
     fn duration(&self) -> f64 {
         self.info.duration.max(0.1)
+    }
+
+    /// Remembers the trim and cuts before a change, for Ctrl+Z.
+    fn remember_trim(&mut self) {
+        let now = (self.start, self.end, self.cuts.clone());
+        if self.undo.last() != Some(&now) {
+            self.undo.push(now);
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
+        }
+    }
+
+    /// Goes back to the trim and cuts before the last change. False when there's nothing to undo.
+    fn undo_trim(&mut self) -> bool {
+        let Some((a, b, cuts)) = self.undo.pop() else { return false };
+        // An edge still being dragged would move the trim again on the next mouse move.
+        self.trim_drag = None;
+        self.start = a;
+        self.end = b;
+        self.cuts = cuts;
+        self.cut_mark = None;
+        true
+    }
+
+    fn start_here(&mut self) {
+        self.remember_trim();
+        self.start = self.position.min(self.end - 0.2).max(0.0);
+    }
+
+    fn end_here(&mut self) {
+        self.remember_trim();
+        self.end = self.position.max(self.start + 0.2).min(self.duration());
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -1168,6 +1207,65 @@ fn unique_output(src: &std::path::Path) -> PathBuf {
     dir.join(format!("{stem} (edit {}).mp4", crate::paths::unix_now()))
 }
 
+/// Moves the trim edge being dragged to `t` (kept at least 0.2 s from the
+/// other edge); the picture shows the frame at the edge.
+fn drag_trim_to(ed: &mut Editor, t: f64) {
+    let d = ed.duration();
+    let t = match ed.trim_drag {
+        Some(true) => {
+            ed.start = t.min(ed.end - 0.2).max(0.0);
+            ed.start
+        }
+        Some(false) => {
+            ed.end = t.max(ed.start + 0.2).min(d);
+            ed.end
+        }
+        None => return,
+    };
+    ed.scrub_to(t);
+}
+
+/// The mouse let go of the timeline: stop scrubbing, and save a dragged trim.
+fn end_timeline_drag(this: &mut AppView) {
+    let Some(ed) = this.editor.as_mut() else { return };
+    let trimmed = ed.trim_drag.take().is_some();
+    ed.end_scrub();
+    if trimmed {
+        // A press on the edge that didn't move it leaves nothing to undo.
+        if ed.undo.last() == Some(&(ed.start, ed.end, ed.cuts.clone())) {
+            ed.undo.pop();
+        }
+        save_trim(this);
+    }
+}
+
+/// The editor's keys (not while typing): Left/Right step a second (a frame
+/// with Shift), I/O trim the start/end to the playhead, Ctrl+Z undoes the
+/// last trim or cut. Returns true when the key was used.
+pub fn handle_key(this: &mut AppView, key: &str, ctrl: bool, shift: bool, cx: &mut Context<AppView>) -> bool {
+    let Some(ed) = this.editor.as_mut() else { return false };
+    let own = ed.watch.is_none();
+    match key {
+        "left" | "right" => {
+            let step = if shift { 1.0 / if ed.info.fps > 1.0 { ed.info.fps } else { 60.0 } } else { 1.0 };
+            let p = ed.position + if key == "left" { -step } else { step };
+            ed.seek(p);
+        }
+        "i" if own && !ctrl => ed.start_here(),
+        "o" if own && !ctrl => ed.end_here(),
+        "z" if own && ctrl => {
+            if !ed.undo_trim() {
+                return true;
+            }
+            this.notify("Undone", true, cx);
+        }
+        _ => return false,
+    }
+    save_trim(this);
+    cx.notify();
+    true
+}
+
 /// Saves the editor's trim and cuts with the clip, so it plays trimmed the
 /// next time it's opened. The file isn't changed.
 fn save_trim(this: &mut AppView) {
@@ -1294,6 +1392,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .h(px(46.))
         .rounded(px(6.))
         .bg(rgb(PANEL_2))
+        // Outlined, so the whole clip's length still shows where the trim dims it.
+        .border_1()
+        .border_color(rgb(BORDER_2))
         .cursor_pointer()
         .child(canvas(move |b, _, _| tl_bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
         // Outside the trim: dimmed.
@@ -1302,6 +1403,27 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         // Trim edges.
         .child(div().absolute().top_0().bottom_0().left(gpui::relative(pct(ed.start))).w(px(3.)).bg(rgb(ACCENT)))
         .child(div().absolute().top_0().bottom_0().left(gpui::relative(pct(ed.end))).ml(px(-3.)).w(px(3.)).bg(rgb(ACCENT)));
+    // A grip on each trim edge (your own clips only): drag it to trim.
+    if ed.watch.is_none() {
+        let grip = |id: &'static str, at: f32, ml: f32| {
+            div()
+                .id(id)
+                .absolute()
+                .top(px(11.))
+                .h(px(24.))
+                .w(px(10.))
+                .ml(px(ml))
+                .left(gpui::relative(at))
+                .rounded(px(3.))
+                .bg(rgb(ACCENT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .child(div().w(px(2.)).h(px(10.)).rounded(px(1.)).bg(rgba(0x0a0a0b99)))
+        };
+        timeline = timeline.child(grip("trim-start", pct(ed.start), -4.)).child(grip("trim-end", pct(ed.end), -6.));
+    }
     for (a, b) in &ed.cuts {
         timeline = timeline.child(
             div().absolute().top_0().bottom_0().left(gpui::relative(pct(*a))).w(gpui::relative(pct(*b) - pct(*a))).bg(rgba(0xe8605e55)).border_1().border_color(rgb(RED)),
@@ -1323,9 +1445,25 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.listener(|this, e: &MouseDownEvent, _, cx| {
                 if let Some(ed) = this.editor.as_mut() {
                     if let Some(b) = ed.timeline.get() {
-                        let f = ((e.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0) as f64;
+                        let w = f32::from(b.size.width).max(1.0);
+                        let x = f32::from(e.position.x - b.origin.x);
+                        let f = (x / w).clamp(0.0, 1.0) as f64;
                         let d = ed.duration();
+                        // A drag whose release was missed (let go outside the window) ends here.
+                        ed.trim_drag = None;
+                        // Pressed on (or within a few pixels of) a trim edge: drag that edge.
+                        if ed.watch.is_none() {
+                            let to_start = (x - (ed.start / d) as f32 * w).abs();
+                            let to_end = (x - (ed.end / d) as f32 * w).abs();
+                            if to_start.min(to_end) <= 8.0 {
+                                ed.remember_trim();
+                                ed.trim_drag = Some(to_start <= to_end);
+                            }
+                        }
                         ed.begin_scrub(f * d);
+                        if ed.trim_drag.is_some() {
+                            drag_trim_to(ed, f * d);
+                        }
                         cx.notify();
                     }
                 }
@@ -1337,29 +1475,29 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     if let Some(b) = ed.timeline.get() {
                         let f = ((e.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0) as f64;
                         let d = ed.duration();
-                        ed.scrub_to(f * d);
+                        if ed.trim_drag.is_some() {
+                            drag_trim_to(ed, f * d);
+                        } else {
+                            ed.scrub_to(f * d);
+                        }
                         cx.notify();
                     }
                 } else if ed.scrubbing {
-                    ed.end_scrub();
+                    end_timeline_drag(this);
                     cx.notify();
                 }
             }
         }))
         .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            if let Some(ed) = this.editor.as_mut() {
-                if ed.scrubbing {
-                    ed.end_scrub();
-                    cx.notify();
-                }
+            if this.editor.as_ref().is_some_and(|ed| ed.scrubbing) {
+                end_timeline_drag(this);
+                cx.notify();
             }
         }))
         .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            if let Some(ed) = this.editor.as_mut() {
-                if ed.scrubbing {
-                    ed.end_scrub();
-                    cx.notify();
-                }
+            if this.editor.as_ref().is_some_and(|ed| ed.scrubbing) {
+                end_timeline_drag(this);
+                cx.notify();
             }
         }));
 
@@ -1396,16 +1534,16 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         controls
     } else {
         controls
-        .child(button("set-start", "Start here").on_click(cx.listener(|this, _, _, cx| {
+        .child(button("set-start", "Start here").tooltip(|_, cx| cx.new(|_| Tip("Trim the start to the playhead · I (or drag the left edge)".into())).into()).on_click(cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
-                ed.start = ed.position.min(ed.end - 0.2).max(0.0);
+                ed.start_here();
             }
             save_trim(this);
             cx.notify();
         })))
-        .child(button("set-end", "End here").on_click(cx.listener(|this, _, _, cx| {
+        .child(button("set-end", "End here").tooltip(|_, cx| cx.new(|_| Tip("Trim the end to the playhead · O (or drag the right edge)".into())).into()).on_click(cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
-                ed.end = ed.position.max(ed.start + 0.2).min(ed.duration());
+                ed.end_here();
             }
             save_trim(this);
             cx.notify();
@@ -1417,6 +1555,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     Some(a) => {
                         let (a, b) = if a < ed.position { (a, ed.position) } else { (ed.position, a) };
                         if b - a > 0.05 {
+                            ed.remember_trim();
                             ed.cuts.push((a, b));
                         }
                     }
@@ -1425,14 +1564,22 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             save_trim(this);
             cx.notify();
         })))
-        .child(button("reset", "Reset").on_click(cx.listener(|this, _, _, cx| {
+        .child(button("reset", "Reset").tooltip(|_, cx| cx.new(|_| Tip("Play the whole clip again · Ctrl+Z undoes".into())).into()).on_click(cx.listener(|this, _, _, cx| {
+            let mut changed = false;
             if let Some(ed) = this.editor.as_mut() {
+                changed = ed.start > 0.0 || ed.end < ed.duration() || !ed.cuts.is_empty();
+                if changed {
+                    ed.remember_trim();
+                }
                 ed.start = 0.0;
                 ed.end = ed.duration();
                 ed.cuts.clear();
                 ed.cut_mark = None;
             }
             save_trim(this);
+            if changed {
+                this.notify("Trim and cuts reset · Ctrl+Z to undo", true, cx);
+            }
             cx.notify();
         })))
     };

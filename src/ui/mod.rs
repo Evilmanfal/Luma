@@ -116,6 +116,8 @@ pub struct AppView {
     game_monitor: Option<(u32, isize)>,
     /// An older clip shown in the popout over the Clips page.
     pub popout: Option<PathBuf>,
+    /// The big clip's height on the Clips page (it shrinks in small windows).
+    pub hero_h: f32,
     /// The "…" menu under the big clip is open.
     pub more_open: bool,
     /// A right-click menu: which clip, and where the mouse was.
@@ -128,6 +130,8 @@ pub struct AppView {
     pub confirm_bulk_delete: bool,
     /// The clip tile being hovered, playing a muted preview.
     pub hover_preview: Option<clips::HoverPreview>,
+    /// The big clip on the Clips page, playing muted while the window is focused.
+    pub hero_preview: Option<clips::HoverPreview>,
     /// A background check of the clips folder is running.
     folder_check_running: bool,
     /// When Medal's library was last read (its file's time).
@@ -324,6 +328,7 @@ impl AppView {
             window_capture_failed: None,
             game_monitor: None,
             popout: None,
+            hero_h: 470.,
             more_open: false,
             context_menu: None,
             confirm_delete: None,
@@ -332,6 +337,7 @@ impl AppView {
             confirm_bulk_delete: false,
             folder_check_running: false,
             hover_preview: None,
+            hero_preview: None,
             medal_db_seen: None,
             editor: None,
             medal: medal_page::MedalState::new(cx),
@@ -575,6 +581,7 @@ impl AppView {
             }
         }
         self.hover_preview = None;
+        self.hero_preview = None;
         medal_page::free_players(self);
         self.context_menu = None;
         self.more_open = false;
@@ -1477,9 +1484,12 @@ impl AppView {
                     .child(session_btn)
                     .child(
                         primary("save-now", "Save clip")
+                            // Dimmed while nothing is recording (it would only say so).
+                            .when(!rec, |d| d.opacity(0.45))
                             .tooltip({
                                 let k = self.settings.hotkeys.save_clip.label();
-                                move |_, cx| cx.new(|_| Tip(format!("Saves the last seconds · {k}"))).into()
+                                let tip = if rec { format!("Saves the last seconds · {k}") } else { format!("Not recording right now · {k} saves once recording starts") };
+                                move |_, cx| cx.new(|_| Tip(tip.clone())).into()
                             })
                             .on_click(cx.listener(|this, _, _, cx| this.save_clip("hotkey", this.clip_len(), cx))),
                     ),
@@ -1557,6 +1567,10 @@ impl Render for AppView {
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(body);
+        // The big clip only plays while the Clips page is showing.
+        if self.page != Page::Clips {
+            clips::hero_stop(self, window);
+        }
         // The Clips page gets a scroll slider and middle-mouse autoscroll.
         let page_body = if self.page == Page::Clips {
             let tracked = scroll_body.track_scroll(&self.scroll.handle);
@@ -1684,6 +1698,10 @@ impl Render for AppView {
                     "space" if !typing => {
                         editor::toggle_play(this);
                         cx.notify();
+                    }
+                    key if !typing && !renaming => {
+                        let m = &e.keystroke.modifiers;
+                        editor::handle_key(this, key, m.control, m.shift, cx);
                     }
                     _ => {}
                 }
