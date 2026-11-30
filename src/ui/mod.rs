@@ -10,6 +10,7 @@ mod medal_page;
 mod scroller;
 mod settings_page;
 pub mod theme;
+mod tray_menu;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -170,6 +171,11 @@ pub struct AppView {
     /// The clip open in the editor when Luma went to the tray, and its edits
     /// (it opens again with them when the window comes back).
     editor_resume: Option<EditorResume>,
+    /// When Luma started (unix seconds): the tray popover lists clips saved since.
+    pub session_start: i64,
+    /// The tray popover, while it's open, and when it last closed.
+    tray_menu: Option<gpui::WindowHandle<tray_menu::TrayMenu>>,
+    tray_menu_closed: Option<Instant>,
 }
 
 /// An editor closed to free its player while Luma is in the tray.
@@ -366,6 +372,9 @@ impl AppView {
             reopening: false,
             last_bounds: None,
             editor_resume: None,
+            session_start: crate::paths::unix_now(),
+            tray_menu: None,
+            tray_menu_closed: None,
         };
         this.setup_tray(cx);
         // Updates: one may already be downloaded; otherwise look right away
@@ -462,10 +471,7 @@ impl AppView {
                 while let Ok(ev) = rx.recv().await {
                     let r = this.update(cx, |this, cx| match ev {
                         TrayEvent::Open => this.show_window(cx),
-                        TrayEvent::Quit => {
-                            this.recorder.stop();
-                            cx.quit();
-                        }
+                        TrayEvent::Popover => this.toggle_tray_menu(cx),
                         TrayEvent::Readd => {
                             if let Some(t) = &this.tray {
                                 t.add();
@@ -479,6 +485,25 @@ impl AppView {
             })
             .detach();
         }
+    }
+
+    /// Opens the tray popover, or closes it if it's open. A click on the icon
+    /// while it's open closes it first (it loses focus), so a click that comes
+    /// just after it closed doesn't open it again.
+    fn toggle_tray_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.tray_menu.take() {
+            self.tray_menu_closed = Some(Instant::now());
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+            return;
+        }
+        if self.tray_menu_closed.map(|t| t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
+            return;
+        }
+        let me = cx.entity();
+        gpui::App::defer(cx, move |cx| {
+            let h = tray_menu::open(me.clone(), cx);
+            me.update(cx, |this, _| this.tray_menu = h);
+        });
     }
 
     /// Looks for a newer Luma on GitHub and downloads it (it installs on
@@ -897,7 +922,6 @@ impl AppView {
                 keep_secs: keep,
             });
             if !was && self.recorder.is_recording() {
-                self.overlay.send(overlay::Command::Recording(true));
                 if self.settings.overlay.show_recording_start && game_allowed {
                     self.overlay.toast("Luma is recording", format!("{} to save a clip", self.settings.hotkeys.save_clip.label()));
                 }
@@ -905,7 +929,6 @@ impl AppView {
         } else if self.recorder.is_recording() && !(want && source.is_none() && self.recorder.session_running().is_some()) {
             // Not wanted, or the game's window went away (a new one is picked up next time).
             self.recorder.stop();
-            self.overlay.send(overlay::Command::Recording(false));
         }
 
         if let Some(plan) = self.autoclip.poll(&self.settings.autoclip) {
@@ -1015,7 +1038,12 @@ impl AppView {
                 // Keeps recording for the auto-clip "seconds after" so the clip includes what happens next.
                 if self.recorder.is_recording() {
                     self.play(Alert::Bookmark);
-                    self.overlay.toast("Bookmarked", format!("Saving in {}s", self.settings.autoclip.after_secs));
+                    // Where in the recording: the full recording's time, or the replay buffer's.
+                    let at = self.recorder.session_running().or_else(|| self.recorder.state().started_at.map(|t| t.elapsed()));
+                    self.overlay.pill(match at {
+                        Some(d) => format!("Bookmarked {}", hms(d.as_secs())),
+                        None => "Bookmarked".into(),
+                    });
                     let req = self.request("bookmark", self.clip_len(), self.settings.autoclip.after_secs);
                     self.recorder.save_clip(self.clips_dir(), req);
                 }
@@ -1049,7 +1077,6 @@ impl AppView {
                     self.manual = false;
                     self.recorder.stop();
                     self.overlay.toast("Recording paused", "Press the hotkey again to resume");
-                    self.overlay.send(overlay::Command::Recording(false));
                 } else {
                     self.paused = false;
                     self.manual = true;
@@ -1098,12 +1125,28 @@ impl AppView {
                 self.library.add(clip);
                 let auto = !matches!(request.trigger.as_str(), "hotkey" | "bookmark" | "session" | "voice" | "test");
                 let what = match request.trigger.as_str() {
-                    "hotkey" | "voice" => "Clip saved".to_string(),
-                    "bookmark" => "Bookmark saved".to_string(),
-                    "session" => "Full recording saved".to_string(),
-                    _ => format!("Auto-clip: {}", request.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ")),
+                    "bookmark" => "Bookmark saved",
+                    "session" => "Full recording saved",
+                    _ => "Clip saved",
                 };
-                self.overlay.toast(what.clone(), format!("{} · {}", if request.game.is_empty() { "Desktop" } else { &request.game }, duration(secs)));
+                let game = if request.game.is_empty() { "Desktop".to_string() } else { request.game.clone() };
+                let detail = if auto {
+                    format!("{} · auto-clip", request.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", "))
+                } else if !request.title.is_empty() {
+                    request.title.clone()
+                } else {
+                    game
+                };
+                let id = self.overlay.clip(what, detail, duration(secs));
+                // The notice shows a placeholder until the thumbnail is made.
+                let overlay = self.overlay.clone();
+                let thumb_of = path.clone();
+                std::thread::spawn(move || {
+                    crate::capture::mf::init_thread();
+                    if let Ok(t) = crate::media::thumbnail(&thumb_of, false) {
+                        overlay.thumb(id, t);
+                    }
+                });
                 self.play(match request.trigger.as_str() {
                     "bookmark" => Alert::ClipSaved,
                     "session" => Alert::SessionStop,

@@ -49,8 +49,9 @@ library and Medal sign-in over by itself.
   sliders, rename the clip in place, jump to highlights (kills, multi-kills,
   deaths) on the timeline, save a frame as a screenshot, and export at the
   original size, 1080p or 720p.
-- **Overlay:** a "Clip saved" notice appears in a click-through window that
-  never takes focus. You can also turn on an in-game DirectX 11 overlay
+- **Overlay:** a "Clip saved" notice (thumbnail, length, what was saved)
+  appears in a click-through window that never takes focus. Bookmarks show
+  a small "Bookmarked" pill with the time in the recording. You can also turn on an in-game DirectX 11 overlay
   (`luma_hook.dll`, built into luma.exe and written to Luma's data folder
   when needed). It's only loaded into games you tick, never into games with
   anti-cheat, and never while an anti-cheat process is running.
@@ -71,7 +72,8 @@ library and Medal sign-in over by itself.
   mixed tracks), sound alerts, per-game settings, storage limit and file
   names, upload privacy, voice clipping ("Luma clip that", offline), and
   Windows options. Medal's Premium, Cloud, quests and ads are left out.
-- **Background:** a tray icon, close-to-tray, start with Windows, a single
+- **Background:** a tray icon with a popover (what's recording, Save clip,
+  Pause buffer, this session's clips, Open Luma, Quit), close-to-tray, start with Windows, a single
   instance only, and a log at `%LOCALAPPDATA%\Luma\luma.log`.
 
 ## Building
