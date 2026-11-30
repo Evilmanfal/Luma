@@ -177,6 +177,8 @@ impl AppView {
         library.rescan(std::path::Path::new(settings.clips_dir()));
         library.save();
 
+        // Open the speakers now, so the first Play has sound at once.
+        editor::warm_output();
         let (recorder, rec_rx) = Recorder::new(&settings.audio);
         let (hotkeys, key_rx) = HotkeyWatcher::start(settings.hotkeys.clone());
         let overlay = Overlay::start(settings.overlay.window_overlay, overlay::corner_index(&settings.overlay.corner));

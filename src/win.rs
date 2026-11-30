@@ -302,8 +302,11 @@ unsafe fn set_clipboard(format: u32, h: *mut core::ffi::c_void) -> bool {
 /// Short system sound when a clip is saved.
 pub fn beep_saved() {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
-    let alias = wide("SystemAsterisk");
-    unsafe {
-        PlaySoundW(alias.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
-    }
+    // Off the window's thread: a slow sound device can take seconds to open.
+    std::thread::spawn(|| {
+        let alias = wide("SystemAsterisk");
+        unsafe {
+            PlaySoundW(alias.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+        }
+    });
 }

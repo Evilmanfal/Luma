@@ -133,12 +133,40 @@ pub fn play(alert: Alert, s: &SoundAlerts) {
     } else {
         synth(alert.notes(), volume)
     };
-    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_PURGE};
-    let Ok(mut playing) = PLAYING.lock() else { return };
-    unsafe {
-        // Stop the previous sound before its memory is replaced.
-        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), SND_PURGE);
-        *playing = bytes;
-        PlaySoundW(playing.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-    }
+    // Windows can take seconds to open a slow sound device (some headsets and
+    // audio "enhancement" drivers), even for an async sound: that wait used to
+    // freeze the whole window when a recording started or stopped.
+    let _ = player().send(bytes);
+}
+
+/// The thread that plays the alerts, one after another.
+fn player() -> &'static std::sync::mpsc::Sender<Vec<u8>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("alert sounds".into())
+            .spawn(move || {
+                use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_PURGE};
+                while let Ok(mut bytes) = rx.recv() {
+                    // Only the newest of several waiting.
+                    while let Ok(b) = rx.try_recv() {
+                        bytes = b;
+                    }
+                    let Ok(mut playing) = PLAYING.lock() else { return };
+                    let t = std::time::Instant::now();
+                    unsafe {
+                        // Stop the previous sound before its memory is replaced.
+                        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), SND_PURGE);
+                        *playing = bytes;
+                        PlaySoundW(playing.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                    }
+                    if t.elapsed().as_millis() > 300 {
+                        crate::paths::log(format!("alert sound: the sound device took {} ms to open", t.elapsed().as_millis()));
+                    }
+                }
+            })
+            .ok();
+        tx
+    })
 }

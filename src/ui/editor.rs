@@ -592,11 +592,113 @@ fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Fram
     }
 }
 
+/// The speakers, opened and ready to play 48 kHz stereo float.
+pub struct Output {
+    client: windows::Win32::Media::Audio::IAudioClient,
+    render: windows::Win32::Media::Audio::IAudioRenderClient,
+    size: u32,
+    /// Which device (the default one when it was opened).
+    device: String,
+}
+// The audio client is free-threaded (opened in the multithreaded apartment).
+unsafe impl Send for Output {}
+
+/// Speakers opened earlier and not in use. Some PCs take many seconds to open
+/// the sound device (headsets, audio "enhancement" drivers); opening it on
+/// every Play made the sound start that long after the picture. It's opened
+/// once (when Luma starts) and handed from one play to the next.
+static SPARE_OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+
+/// The default sound device's id.
+unsafe fn default_output_id() -> anyhow::Result<(windows::Win32::Media::Audio::IMMDevice, String)> {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let id = dev.GetId()?;
+    let s = id.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(id.0 as *const _));
+    Ok((dev, s))
+}
+
+unsafe fn open_output(dev: &windows::Win32::Media::Audio::IMMDevice, device: String) -> anyhow::Result<Output> {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    let t = Instant::now();
+    // Testing: act like a PC whose sound device is slow to open.
+    if let Some(ms) = std::env::var("LUMA_TEST_OUTPUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let fmt = WAVEFORMATEX {
+        wFormatTag: 3, // IEEE float
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &fmt, None)?;
+    let render: IAudioRenderClient = client.GetService()?;
+    let size = client.GetBufferSize()?;
+    if t.elapsed().as_millis() > 300 {
+        crate::paths::log(format!("player: the sound device took {} ms to open", t.elapsed().as_millis()));
+    }
+    Ok(Output { client, render, size, device })
+}
+
+/// The speakers for a play: the ones opened earlier if the default device is
+/// still the same, else freshly opened (slow on some PCs).
+unsafe fn take_output() -> anyhow::Result<Output> {
+    let (dev, id) = default_output_id()?;
+    let spare = SPARE_OUTPUT.lock().take();
+    if let Some(o) = spare {
+        if o.device == id {
+            return Ok(o);
+        }
+    }
+    open_output(&dev, id)
+}
+
+/// A play is done with the speakers: keep them open for the next one.
+unsafe fn give_back(out: Output) {
+    let _ = out.client.Stop();
+    if out.client.Reset().is_ok() {
+        let mut spare = SPARE_OUTPUT.lock();
+        if spare.is_none() {
+            *spare = Some(out);
+        }
+    }
+}
+
+/// Opens the speakers in the background (when Luma starts, and again when the
+/// default device changes), so the first Play has sound at once.
+pub fn warm_output() {
+    std::thread::spawn(|| unsafe {
+        crate::capture::mf::init_thread();
+        let mut last = String::new();
+        loop {
+            if let Ok((dev, id)) = default_output_id() {
+                // A new default device (or the first look): have it open and waiting.
+                if id != last {
+                    let ready = SPARE_OUTPUT.lock().as_ref().map(|o| o.device == id).unwrap_or(false);
+                    if !ready {
+                        if let Ok(o) = open_output(&dev, id.clone()) {
+                            *SPARE_OUTPUT.lock() = Some(o);
+                        }
+                    }
+                    last = id;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
 /// Plays the clip's audio (all tracks mixed with their volumes) from `from` seconds.
 /// `started`: when playback began, so audio that finishes loading late joins in sync.
 fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, speed: f64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
-    use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     crate::capture::mf::init_thread();
     // Wait for the audio to be read (long clips with several tracks take a few seconds).
     while audio.lock().is_none() {
@@ -610,21 +712,8 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
         return Ok(());
     }
     unsafe {
-        let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let fmt = WAVEFORMATEX {
-            wFormatTag: 3, // IEEE float
-            nChannels: 2,
-            nSamplesPerSec: 48_000,
-            nAvgBytesPerSec: 48_000 * 8,
-            nBlockAlign: 8,
-            wBitsPerSample: 32,
-            cbSize: 0,
-        };
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &fmt, None)?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let size = client.GetBufferSize()?;
+        let out = take_output()?;
+        let (client, render, size) = (&out.client, &out.render, out.size);
         // Start where the picture is now, not where it was when Play was pressed.
         let mut pos = ((from + started.elapsed().as_secs_f64() * speed) * 48_000.0) as usize;
         let len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
@@ -670,7 +759,7 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
             render.ReleaseBuffer(free, 0)?;
             pos += free as usize;
         }
-        let _ = client.Stop();
+        give_back(out);
     }
     Ok(())
 }
@@ -785,8 +874,6 @@ fn audio_feed(path: PathBuf, rx: mpsc::Receiver<FeedCmd>, track: Arc<Mutex<Vec<u
 
 fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>, vol: Arc<Mutex<Vec<f32>>>, from: f64, started: Instant, speed: f64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use std::collections::VecDeque;
-    use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     const RATE: f64 = 48_000.0;
     // The clip's feed (already open, the first seconds already decoded) sends the sound from `from`.
     let (tx, rx) = mpsc::sync_channel::<(f64, Vec<f32>)>(64);
@@ -800,13 +887,8 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
     // counted from the front of the queue).
     let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, 0.0));
     unsafe {
-        let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: 48_000, nAvgBytesPerSec: 48_000 * 8, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &fmt, None)?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let size = client.GetBufferSize()?;
+        let out = take_output()?;
+        let (client, render, size) = (&out.client, &out.render, out.size);
         // Frames waiting to be played (each track's left and right side by
         // side, `w` numbers a frame), and the time of the first one.
         let mut queue: VecDeque<f32> = VecDeque::new();
@@ -900,7 +982,7 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
             }
             render.ReleaseBuffer(free, 0)?;
         }
-        let _ = client.Stop();
+        give_back(out);
     }
     Ok(())
 }
@@ -2344,5 +2426,31 @@ mod tests {
         assert_eq!(speed_label(1.0), "1×");
         assert_eq!(speed_label(0.25), "0.25×");
         assert_eq!(speed_label(1.5), "1.5×");
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    /// With a sound device that takes 3 s to open, a Play after Luma has
+    /// started gets the speakers at once, and keeps them for the next Play.
+    #[test]
+    fn slow_device_opened_ahead() {
+        std::env::set_var("LUMA_TEST_OUTPUT_DELAY_MS", "3000");
+        warm_output();
+        std::thread::sleep(Duration::from_millis(3800));
+        unsafe {
+            crate::capture::mf::init_thread();
+            for _ in 0..3 {
+                let t = Instant::now();
+                let out = take_output().expect("speakers");
+                let ms = t.elapsed().as_millis();
+                assert!(ms < 500, "took {ms} ms");
+                out.client.Start().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                give_back(out);
+            }
+        }
     }
 }
