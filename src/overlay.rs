@@ -9,7 +9,7 @@
 //!
 //! A notice is one of three styles: a clip card (thumbnail, length, title,
 //! detail), a plain card (title and detail), or a small pill ("Bookmarked").
-//! Cards have a bar under them that empties until the notice goes away.
+//! Cards have a bar inside them, under the text, that empties until the notice goes away.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -398,8 +398,8 @@ fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
     }
     let clip = matches!(n.style, Style::Clip { .. });
     let w = u(320.0);
-    let card_h = if clip { u(78.0) } else if n.detail.is_empty() { u(44.0) } else { u(64.0) };
-    let (pw, ph) = (w.ceil() as u32, (card_h + u(9.0)).ceil() as u32);
+    let card_h = if clip { u(78.0) } else if n.detail.is_empty() { u(50.0) } else { u(70.0) };
+    let (pw, ph) = (w.ceil() as u32, card_h.ceil() as u32);
     let mut pic = Picture::new(pw, ph);
     pic.rrect(0.0, 0.0, w, card_h, u(14.0), INK, 0.88);
     pic.ring(0.0, 0.0, w, card_h, u(14.0), s.max(1.0), TEXT, 0.08);
@@ -424,7 +424,9 @@ fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
         text.draw(&mut pic, &n.title, x, u(12.0), w - x - u(12.0), u(20.0), u(14.0), Face::ExtraBold, TEXT);
     }
     text.draw(&mut pic, &n.detail, x, u(36.0), w - x - u(12.0), u(18.0), u(12.0), Face::Regular, SOFT);
-    Drawn { pic, bar: Some((0.0, card_h + u(6.0), w, u(3.0))) }
+    // The timer bar sits inside the card, under the title and detail.
+    let bar_y = if clip { u(62.0) } else if n.detail.is_empty() { u(38.0) } else { u(60.0) };
+    Drawn { pic, bar: Some((x, bar_y, w - x - u(12.0), u(3.0))) }
 }
 
 /// One frame: the drawn notice, its bar `left` (1 = full) and faded to `alpha`.
