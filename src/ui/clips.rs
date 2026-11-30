@@ -113,10 +113,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .h(px(470.))
                 .flex_none()
                 .child(featured(this, newest.as_ref(), cx))
-                .child(tonight(this, open.as_deref(), cx)),
+                .child(tonight(this, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
-        .child(strip(this, &shown, open.as_deref(), cx))
+        .child(strip(this, &shown, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
         .children(context_menu)
         .into_any_element()
 }
@@ -392,8 +392,16 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
             ),
         )
         .child(bottom)
+        // The same ring marks this clip in the Tonight list and the grid.
+        .child(accent_ring(14.))
         .children(more_menu)
         .into_any_element()
+}
+
+/// The orange ring around the clip shown big at the top, and around the
+/// same clip in the lists.
+fn accent_ring(radius: f32) -> Div {
+    div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(radius)).border_2().border_color(rgb(ACCENT))
 }
 
 /// A clip's tags, title (or rename box), details and upload error, and its
@@ -740,7 +748,7 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 }
 
 /// "Tonight": the latest few clips (today's, or the newest if none today).
-fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+fn tonight(this: &mut AppView, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     let now = crate::paths::unix_now();
     let today: Vec<Clip> = this.library.clips.iter().filter(|c| now - c.created < 12 * 3600).take(4).cloned().collect();
     let (heading, list) = if today.is_empty() { ("Recent", this.library.clips.iter().take(4).cloned().collect()) } else { ("Tonight", today) };
@@ -750,6 +758,7 @@ fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<
     }
     for c in list {
         let is_sel = open == Some(c.path.as_path());
+        let is_hero = hero == Some(c.path.as_path());
         let path = c.path.clone();
         let path_r = c.path.clone();
         let (tag, _) = tag_of(&c);
@@ -757,6 +766,7 @@ fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<
         col = col.child(
             div()
                 .id(SharedString::from(format!("tn-{key}")))
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -786,6 +796,7 @@ fn tonight(this: &mut AppView, open: Option<&std::path::Path>, cx: &mut Context<
                         .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
                 )
+                .when(is_hero, |d| d.child(accent_ring(10.)))
                 .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
@@ -959,7 +970,7 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
 
 /// Every clip as a picture, six to a row, under a heading for the month it
 /// was clipped in (like Medal); click an older one to open it in the popout.
-fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+fn strip(this: &mut AppView, shown: &[Clip], hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
@@ -1032,7 +1043,7 @@ fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx:
         let selecting = this.select_mode;
         for c in row {
             let picked = selecting && this.picked.contains(&c.path);
-            let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) };
+            let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) || hero == Some(c.path.as_path()) };
             let path = c.path.clone();
             let path_r = c.path.clone();
             let id = SharedString::from(format!("st-{}", c.path.display()));
@@ -1063,7 +1074,7 @@ fn strip(this: &mut AppView, shown: &[Clip], open: Option<&std::path::Path>, cx:
                             .rounded_b(px(10.))
                             .bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.0), linear_color_stop(rgba(0x000000c0), 1.0))),
                     )
-                    .when(is_sel, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).border_2().border_color(rgb(ACCENT))))
+                    .when(is_sel, |d| d.child(accent_ring(10.)))
                     // Title on the left, the date it was clipped on the right.
                     .child(
                         div()
