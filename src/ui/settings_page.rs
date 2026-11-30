@@ -777,7 +777,9 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             cx,
             |t, v| t.settings.overlay.corner = ["top-left", "top-right", "bottom-left", "bottom-right"][v as usize].into(),
         )))
-        .child(div().pt(px(6.)).child(button("ov-test", "Show a test notice").on_click(cx.listener(|this, _, _, _| this.overlay.toast("Clip saved", "This is how notices look")))));
+        .child(div().pt(px(6.)).child(button("ov-test", "Show a test notice").on_click(cx.listener(|this, _, _, _| {
+            this.overlay.clip("Clip saved", "This is how notices look", "0:30");
+        }))));
     let mut inj = group("In-game overlay").child(switch(
         "ov-inject",
         "Draw inside the game (DirectX 11)",

@@ -1,4 +1,4 @@
-//! In-game notices ("Clip saved", recording dot), shown two ways:
+//! In-game notices ("Clip saved", "Bookmarked"), shown two ways:
 //!
 //! 1. A click-through, never-focused, topmost layered window drawn with GDI
 //!    (works over borderless games, safe with every anti-cheat).
@@ -6,7 +6,13 @@
 //!    Present hook). Luma only injects it into games on the user's allow list
 //!    that have no anti-cheat, and never while an anti-cheat process runs.
 //!    Both read the same picture, which Luma writes to shared memory.
+//!
+//! A notice is one of three styles: a clip card (thumbnail, length, title,
+//! detail), a plain card (title and detail), or a small pill ("Bookmarked").
+//! Cards have a bar under them that empties until the notice goes away.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -34,9 +40,29 @@ pub struct SharedHeader {
     pub corner: u32,
 }
 
+#[derive(Clone, PartialEq)]
+pub enum Style {
+    /// Title and detail.
+    Plain,
+    /// A saved clip: thumbnail with its length, then title and detail.
+    Clip { length: String },
+    /// One short line with a bookmark mark.
+    Pill,
+}
+
+#[derive(Clone)]
+pub struct Notice {
+    pub id: u64,
+    pub title: String,
+    pub detail: String,
+    pub style: Style,
+    pub ms: u64,
+}
+
 pub enum Command {
-    Toast { title: String, detail: String, ms: u64 },
-    Recording(bool),
+    Show(Notice),
+    /// The thumbnail for the clip notice with this id is ready.
+    Thumb(u64, PathBuf),
     Corner(u32),
     WindowEnabled(bool),
     Quit,
@@ -56,6 +82,8 @@ pub fn corner_index(name: &str) -> u32 {
     }
 }
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 impl Overlay {
     pub fn start(window_enabled: bool, corner: u32) -> Overlay {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -67,117 +95,353 @@ impl Overlay {
         let _ = self.tx.send(c);
     }
 
+    fn show(&self, title: String, detail: String, style: Style, ms: u64) -> u64 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        self.send(Command::Show(Notice { id, title, detail, style, ms }));
+        id
+    }
+
     pub fn toast(&self, title: impl Into<String>, detail: impl Into<String>) {
-        self.send(Command::Toast { title: title.into(), detail: detail.into(), ms: 2600 });
+        self.show(title.into(), detail.into(), Style::Plain, 3000);
+    }
+
+    /// A saved clip. Returns the notice's id, for `thumb`.
+    pub fn clip(&self, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) -> u64 {
+        self.show(title.into(), detail.into(), Style::Clip { length: length.into() }, 4000)
+    }
+
+    pub fn thumb(&self, id: u64, path: PathBuf) {
+        self.send(Command::Thumb(id, path));
+    }
+
+    pub fn pill(&self, text: impl Into<String>) {
+        self.show(text.into(), String::new(), Style::Pill, 2000);
     }
 }
 
+// ---------------- drawing ----------------
+
+const TEXT: u32 = 0xf4f1ec;
+const SOFT: u32 = 0xcfcac3;
+const ACCENT: u32 = 0xff5a3c;
+const GOLD: u32 = 0xf2c14e;
+const INK: u32 = 0x0a0a0b;
+const THUMB_BG: u32 = 0x16222f;
+
 /// A premultiplied BGRA picture.
+#[derive(Clone)]
 struct Picture {
     w: u32,
     h: u32,
     px: Vec<u8>,
 }
 
-/// Draws a notice: dark rounded card, accent bar, title + detail.
-fn render(title: &str, detail: &str, recording: bool) -> Picture {
-    let (w, h) = (340u32, if detail.is_empty() { 46u32 } else { 64u32 });
-    let mut px = vec![0u8; (w * h * 4) as usize];
-    // Card background with rounded corners (radius 10), ~85% opaque.
-    let r = 10i32;
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let cx = x.clamp(r, w as i32 - 1 - r);
-            let cy = y.clamp(r, h as i32 - 1 - r);
-            let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
-            let cover = (r as f32 + 0.5 - d).clamp(0.0, 1.0);
-            let a = 0.86 * cover;
-            // Accent bar in Luma's orange (theme ACCENT 0xff5a3c).
-            let (cr, cg, cb) = if x < 4 { (0xffu8, 0x5au8, 0x3cu8) } else { (0x1cu8, 0x1cu8, 0x22u8) };
-            let i = ((y as u32 * w + x as u32) * 4) as usize;
-            px[i] = (cb as f32 * a) as u8;
-            px[i + 1] = (cg as f32 * a) as u8;
-            px[i + 2] = (cr as f32 * a) as u8;
-            px[i + 3] = (255.0 * a) as u8;
+/// Coverage (0..1) of pixel (px, py) by a rounded rectangle.
+fn rrect_cov(px: u32, py: u32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let cx = sx.clamp(x + r, x + w - r);
+    let cy = sy.clamp(y + r, y + h - r);
+    let d = ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt();
+    (r - d + 0.5).clamp(0.0, 1.0)
+}
+
+/// Even-odd point-in-polygon test.
+fn inside(pts: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let mut c = false;
+    let mut j = pts.len() - 1;
+    for i in 0..pts.len() {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            c = !c;
+        }
+        j = i;
+    }
+    c
+}
+
+impl Picture {
+    fn new(w: u32, h: u32) -> Picture {
+        Picture { w, h, px: vec![0; (w * h * 4) as usize] }
+    }
+
+    /// Paints `rgb` at opacity `a` over one pixel.
+    fn blend(&mut self, x: u32, y: u32, rgb: u32, a: f32) {
+        if a <= 0.0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let a = a.min(1.0);
+        let j = ((y * self.w + x) * 4) as usize;
+        let c = [(rgb & 0xff) as f32, ((rgb >> 8) & 0xff) as f32, ((rgb >> 16) & 0xff) as f32, 255.0];
+        for k in 0..4 {
+            self.px[j + k] = (c[k] * a + self.px[j + k] as f32 * (1.0 - a)).round() as u8;
         }
     }
-    // Text: rendered white-on-black with GDI, then used as coverage.
-    let mask = text_mask(w, h, title, detail, recording);
-    for i in 0..(w * h) as usize {
-        let cov = mask[i] as f32 / 255.0;
-        if cov <= 0.0 {
-            continue;
+
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: f32) {
+        let (x0, y0) = (x.floor().max(0.0) as u32, y.floor().max(0.0) as u32);
+        let (x1, y1) = (((x + w).ceil() as u32).min(self.w), ((y + h).ceil() as u32).min(self.h));
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let c = rrect_cov(px, py, x, y, w, h, r);
+                self.blend(px, py, rgb, a * c);
+            }
         }
-        let j = i * 4;
-        let (tr, tg, tb) = (0xe9 as f32, 0xea as f32, 0xee as f32);
-        let a_bg = px[j + 3] as f32 / 255.0;
-        let a = cov + a_bg * (1.0 - cov);
-        px[j] = (tb * cov + px[j] as f32 * (1.0 - cov)) as u8;
-        px[j + 1] = (tg * cov + px[j + 1] as f32 * (1.0 - cov)) as u8;
-        px[j + 2] = (tr * cov + px[j + 2] as f32 * (1.0 - cov)) as u8;
-        px[j + 3] = (a * 255.0) as u8;
     }
-    if recording {
-        // Red dot at the right.
-        let (dx, dy, rad) = (w as f32 - 20.0, 23.0f32, 5.0f32);
-        for y in 0..h {
-            for x in 0..w {
-                let d = ((x as f32 - dx).powi(2) + (y as f32 - dy).powi(2)).sqrt();
-                let c = (rad + 0.5 - d).clamp(0.0, 1.0);
-                if c > 0.0 {
-                    let j = ((y * w + x) * 4) as usize;
-                    px[j] = (0x5e as f32 * c + px[j] as f32 * (1.0 - c)) as u8;
-                    px[j + 1] = (0x60 as f32 * c + px[j + 1] as f32 * (1.0 - c)) as u8;
-                    px[j + 2] = (0xe8 as f32 * c + px[j + 2] as f32 * (1.0 - c)) as u8;
-                    px[j + 3] = (255.0 * c + px[j + 3] as f32 * (1.0 - c)) as u8;
+
+    /// A rounded rectangle's outline, `t` thick, inside its edge.
+    fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, rgb: u32, a: f32) {
+        for py in 0..self.h {
+            for px in 0..self.w {
+                let c = rrect_cov(px, py, x, y, w, h, r) - rrect_cov(px, py, x + t, y + t, w - 2.0 * t, h - 2.0 * t, (r - t).max(0.0));
+                self.blend(px, py, rgb, a * c.max(0.0));
+            }
+        }
+    }
+
+    /// A filled polygon (in a 24-unit icon box at `x`, `y`, `size` wide), 4×4 samples per pixel.
+    fn icon(&mut self, pts: &[(f32, f32)], x: f32, y: f32, size: f32, rgb: u32) {
+        let k = size / 24.0;
+        let pts: Vec<(f32, f32)> = pts.iter().map(|(px, py)| (x + px * k, y + py * k)).collect();
+        for py in y.floor() as u32..(y + size).ceil() as u32 {
+            for px in x.floor() as u32..(x + size).ceil() as u32 {
+                let mut n = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        if inside(&pts, px as f32 + (sx as f32 + 0.5) / 4.0, py as f32 + (sy as f32 + 0.5) / 4.0) {
+                            n += 1;
+                        }
+                    }
+                }
+                self.blend(px, py, rgb, n as f32 / 16.0);
+            }
+        }
+    }
+
+    /// Draws an RGB picture (already `w`×`h`) clipped to a rounded rectangle.
+    fn image(&mut self, img: &image::RgbImage, x: f32, y: f32, r: f32) {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        for (ix, iy, p) in img.enumerate_pixels() {
+            let (px, py) = (x as u32 + ix, y as u32 + iy);
+            let c = rrect_cov(px, py, x, y, w, h, r);
+            let rgb = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+            self.blend(px, py, rgb, c);
+        }
+    }
+}
+
+/// Inter Tight (built into the exe) for GDI; Segoe UI if it couldn't be loaded.
+static INTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn load_fonts() -> bool {
+    *INTER.get_or_init(|| {
+        let fonts: [&[u8]; 3] = [
+            include_bytes!("../assets/fonts/InterTight-Regular.ttf"),
+            include_bytes!("../assets/fonts/InterTight-Bold.ttf"),
+            include_bytes!("../assets/fonts/InterTight-ExtraBold.ttf"),
+        ];
+        fonts.iter().all(|f| {
+            let mut n = 0u32;
+            unsafe { !AddFontMemResourceEx(f.as_ptr() as *const _, f.len() as u32, std::ptr::null(), &mut n).is_null() }
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Face {
+    Regular,
+    Bold,
+    ExtraBold,
+    Mono,
+}
+
+/// GDI text drawn white on black, then painted onto a picture in a colour.
+struct Text {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+
+impl Text {
+    fn new(w: u32, h: u32) -> Text {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w as i32;
+            bi.bmiHeader.biHeight = -(h as i32);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let old = SelectObject(dc, bmp as _);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0x00ffffff);
+            Text { dc, bmp, old, bits: bits as *mut u8, w, h }
+        }
+    }
+
+    fn font(size: f32, face: Face) -> HFONT {
+        let inter = load_fonts();
+        let (name, weight) = match face {
+            Face::Mono => ("Consolas", 400),
+            _ if !inter => ("Segoe UI", if matches!(face, Face::Regular) { 400 } else { 700 }),
+            Face::Regular => ("Inter Tight", 400),
+            Face::Bold => ("Inter Tight", 700),
+            // A family of its own in GDI (its name table says so).
+            Face::ExtraBold => ("Inter Tight ExtraBold", 400),
+        };
+        let n = wide(name);
+        unsafe { CreateFontW(-(size.round() as i32), 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, CLEARTYPE_QUALITY as u32, 0, n.as_ptr()) }
+    }
+
+    /// How wide `s` is in `size`/`face`.
+    fn measure(&self, s: &str, size: f32, face: Face) -> f32 {
+        unsafe {
+            let f = Text::font(size, face);
+            let old = SelectObject(self.dc, f as _);
+            let t: Vec<u16> = s.encode_utf16().collect();
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(self.dc, t.as_ptr(), t.len() as i32, &mut sz);
+            SelectObject(self.dc, old);
+            DeleteObject(f as _);
+            sz.cx as f32
+        }
+    }
+
+    /// One line, centred vertically in the box, cut with "…" if too long.
+    fn draw(&self, pic: &mut Picture, s: &str, x: f32, y: f32, w: f32, h: f32, size: f32, face: Face, rgb: u32) {
+        if s.is_empty() {
+            return;
+        }
+        unsafe {
+            std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
+            let f = Text::font(size, face);
+            let old = SelectObject(self.dc, f as _);
+            let mut t: Vec<u16> = s.encode_utf16().collect();
+            let mut rc = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
+            DrawTextW(self.dc, t.as_mut_ptr(), t.len() as i32, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            GdiFlush();
+            SelectObject(self.dc, old);
+            DeleteObject(f as _);
+            let src = std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize);
+            for py in (y.max(0.0) as u32)..((y + h) as u32).min(self.h) {
+                for px in (x.max(0.0) as u32)..((x + w) as u32).min(self.w) {
+                    let j = ((py * self.w + px) * 4) as usize;
+                    let cov = src[j].max(src[j + 1]).max(src[j + 2]);
+                    if cov > 0 {
+                        pic.blend(px, py, rgb, cov as f32 / 255.0);
+                    }
                 }
             }
         }
     }
-    Picture { w, h, px }
 }
 
-fn text_mask(w: u32, h: u32, title: &str, detail: &str, _recording: bool) -> Vec<u8> {
-    let mut out = vec![0u8; (w * h) as usize];
-    unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w as i32;
-        bi.bmiHeader.biHeight = -(h as i32);
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        let old = SelectObject(dc, bmp as _);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0x00ffffff);
-        let face = wide("Segoe UI");
-        let big = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
-        let small = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
-        let mut t: Vec<u16> = title.encode_utf16().collect();
-        let mut rc = RECT { left: 16, top: if detail.is_empty() { 13 } else { 11 }, right: w as i32 - 34, bottom: 34 };
-        SelectObject(dc, big as _);
-        DrawTextW(dc, t.as_mut_ptr(), t.len() as i32, &mut rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if !detail.is_empty() {
-            let mut d: Vec<u16> = detail.encode_utf16().collect();
-            let mut rc2 = RECT { left: 16, top: 34, right: w as i32 - 12, bottom: h as i32 - 6 };
-            SelectObject(dc, small as _);
-            DrawTextW(dc, d.as_mut_ptr(), d.len() as i32, &mut rc2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+impl Drop for Text {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp as _);
+            DeleteDC(self.dc);
         }
-        GdiFlush();
-        let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-        for i in 0..(w * h) as usize {
-            let j = i * 4;
-            out[i] = src[j].max(src[j + 1]).max(src[j + 2]);
-        }
-        SelectObject(dc, old);
-        DeleteObject(big as _);
-        DeleteObject(small as _);
-        DeleteObject(bmp as _);
-        DeleteDC(dc);
     }
-    out
+}
+
+/// Luma's mark (a four-point star), in a 24-unit box.
+const STAR: [(f32, f32); 8] = [(12.0, 2.0), (14.0, 10.0), (22.0, 12.0), (14.0, 14.0), (12.0, 22.0), (10.0, 14.0), (2.0, 12.0), (10.0, 10.0)];
+/// A bookmark ribbon, in a 24-unit box.
+const BOOKMARK: [(f32, f32); 5] = [(6.0, 3.0), (18.0, 3.0), (18.0, 21.0), (12.0, 17.0), (6.0, 21.0)];
+
+/// A notice drawn without its timer bar or fade; `bar` is where the bar goes.
+struct Drawn {
+    pic: Picture,
+    bar: Option<(f32, f32, f32, f32)>,
+}
+
+/// How big to draw: the screen's scale, kept small enough for the shared picture.
+fn scale() -> f32 {
+    let dpi = unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let d = GetDeviceCaps(dc, LOGPIXELSX as i32);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        d
+    };
+    (dpi as f32 / 96.0).clamp(1.0, 1.8)
+}
+
+/// The thumbnail cut to 16:9 and sized to `w`×`h`.
+fn load_thumb(path: &std::path::Path, w: u32, h: u32) -> Option<image::RgbImage> {
+    let img = image::open(path).ok()?.to_rgb8();
+    let (iw, ih) = img.dimensions();
+    let (cw, ch) = if iw * 9 > ih * 16 { (ih * 16 / 9, ih) } else { (iw, iw * 9 / 16) };
+    let cropped = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
+    Some(image::imageops::resize(&cropped, w, h, image::imageops::FilterType::Triangle))
+}
+
+fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
+    let u = |v: f32| v * s;
+    if n.style == Style::Pill {
+        let probe = Text::new(1, 1);
+        let tw = probe.measure(&n.title, u(12.0), Face::Bold);
+        let (w, h) = ((u(12.0 + 12.0 + 8.0 + 14.0) + tw).ceil().min(MAX_W as f32) as u32, u(32.0).ceil() as u32);
+        let mut pic = Picture::new(w, h);
+        pic.rrect(0.0, 0.0, w as f32, h as f32, h as f32 / 2.0, INK, 0.8);
+        pic.icon(&BOOKMARK, u(12.0), (h as f32 - u(12.0)) / 2.0, u(12.0), GOLD);
+        let text = Text::new(w, h);
+        text.draw(&mut pic, &n.title, u(32.0), 0.0, w as f32 - u(32.0), h as f32, u(12.0), Face::Bold, TEXT);
+        return Drawn { pic, bar: None };
+    }
+    let clip = matches!(n.style, Style::Clip { .. });
+    let w = u(320.0);
+    let card_h = if clip { u(78.0) } else if n.detail.is_empty() { u(44.0) } else { u(64.0) };
+    let (pw, ph) = (w.ceil() as u32, (card_h + u(9.0)).ceil() as u32);
+    let mut pic = Picture::new(pw, ph);
+    pic.rrect(0.0, 0.0, w, card_h, u(14.0), INK, 0.88);
+    pic.ring(0.0, 0.0, w, card_h, u(14.0), s.max(1.0), TEXT, 0.08);
+    let text = Text::new(pw, ph);
+    let mut x = u(12.0);
+    if let Style::Clip { length } = &n.style {
+        let (tx, ty, tw, th) = (u(12.0), u(12.0), u(96.0), u(54.0));
+        match thumb {
+            Some(img) => pic.image(img, tx, ty, u(8.0)),
+            None => pic.rrect(tx, ty, tw, th, u(8.0), THUMB_BG, 1.0),
+        }
+        if !length.is_empty() {
+            let lw = text.measure(length, u(10.0), Face::Mono) + u(8.0);
+            let (bx, by, bh) = (tx + tw - u(4.0) - lw, ty + th - u(4.0) - u(14.0), u(14.0));
+            pic.rrect(bx, by, lw, bh, u(4.0), INK, 0.75);
+            text.draw(&mut pic, length, bx + u(4.0), by, lw, bh, u(10.0), Face::Mono, TEXT);
+        }
+        x = tx + tw + u(12.0);
+        pic.icon(&STAR, x, u(15.0), u(14.0), ACCENT);
+        text.draw(&mut pic, &n.title, x + u(20.0), u(12.0), w - x - u(32.0), u(20.0), u(14.0), Face::ExtraBold, TEXT);
+    } else {
+        text.draw(&mut pic, &n.title, x, u(12.0), w - x - u(12.0), u(20.0), u(14.0), Face::ExtraBold, TEXT);
+    }
+    text.draw(&mut pic, &n.detail, x, u(36.0), w - x - u(12.0), u(18.0), u(12.0), Face::Regular, SOFT);
+    Drawn { pic, bar: Some((0.0, card_h + u(6.0), w, u(3.0))) }
+}
+
+/// One frame: the drawn notice, its bar `left` (1 = full) and faded to `alpha`.
+fn frame(d: &Drawn, left: f32, alpha: f32) -> Picture {
+    let mut pic = d.pic.clone();
+    if let Some((x, y, w, h)) = d.bar {
+        pic.rrect(x, y, w, h, h / 2.0, TEXT, 0.12);
+        if left > 0.0 {
+            pic.rrect(x, y, (w * left).max(h), h, h / 2.0, ACCENT, 1.0);
+        }
+    }
+    if alpha < 1.0 {
+        for b in pic.px.iter_mut() {
+            *b = (*b as f32 * alpha) as u8;
+        }
+    }
+    pic
 }
 
 /// The shared-memory picture for the in-game hook.
@@ -266,14 +530,19 @@ fn create_window() -> HWND {
     }
 }
 
-/// Puts the picture on screen in the corner of the monitor the foreground window is on.
-fn show_layered(hwnd: HWND, pic: &Picture, corner: u32) {
+/// Where a `w`×`h` notice goes: the corner of the monitor the foreground window is on.
+fn place(w: u32, h: u32, corner: u32) -> POINT {
+    let fg = unsafe { GetForegroundWindow() };
+    let (mx, my, mw, mh) = crate::win::monitor_rect_of(fg as isize);
+    let margin = 24;
+    let x = if corner % 2 == 1 { mx + mw - w as i32 - margin } else { mx + margin };
+    let y = if corner >= 2 { my + mh - h as i32 - margin - 40 } else { my + margin };
+    POINT { x, y }
+}
+
+/// Puts the picture on screen at `pos`. `raise`: also bring the window to the top (first frame).
+fn show_layered(hwnd: HWND, pic: &Picture, pos: POINT, raise: bool) {
     unsafe {
-        let fg = GetForegroundWindow();
-        let (mx, my, mw, mh) = crate::win::monitor_rect_of(fg as isize);
-        let margin = 24;
-        let x = if corner % 2 == 1 { mx + mw - pic.w as i32 - margin } else { mx + margin };
-        let y = if corner >= 2 { my + mh - pic.h as i32 - margin - 40 } else { my + margin };
         let screen = GetDC(std::ptr::null_mut());
         let dc = CreateCompatibleDC(screen);
         let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -286,12 +555,13 @@ fn show_layered(hwnd: HWND, pic: &Picture, corner: u32) {
         let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         std::ptr::copy_nonoverlapping(pic.px.as_ptr(), bits as *mut u8, pic.px.len());
         let old = SelectObject(dc, bmp as _);
-        let pos = POINT { x, y };
         let size = SIZE { cx: pic.w as i32, cy: pic.h as i32 };
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(hwnd, screen, &pos, &size, dc, &src, 0, &blend, ULW_ALPHA);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if raise {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
         SelectObject(dc, old);
         DeleteObject(bmp as _);
         DeleteDC(dc);
@@ -299,12 +569,24 @@ fn show_layered(hwnd: HWND, pic: &Picture, corner: u32) {
     }
 }
 
+/// The notice on screen now.
+struct Live {
+    notice: Notice,
+    drawn: Drawn,
+    scale: f32,
+    pos: POINT,
+    shown: Instant,
+    until: Instant,
+    raised: bool,
+}
+
+const FADE_IN: f32 = 0.15;
+const FADE_OUT: f32 = 0.3;
+
 fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut corner: u32) {
     let hwnd = create_window();
     let shared = Shared::open();
-    let mut hide_at: Option<Instant> = None;
-    let mut recording = false;
-    let mut current: Option<(String, String)> = None;
+    let mut live: Option<Live> = None;
     loop {
         // Pump this thread's window messages.
         unsafe {
@@ -314,17 +596,23 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
                 DispatchMessageW(&msg);
             }
         }
-        let cmd = rx.recv_timeout(Duration::from_millis(50));
-        let mut redraw = false;
-        match cmd {
-            Ok(Command::Toast { title, detail, ms }) => {
-                current = Some((title, detail));
-                hide_at = Some(Instant::now() + Duration::from_millis(ms));
-                redraw = true;
+        // About 30 frames a second while a notice is up.
+        let wait = if live.is_some() { 33 } else { 100 };
+        match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(Command::Show(n)) => {
+                let s = scale();
+                let drawn = draw(&n, None, s);
+                let pos = place(drawn.pic.w, drawn.pic.h, corner);
+                let now = Instant::now();
+                live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: false });
             }
-            Ok(Command::Recording(r)) => {
-                recording = r;
-                redraw = current.is_some();
+            Ok(Command::Thumb(id, path)) => {
+                if let Some(l) = live.as_mut().filter(|l| l.notice.id == id) {
+                    let (w, h) = ((96.0 * l.scale).round() as u32, (54.0 * l.scale).round() as u32);
+                    if let Some(img) = load_thumb(&path, w, h) {
+                        l.drawn = draw(&l.notice, Some(&img), l.scale);
+                    }
+                }
             }
             Ok(Command::Corner(c)) => corner = c,
             Ok(Command::WindowEnabled(e)) => {
@@ -336,26 +624,27 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
             Ok(Command::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if let Some(t) = hide_at {
-            if Instant::now() >= t {
-                hide_at = None;
-                current = None;
-                unsafe { ShowWindow(hwnd, SW_HIDE) };
-                if let Some(s) = &shared {
-                    s.write(None, corner);
-                }
+        let Some(l) = live.as_mut() else { continue };
+        let now = Instant::now();
+        if now >= l.until {
+            live = None;
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            if let Some(s) = &shared {
+                s.write(None, corner);
             }
+            continue;
         }
-        if redraw {
-            if let Some((t, d)) = &current {
-                let pic = render(t, d, recording);
-                if window_enabled && !hwnd.is_null() {
-                    show_layered(hwnd, &pic, corner);
-                }
-                if let Some(s) = &shared {
-                    s.write(Some(&pic), corner);
-                }
-            }
+        let total = (l.until - l.shown).as_secs_f32();
+        let gone = (now - l.shown).as_secs_f32();
+        let rest = total - gone;
+        let alpha = (gone / FADE_IN).min(rest / FADE_OUT).clamp(0.0, 1.0);
+        let pic = frame(&l.drawn, rest / total, alpha);
+        if window_enabled && !hwnd.is_null() {
+            show_layered(hwnd, &pic, l.pos, !l.raised);
+            l.raised = true;
+        }
+        if let Some(s) = &shared {
+            s.write(Some(&pic), corner);
         }
     }
     unsafe { DestroyWindow(hwnd) };

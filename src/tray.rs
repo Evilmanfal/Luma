@@ -1,8 +1,8 @@
-//! Notification-area (tray) icon with a small menu, plus balloon
-//! notifications, written directly against Win32 (copied from Neo). It runs on GPUI's own
+//! Notification-area (tray) icon, plus balloon notifications, written directly against Win32 (copied from Neo). It runs on GPUI's own
 //! message loop (same thread), so there's no extra event loop or thread.
 //! Windows 10/11 shows the balloons as regular toasts titled "Luma" (from the
 //! exe's version info), with no installer or app registration needed.
+//! Clicking the icon opens Luma's tray popover (`ui::tray_menu`).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -14,19 +14,21 @@ use windows_sys::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
     NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
-    GetSystemMetrics, IsIconic, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenu, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MF_SEPARATOR, MF_STRING, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_NULL, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic,
+    LoadImageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HICON,
+    HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WNDCLASSW,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayEvent {
-    /// Left click on the icon, "Open Luma" in the menu, or a notification clicked.
+    /// A notification clicked.
     Open,
-    Quit,
+    /// The icon clicked (either button, or chosen with the keyboard): the popover.
+    Popover,
     /// Explorer restarted; the icon must be added again.
     Readd,
 }
@@ -39,8 +41,6 @@ static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 const WM_TRAY: u32 = WM_APP + 1;
 /// Keyboard "select" on the icon (NIN_SELECT | NINF_KEY).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const ID_OPEN: i32 = 1;
-const ID_QUIT: i32 = 2;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -156,8 +156,8 @@ impl Drop for Tray {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_TRAY {
         match (lparam as u32) & 0xffff {
-            NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => send(TrayEvent::Open),
-            WM_CONTEXTMENU => show_menu(hwnd),
+            NIN_BALLOONUSERCLICK => send(TrayEvent::Open),
+            NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => send(TrayEvent::Popover),
             _ => {}
         }
         return 0;
@@ -166,29 +166,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         send(TrayEvent::Readd);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-unsafe fn show_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open Luma").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit Luma").as_ptr());
-    SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    // Required so the menu closes when clicking elsewhere.
-    SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-    DestroyMenu(menu);
-    match cmd {
-        ID_OPEN => send(TrayEvent::Open),
-        ID_QUIT => send(TrayEvent::Quit),
-        _ => {}
-    }
 }
 
 /// The native handle of a GPUI window, as an integer (so it's `Send`).
@@ -209,6 +186,45 @@ pub fn show_window(hwnd: isize) {
     unsafe {
         let h = hwnd as HWND;
         ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+        SetForegroundWindow(h);
+    }
+}
+
+/// Puts a popover window next to the tray: above the mouse when the taskbar
+/// is at the bottom (below it when at the top, beside it when at a side),
+/// kept inside the work area of the monitor the mouse is on. Then shows it
+/// and gives it the keyboard.
+pub fn place_popover(hwnd: isize) {
+    unsafe {
+        let h = hwnd as HWND;
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(h, &mut r);
+        let (w, ht) = (r.right - r.left, r.bottom - r.top);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut info);
+        let work = info.rcWork;
+        let gap = 12 * w / 300;
+        let x = if pt.x >= work.right {
+            work.right - w - gap
+        } else if pt.x < work.left {
+            work.left + gap
+        } else {
+            pt.x - w / 2
+        };
+        let y = if pt.y >= work.bottom {
+            work.bottom - ht - gap
+        } else if pt.y < work.top {
+            work.top + gap
+        } else {
+            pt.y - ht / 2
+        };
+        let x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
+        let y = y.clamp(work.top + gap, (work.bottom - ht - gap).max(work.top));
+        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(h);
     }
 }

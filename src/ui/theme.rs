@@ -251,6 +251,15 @@ pub fn clock(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// A time in a recording: "4:05", or "1:12:08" past an hour.
+pub fn hms(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
 pub fn count(n: i64) -> String {
     match n {
         n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
