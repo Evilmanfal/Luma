@@ -744,7 +744,8 @@ impl WindowsPlatformInner {
         }
         match message {
             WM_GPUI_CLOSE_ONE_WINDOW => {
-                if self.close_one_window(HWND(lparam.0 as _)) {
+                // LUMA PATCH: the app can keep running with no windows (see KEEP_RUNNING_WITHOUT_WINDOWS).
+                if self.close_one_window(HWND(lparam.0 as _)) && !crate::KEEP_RUNNING_WITHOUT_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
                     unsafe { PostQuitMessage(0) };
                 }
                 Some(0)

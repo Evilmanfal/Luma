@@ -483,6 +483,18 @@ impl Editor {
     pub fn kept_length(&self) -> f64 {
         self.keep().iter().map(|(a, b)| b - a).sum()
     }
+
+    /// Puts back edits from before the editor was closed (Luma went to the tray).
+    pub fn restore(&mut self, start: f64, end: f64, cuts: Vec<(f64, f64)>, volumes: Vec<f32>, position: f64) {
+        self.start = start;
+        self.end = end;
+        self.cuts = cuts;
+        if volumes.len() == self.volumes.len() {
+            self.volumes = volumes;
+            self.sync_volume();
+        }
+        self.seek(position);
+    }
 }
 
 impl Drop for Editor {
@@ -1377,7 +1389,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.notify();
         })))
         .child(speed_control(ed, "speed", true, cx))
-        .child(div().text_size(px(13.)).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
+        .child(div().text_size(px(13.)).child(format!("{} / {}", clock(pos), clock(dur))))
         .child(div().flex_1());
     // Trimming and cutting: only for your own clips, not ones you're watching.
     let controls = if ed.watch.is_some() {
@@ -1585,7 +1597,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .border_color(rgb(BORDER))
         .child(caps("EXPORT"))
         .child(sizes)
-        .child(muted(format!("New length {}", duration_precise(kept))))
+        .child(muted(format!("New length {}", duration(kept))))
         .child(actions);
     // The panel beside the video: audio tracks on top, export at the bottom.
     let side_panel = div()
@@ -1716,7 +1728,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                             })),
                     )
                     .child(master_slider(ed, cx))
-                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(pos), duration_precise(dur))))
+                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", clock(pos), clock(dur))))
                     .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(ed.clip.display_title()))
                     .child(speed_control(ed, "fs-speed", true, cx))
                     .child(muted("Esc to exit"))
@@ -2457,7 +2469,7 @@ pub fn popout_controls(this: &mut AppView, path: &std::path::Path, cx: &mut Cont
                         cx.notify();
                     })),
             )
-            .child(div().flex_none().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", duration_precise(ed.position), duration_precise(dur))))
+            .child(div().flex_none().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", clock(ed.position), clock(dur))))
             .child(bar)
             .into_any_element(),
     )

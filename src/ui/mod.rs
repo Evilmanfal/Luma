@@ -152,6 +152,89 @@ pub struct AppView {
     last_disk_warning: Option<Instant>,
     last_unread: usize,
     ticks: u64,
+    /// Closed to the tray: the window is gone (and with it everything only
+    /// the window needs); recording, hotkeys and the tray keep going.
+    pub in_tray: bool,
+    /// A new window is being opened (shown from the tray).
+    reopening: bool,
+    /// Where the window was when it closed to the tray (it reopens there).
+    last_bounds: Option<gpui::WindowBounds>,
+    /// The clip open in the editor when Luma went to the tray, and its edits
+    /// (it opens again with them when the window comes back).
+    editor_resume: Option<EditorResume>,
+}
+
+/// An editor closed to free its player while Luma is in the tray.
+struct EditorResume {
+    path: PathBuf,
+    start: f64,
+    end: f64,
+    cuts: Vec<(f64, f64)>,
+    volumes: Vec<f32>,
+    position: f64,
+    page: Page,
+    popout: bool,
+}
+
+/// The app's one view. It lives on while its window is closed (Luma in the
+/// tray), and a new window shows it again.
+struct MainView(Entity<AppView>);
+
+impl gpui::Global for MainView {}
+
+/// Whether Luma is closed to the tray (its window closed on purpose).
+pub fn in_tray(cx: &gpui::App) -> bool {
+    cx.try_global::<MainView>().map(|m| m.0.read(cx).in_tray).unwrap_or(false)
+}
+
+/// Opens Luma's window: the first time with a new view, after that (shown
+/// from the tray) with the view that kept running.
+pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
+    use gpui::{size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+    let existing = cx.try_global::<MainView>().map(|m| m.0.clone());
+    let bounds = existing
+        .as_ref()
+        .and_then(|v| v.read(cx).last_bounds)
+        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1320.), px(880.)), cx)));
+    let r = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(TitlebarOptions { title: Some("Luma".into()), ..Default::default() }),
+            window_min_size: Some(size(px(1000.), px(620.))),
+            show: !start_hidden,
+            focus: !start_hidden,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let view = match existing {
+                Some(v) => {
+                    v.update(cx, |this, cx| this.attach(window, cx));
+                    v
+                }
+                None => {
+                    let v = cx.new(|cx| AppView::new(window, cx, start_hidden));
+                    cx.set_global(MainView(v.clone()));
+                    v
+                }
+            };
+            let v = view.clone();
+            window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.on_close(window, cx)));
+            view
+        },
+    );
+    match r {
+        Ok(_) => {
+            if !start_hidden {
+                cx.activate(true);
+            }
+        }
+        Err(e) => {
+            crate::paths::log(format!("couldn't open the window: {e:#}"));
+            if let Some(m) = cx.try_global::<MainView>().map(|m| m.0.clone()) {
+                m.update(cx, |this, _| this.reopening = false);
+            }
+        }
+    }
 }
 
 /// Runs `job` on a background thread, then `done` on the UI thread.
@@ -267,6 +350,10 @@ impl AppView {
             last_disk_warning: None,
             last_unread: 0,
             ticks: 0,
+            in_tray: false,
+            reopening: false,
+            last_bounds: None,
+            editor_resume: None,
         };
         this.setup_tray(cx);
         // Updates: one may already be downloaded; otherwise look right away
@@ -302,9 +389,18 @@ impl AppView {
         })
         .detach();
         if start_hidden {
-            if let Some(h) = this.hwnd {
-                crate::tray::hide_window(h);
-            }
+            // Started minimized: straight to the tray, without keeping a window.
+            let me = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = me.update(cx, |this, cx| {
+                    if this.tray.is_some() {
+                        this.to_tray(window, cx);
+                        window.remove_window();
+                    } else if let Some(h) = this.hwnd {
+                        crate::tray::show_window(h);
+                    }
+                });
+            });
         }
 
         // Recorder events.
@@ -353,11 +449,7 @@ impl AppView {
             cx.spawn(async move |this, cx| {
                 while let Ok(ev) = rx.recv().await {
                     let r = this.update(cx, |this, cx| match ev {
-                        TrayEvent::Open => {
-                            if let Some(h) = this.hwnd {
-                                crate::tray::show_window(h);
-                            }
-                        }
+                        TrayEvent::Open => this.show_window(cx),
                         TrayEvent::Quit => {
                             this.recorder.stop();
                             cx.quit();
@@ -435,21 +527,105 @@ impl AppView {
     }
 
     /// Hides into the tray instead of closing, if that's on.
-    pub fn on_close(&mut self) -> bool {
+    /// The window closes either way; going to the tray, Luma keeps running
+    /// without it (see `to_tray`).
+    pub fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.settings.app.quit_on_close && self.tray.is_some() {
-            // Going to the tray: stop the clip in the editor, it can't be seen.
-            if let Some(ed) = self.editor.as_mut() {
-                if ed.playing {
-                    ed.pause();
-                }
-            }
-            if let Some(h) = self.hwnd {
-                crate::tray::hide_window(h);
-                return false;
-            }
+            self.to_tray(window, cx);
+            return true;
         }
         self.recorder.stop();
         true
+    }
+
+    /// Going to the tray: lets go of everything only the window needs (players,
+    /// previews, decoded pictures) before the window closes. Recording,
+    /// hotkeys, auto-clip, uploads and the tray carry on.
+    fn to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_bounds = Some(window.window_bounds());
+        self.in_tray = true;
+        self.reopening = false;
+        self.hwnd = None;
+        // The clip in the editor: closed (its picture, sound and decoder use the
+        // most memory), and opened again with its edits when Luma comes back.
+        // One that's exporting stays open so the export finishes.
+        if let Some(mut ed) = self.editor.take() {
+            if ed.playing {
+                ed.pause();
+            }
+            if ed.export.is_some() {
+                self.editor = Some(ed);
+            } else if ed.watch.is_none() {
+                self.editor_resume = Some(EditorResume {
+                    path: ed.clip.path.clone(),
+                    start: ed.start,
+                    end: ed.end,
+                    cuts: ed.cuts.clone(),
+                    volumes: ed.volumes.clone(),
+                    position: ed.position,
+                    page: self.page,
+                    popout: self.popout.as_ref() == Some(&ed.clip.path),
+                });
+                if self.popout.as_ref() == Some(&ed.clip.path) {
+                    self.popout = None;
+                }
+            } else if self.page == Page::Editor {
+                // Watching someone's clip from Medal: back to the Medal page.
+                self.page = Page::Medal;
+            }
+        }
+        self.hover_preview = None;
+        medal_page::free_players(self);
+        self.context_menu = None;
+        self.more_open = false;
+        self.games_open = false;
+        self.quick_open = false;
+        // Decoded pictures (thumbnails, Medal images) are kept by GPUI until told
+        // otherwise; they're read from their files again when they're shown.
+        let thumbs: Vec<PathBuf> = self.library.clips.iter().filter_map(|c| c.thumb.clone()).collect();
+        images::free_all(thumbs, cx);
+        // Hand the freed memory back to Windows once the window is gone.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            if this.update(cx, |this, _| this.in_tray).unwrap_or(false) {
+                crate::system::trim_memory();
+            }
+        })
+        .detach();
+    }
+
+    /// A new window is showing the view again (shown from the tray).
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hwnd = crate::tray::hwnd_of(window);
+        self.in_tray = false;
+        self.reopening = false;
+        if let Some(r) = self.editor_resume.take() {
+            if let Some(clip) = self.library.clips.iter().find(|c| c.path == r.path).cloned() {
+                let mut ed = editor::Editor::open(clip, cx);
+                ed.restore(r.start, r.end, r.cuts, r.volumes, r.position);
+                self.editor = Some(ed);
+                self.page = r.page;
+                if r.popout {
+                    self.popout = Some(r.path);
+                }
+            } else if self.page == Page::Editor {
+                self.page = Page::Clips;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Brings the window up: shows it, or opens a new one if Luma is in the tray.
+    pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.hwnd {
+            crate::tray::show_window(h);
+            return;
+        }
+        if self.in_tray && !self.reopening {
+            self.reopening = true;
+            // Opened once this update is over (the new window draws this view).
+            gpui::App::defer(cx, |cx| open_main_window(cx, false));
+        }
     }
 
     pub fn notify(&mut self, msg: impl Into<String>, ok: bool, cx: &mut Context<Self>) {
@@ -638,9 +814,7 @@ impl AppView {
                 self.maybe_inject(g);
             } else if self.game.is_some() && self.settings.app.auto_focus {
                 // Medal's "auto focus": the game closed, bring Luma up.
-                if let Some(h) = self.hwnd {
-                    crate::tray::show_window(h);
-                }
+                self.show_window(cx);
             }
             self.game = game.clone();
             self.window_capture_failed = None;
@@ -766,7 +940,7 @@ impl AppView {
             }
         }
         // The Medal page reloads what it shows every 3 seconds while it's open.
-        if self.page == Page::Medal && self.ticks % 3 == 0 {
+        if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {
             self.medal.refresh_shown(cx);
         }
         // New Medal notifications (checked every 3 minutes).
@@ -790,7 +964,7 @@ impl AppView {
                 changed_any = true;
             }
         }
-        if changed_any || self.recorder.is_recording() || self.editor.is_some() || (self.page == Page::Medal && self.medal.is_waiting()) {
+        if !self.in_tray && (changed_any || self.recorder.is_recording() || self.editor.is_some() || (self.page == Page::Medal && self.medal.is_waiting())) {
             cx.notify();
         }
         if let Some((_, _, at)) = &self.toast {

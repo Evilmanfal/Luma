@@ -30,3 +30,11 @@ redrew the window.
 
 `src/elements/div.rs` (`POROPATCH`): `TOOLTIP_SHOW_DELAY` is 0 instead of
 500 ms, so tooltips appear as soon as an element is hovered.
+
+## Luma patch
+
+`src/window.rs` adds `KEEP_RUNNING_WITHOUT_WINDOWS`, and
+`src/platform/windows/platform.rs` (marked `LUMA PATCH`) checks it before
+ending the message loop when the last window closes. Luma sets it so it can
+close its window when it goes to the tray (freeing the window's swap chain,
+sprite atlas and decoded pictures) and open a new one when it's shown again.

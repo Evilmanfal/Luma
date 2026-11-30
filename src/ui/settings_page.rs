@@ -1048,7 +1048,7 @@ fn updates_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     let ready = matches!(this.update, UpdateState::Ready(_));
     let label = format!("Luma {}", env!("CARGO_PKG_VERSION"));
     group("Updates")
-        .child(switch("autoupdate", "Update automatically", "Download new versions of Luma from GitHub. They're checked against Luma's signature and installed when Luma restarts, never in the middle of a game", on, cx, |t| {
+        .child(switch("autoupdate", "Update automatically", "New versions install when Luma restarts", on, cx, |t| {
             t.settings.app.auto_update = !t.settings.app.auto_update
         }))
         .child(

@@ -81,3 +81,13 @@ pub fn free_space(dir: &str) -> Option<u64> {
     let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
     ok.then_some(free)
 }
+
+/// Hands memory Luma isn't using back to Windows (after its window closed to
+/// the tray), so Task Manager shows what the background part really needs.
+/// Pages still in use come back on their own when they're touched.
+pub fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
