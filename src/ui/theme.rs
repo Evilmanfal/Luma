@@ -159,7 +159,11 @@ pub fn toggle_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>
         .cursor_pointer()
         .child(knob)
         .child(
+            // Takes the row's width and wraps long hints inside the card
+            // (without min_w(0) it grew to fit the hint on one line).
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -240,9 +244,11 @@ pub fn duration(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-pub fn duration_precise(secs: f64) -> String {
-    let s = secs.max(0.0);
-    format!("{}:{:05.2}", (s / 60.0).floor() as u64, s % 60.0)
+/// A spot in a clip as minutes:seconds (the player's "0:07 / 0:30"). Whole
+/// seconds, rounded down, so the time ticks over like a clock.
+pub fn clock(secs: f64) -> String {
+    let s = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 pub fn count(n: i64) -> String {

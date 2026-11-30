@@ -26,7 +26,7 @@ mod updater;
 mod voice;
 mod win;
 
-use gpui::{px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{App, Application};
 
 /// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
@@ -411,26 +411,13 @@ fn main() {
         if let Err(e) = cx.text_system().add_fonts(fonts) {
             paths::log(format!("couldn't load Inter Tight: {e:#}"));
         }
-        let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Luma".into()), ..Default::default() }),
-                window_min_size: Some(size(px(1000.), px(620.))),
-                show: !hidden,
-                focus: !hidden,
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| ui::AppView::new(window, cx, hidden));
-                let v = view.clone();
-                window.on_window_should_close(cx, move |_, cx| v.update(cx, |this, _| this.on_close()));
-                view
-            },
-        )
-        .expect("open window");
+        // Luma's window closes when it goes to the tray (freeing what only the
+        // window needs) and a new one opens when it's shown again, so the app
+        // keeps running with no window; it quits itself (below, or from the tray).
+        gpui::KEEP_RUNNING_WITHOUT_WINDOWS.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui::open_main_window(cx, hidden);
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+            if cx.windows().is_empty() && !ui::in_tray(cx) {
                 cx.quit();
             }
         })
