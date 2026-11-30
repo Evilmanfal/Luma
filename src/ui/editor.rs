@@ -323,6 +323,8 @@ impl Editor {
     /// Goes back to the trim and cuts before the last change. False when there's nothing to undo.
     fn undo_trim(&mut self) -> bool {
         let Some((a, b, cuts)) = self.undo.pop() else { return false };
+        // An edge still being dragged would move the trim again on the next mouse move.
+        self.trim_drag = None;
         self.start = a;
         self.end = b;
         self.cuts = cuts;
@@ -1447,6 +1449,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                         let x = f32::from(e.position.x - b.origin.x);
                         let f = (x / w).clamp(0.0, 1.0) as f64;
                         let d = ed.duration();
+                        // A drag whose release was missed (let go outside the window) ends here.
+                        ed.trim_drag = None;
                         // Pressed on (or within a few pixels of) a trim edge: drag that edge.
                         if ed.watch.is_none() {
                             let to_start = (x - (ed.start / d) as f32 * w).abs();
