@@ -134,7 +134,33 @@ impl Editor {
         // Medal names its tracks ("All Audio", "Game", "Mic"…). "All Audio" is
         // already the mix of the others: play just that by default, like Medal.
         let track_names = media::audio_track_names(&clip.path);
-        Self::build(clip, info, track_names, audio, None, cx)
+        let mut ed = Self::build(clip, info, track_names, audio, None, cx);
+        ed.restore_trim();
+        ed
+    }
+
+    /// Puts back the trim and cuts saved with the clip, and goes to the start.
+    fn restore_trim(&mut self) {
+        let d = self.duration();
+        if let Some((a, b)) = self.clip.trim {
+            let a = a.clamp(0.0, d);
+            let b = b.clamp(0.0, d);
+            if b - a >= 0.2 {
+                self.start = a;
+                self.end = b;
+            }
+        }
+        self.cuts = self.clip.cuts.iter().copied().filter(|(a, b)| b > a && *a < d).collect();
+        if self.start > 0.0 {
+            let s = self.start;
+            self.seek(s);
+        }
+    }
+
+    /// The trim and cuts as saved with the clip: none when the whole clip plays.
+    fn trim_to_save(&self) -> (Option<(f64, f64)>, Vec<(f64, f64)>) {
+        let whole = self.start <= 0.001 && self.end >= self.duration() - 0.001;
+        (if whole { None } else { Some((self.start, self.end)) }, self.cuts.clone())
     }
 
     /// Plays a clip straight from a web address (a Medal clip in the Medal
@@ -1130,6 +1156,38 @@ fn unique_output(src: &std::path::Path) -> PathBuf {
     dir.join(format!("{stem} (edit {}).mp4", crate::paths::unix_now()))
 }
 
+/// Saves the editor's trim and cuts with the clip, so it plays trimmed the
+/// next time it's opened. The file isn't changed.
+fn save_trim(this: &mut AppView) {
+    let Some(ed) = this.editor.as_mut().filter(|e| e.watch.is_none() && e.stream.is_none()) else { return };
+    let (trim, cuts) = ed.trim_to_save();
+    if ed.clip.trim == trim && ed.clip.cuts == cuts {
+        return;
+    }
+    ed.clip.trim = trim;
+    ed.clip.cuts = cuts.clone();
+    let path = ed.clip.path.clone();
+    if let Some(c) = this.library.get_mut(&path) {
+        c.trim = trim;
+        c.cuts = cuts;
+        this.library.save();
+    }
+}
+
+/// Gives an exported file the source clip's date (created and modified), so
+/// it keeps it even if the library is rebuilt from the folder.
+fn keep_file_date(path: &std::path::Path, unix: i64) {
+    if unix <= 0 {
+        return;
+    }
+    let t = std::time::UNIX_EPOCH + Duration::from_secs(unix as u64);
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) else { return };
+    let times = std::fs::FileTimes::new().set_modified(t);
+    #[cfg(windows)]
+    let times = std::os::windows::fs::FileTimesExt::set_created(times, t);
+    let _ = f.set_times(times);
+}
+
 /// New frame from the decoder → new image (and free the old one).
 fn take_new_frame(ed: &mut Editor, window: &mut Window) {
     let seq = ed.seq.load(Ordering::Relaxed);
@@ -1182,13 +1240,15 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let source = ed.clip.clone();
         match res {
             Ok(path) => {
+                keep_file_date(&path, source.created);
                 let info = media::info(&path).ok();
                 this.library.add(Clip {
                     size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
                     path: path.clone(),
-                    title: if source.title.is_empty() { String::new() } else { format!("{} (edit)", source.title) },
+                    // The cut copy keeps the clip's title and the date it was clipped.
+                    title: source.display_title(),
                     game: source.game.clone(),
-                    created: crate::paths::unix_now(),
+                    created: source.created,
                     duration: info.as_ref().map(|i| i.duration).unwrap_or(0.0),
                     width: info.as_ref().map(|i| i.width).unwrap_or(0),
                     height: info.as_ref().map(|i| i.height).unwrap_or(0),
@@ -1328,12 +1388,14 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             if let Some(ed) = this.editor.as_mut() {
                 ed.start = ed.position.min(ed.end - 0.2).max(0.0);
             }
+            save_trim(this);
             cx.notify();
         })))
         .child(button("set-end", "End here").on_click(cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
                 ed.end = ed.position.max(ed.start + 0.2).min(ed.duration());
             }
+            save_trim(this);
             cx.notify();
         })))
         .child(button("cut", if ed.cut_mark.is_some() { "End cut here" } else { "Cut from here" }).on_click(cx.listener(|this, _, _, cx| {
@@ -1348,6 +1410,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     }
                 }
             }
+            save_trim(this);
             cx.notify();
         })))
         .child(button("reset", "Reset").on_click(cx.listener(|this, _, _, cx| {
@@ -1357,6 +1420,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 ed.cuts.clear();
                 ed.cut_mark = None;
             }
+            save_trim(this);
             cx.notify();
         })))
     };
