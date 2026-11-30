@@ -451,7 +451,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
             .child(tag),
     );
     if !c.screenshot && c.duration > 0.0 {
-        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x00000080)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(duration(c.duration)));
+        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x00000080)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(duration(c.play_length())));
     }
     if c.favorite {
         tags = tags.child(div().flex().items_center().px(px(6.)).rounded(px(6.)).bg(rgba(0x00000080)).child(icon("star-filled", 13., rgb(GOLD))));
@@ -786,7 +786,7 @@ fn tonight(this: &mut AppView, hero: Option<&std::path::Path>, open: Option<&std
                         .overflow_hidden()
                         .child(cover(&c, 8., cx))
                         .child(star_button(&c, SharedString::from(format!("tn-star-{key}")), cx).left(px(4.)).top(px(4.)).size(px(22.)))
-                        .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(5.)).bottom(px(5.)).child(small_tag(duration(c.duration))))),
+                        .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(5.)).bottom(px(5.)).child(small_tag(duration(c.play_length()))))),
                 )
                 .child(
                     div()
@@ -1088,7 +1088,7 @@ fn strip(this: &mut AppView, shown: &[Clip], hero: Option<&std::path::Path>, ope
                             .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
                             .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
                     )
-                    .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.duration)))))
+                    .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.play_length())))))
                     // Picked: dimmed a little, so the tick and the outline stand out.
                     .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).bg(rgba(0xff5a3c22))))
                     .child(if selecting { pick_mark(picked) } else { star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx).into_any_element() })
@@ -1255,7 +1255,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
                                             "{}{} · {}",
                                             if c.game.is_empty() { String::new() } else { format!("{} · ", c.game) },
                                             short_date(c.created),
-                                            duration(c.duration)
+                                            duration(c.play_length())
                                         ))),
                                 )
                                 .when(c.favorite, |d| d.child(icon("star-filled", 14., rgb(ACCENT))))

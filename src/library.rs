@@ -38,11 +38,23 @@ pub struct Clip {
     pub thumb: Option<PathBuf>,
     /// The title still comes from Medal (not renamed in Luma).
     pub title_from_medal: bool,
+    /// Trim saved in the editor (start, end, seconds). Playback keeps to it;
+    /// the file itself stays whole until the clip is exported.
+    pub trim: Option<(f64, f64)>,
+    /// Sections cut out in the editor; playback skips them.
+    pub cuts: Vec<(f64, f64)>,
 }
 
 impl Clip {
     pub fn file_name(&self) -> String {
         self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// How long it plays: the saved trim, less the cut sections.
+    pub fn play_length(&self) -> f64 {
+        let (a, b) = self.trim.unwrap_or((0.0, self.duration));
+        let cut: f64 = self.cuts.iter().map(|(x, y)| (y.min(b) - x.max(a)).max(0.0)).sum();
+        (b - a - cut).max(0.0)
     }
 
     pub fn display_title(&self) -> String {
@@ -116,9 +128,11 @@ impl Library {
         self.clips.sort_by(|a, b| b.created.cmp(&a.created));
     }
 
+    /// Adds a clip in date order (newest first).
     pub fn add(&mut self, clip: Clip) {
         self.clips.retain(|c| c.path != clip.path);
-        self.clips.insert(0, clip);
+        let at = self.clips.iter().position(|c| c.created <= clip.created).unwrap_or(self.clips.len());
+        self.clips.insert(at, clip);
         self.save();
     }
 
