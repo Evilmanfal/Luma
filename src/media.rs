@@ -674,10 +674,13 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
 
         let tmp = job.output.with_extension("part.mp4");
         let mut a = None;
-        MFCreateAttributes(&mut a, 2)?;
+        MFCreateAttributes(&mut a, 3)?;
         let a = a.unwrap();
         a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
         a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        // Audio for each part is mixed and written after its video, so the
+        // writer must not hold video back waiting for it (it blocks for good).
+        a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create writer")?;
 
         let out_v = mf::media_type()?;
@@ -780,6 +783,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     let t = out_t + video_frames * frame_dur;
                     sample.SetSampleTime(t)?;
                     sample.SetSampleDuration(frame_dur)?;
+                    let sample = packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")?;
                     writer.WriteSample(vs, &sample).context("write video")?;
                     video_frames += 1;
                     done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
@@ -832,6 +836,31 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(())
+}
+
+/// Copies a decoded NV12 frame into a plain system-memory sample of exactly
+/// `w`×`h`. Some decoders (the AV1 one with Luma's own recordings) hand over
+/// 2D buffers whose current length is 0, or rows with padding: the H.264
+/// encoder refuses both with "The parameter is incorrect".
+unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64) -> Result<IMFSample> {
+    let size = (w * h * 3 / 2) as usize;
+    let mut data = vec![0u8; size];
+    let buf = sample.GetBufferByIndex(0)?;
+    let mut copied = false;
+    if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+        // The buffer knows its own plane layout: let it pack the frame.
+        if b2.GetContiguousLength().map(|n| n as usize == size).unwrap_or(false) {
+            copied = b2.ContiguousCopyTo(&mut data).is_ok();
+        }
+    }
+    if !copied {
+        let bytes = mf::sample_bytes(sample)?;
+        if bytes.len() < size {
+            return Err(anyhow!("frame is {} bytes, expected {size}", bytes.len()));
+        }
+        data.copy_from_slice(&bytes[..size]);
+    }
+    mf::sample_from_bytes(&data, time, dur)
 }
 
 /// A background export the UI can watch.
