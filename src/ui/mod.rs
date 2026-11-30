@@ -1439,7 +1439,8 @@ impl Render for AppView {
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 // Esc closes the clip popout (or its rename box first); Space
-                // plays or pauses its clip.
+                // plays or pauses its clip; the arrow keys go to the clip
+                // before or after it.
                 if this.page == Page::Clips && this.popout.is_some() {
                     let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                     match e.keystroke.key.as_str() {
@@ -1455,6 +1456,8 @@ impl Render for AppView {
                             editor::toggle_play(this);
                             cx.notify();
                         }
+                        "left" if !typing => clips::step_popout(this, false, window, cx),
+                        "right" if !typing => clips::step_popout(this, true, window, cx),
                         _ => {}
                     }
                     return;

@@ -133,7 +133,7 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // The video at 16:9, as big as the window allows with the details under it.
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let w = (vw - 2. * POPOUT_MARGIN).min((vh - 2. * POPOUT_MARGIN - POPOUT_DETAILS_H) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
+    let w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min((vh - 2. * POPOUT_MARGIN - POPOUT_DETAILS_H) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
     let video_h = w * 9. / 16.;
 
     let video = match super::editor::popout_video(this, &path, window, cx) {
@@ -209,7 +209,17 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 })),
             ),
         )
-        .children(more)
+        .children(more);
+    // The previous and next clips, beside the video. A click outside the
+    // card and its arrows closes the popout.
+    let (prev, next) = popout_neighbours(this, &path, cx);
+    let row = div()
+        .flex()
+        .items_start()
+        .gap(px(POPOUT_ARROW_SPACE - POPOUT_ARROW))
+        .child(popout_arrow("popout-prev", "chevron-left", prev, video_h, cx))
+        .child(card)
+        .child(popout_arrow("popout-next", "chevron-right", next, video_h, cx))
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             close_popout(this);
             cx.notify();
@@ -227,7 +237,7 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .justify_center()
             .bg(rgba(0x000000b8))
             .occlude()
-            .child(card)
+            .child(row)
             .into_any_element(),
     )
 }
@@ -237,6 +247,62 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 const POPOUT_MARGIN: f32 = 48.;
 const POPOUT_MAX_W: f32 = 1400.;
 const POPOUT_DETAILS_H: f32 = 210.;
+/// The popout's arrow buttons, and the space each one takes beside the card.
+const POPOUT_ARROW: f32 = 48.;
+const POPOUT_ARROW_SPACE: f32 = 64.;
+
+/// The clips before and after `path` on the Clips page, for the popout's arrows.
+fn popout_neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Option<PathBuf>, Option<PathBuf>) {
+    let list: Vec<&PathBuf> = shown_clips(this, cx).map(|c| &c.path).collect();
+    let Some(i) = list.iter().position(|p| p.as_path() == path) else { return (None, None) };
+    (i.checked_sub(1).map(|j| list[j].clone()), list.get(i + 1).map(|p| (*p).clone()))
+}
+
+/// A round arrow beside the popout's video, or an empty space of the same
+/// size when there is no clip on that side (so the card doesn't move).
+fn popout_arrow(id: &'static str, glyph: &'static str, to: Option<PathBuf>, video_h: f32, cx: &mut Context<AppView>) -> AnyElement {
+    let side = div().w(px(POPOUT_ARROW)).h(px(video_h)).flex_none().flex().items_center();
+    let Some(to) = to else { return side.into_any_element() };
+    side.child(
+        div()
+            .id(id)
+            .size(px(POPOUT_ARROW))
+            .rounded(px(99.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0a0a0bb0))
+            .border_1()
+            .border_color(rgba(0xf4f1ec26))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0x26262ae0)))
+            .child(icon(glyph, 24., rgb(TEXT)))
+            .on_click(cx.listener(move |this, _, window, cx| show_in_popout(this, to.clone(), window, cx))),
+    )
+    .into_any_element()
+}
+
+/// Shows the previous (`forward` false) or next clip in the popout: the
+/// arrow keys.
+pub fn step_popout(this: &mut AppView, forward: bool, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some(path) = this.popout.clone() else { return };
+    let (prev, next) = popout_neighbours(this, &path, cx);
+    if let Some(to) = if forward { next } else { prev } {
+        show_in_popout(this, to, window, cx);
+    }
+}
+
+/// Opens `path` in the popout (in place of the clip there) and plays it.
+fn show_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
+    close_menus(this);
+    this.rename = None;
+    if let Some(old) = this.popout.take() {
+        super::editor::pause_popout(this, &old);
+    }
+    this.popout = Some(path.clone());
+    super::editor::play_in_popout(this, path, window, cx);
+    cx.notify();
+}
 
 /// Closes the popout and pauses its clip.
 pub fn close_popout(this: &mut AppView) {
@@ -258,14 +324,10 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
         if this.scroll.pos() > 0.0 {
             super::scroller::glide_to(this, 0.0, cx);
         }
+        cx.notify();
     } else {
-        if let Some(old) = this.popout.take() {
-            super::editor::pause_popout(this, &old);
-        }
-        this.popout = Some(path.clone());
-        super::editor::play_in_popout(this, path, window, cx);
+        show_in_popout(this, path, window, cx);
     }
-    cx.notify();
 }
 
 /// The big clip view: the newest clip at the top of the page.
