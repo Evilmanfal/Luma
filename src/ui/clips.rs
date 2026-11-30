@@ -84,8 +84,21 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     show_preview_frame(this, window);
     let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
 
-    // The big clip is always the newest; older clips open in the popout.
-    let newest = shown.first().cloned();
+    // The big clip leaves room for the filters, a month heading and two rows
+    // of the grid below it, between 300 px (small windows) and 470 px.
+    let below = 20. + 36. + 20. + 34. + 2. * 112. + 14. + 28.;
+    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
+    this.hero_h = hero_h;
+
+    // "Recent" (the last three days) includes the big clip. The big clip is
+    // the one last hovered in "Recent", else the newest; other clips open in
+    // the popout.
+    let recent = recent_clips(this);
+    if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
+        this.hero_pick = None;
+    }
+    let newest = this.hero_pick.as_ref().and_then(|p| recent.iter().find(|c| &c.path == p)).cloned().or_else(|| shown.first().cloned());
+    this.hero_path = newest.as_ref().map(|c| c.path.clone());
     let open = this.popout.clone();
     hero_autoplay(this, newest.as_ref(), window, cx);
 
@@ -100,16 +113,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     });
 
-    // The big clip leaves room for the filters, a month heading and two rows
-    // of the grid below it, between 300 px (small windows) and 470 px.
-    let below = 20. + 36. + 20. + 34. + 2. * 112. + 14. + 28.;
-    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
-    this.hero_h = hero_h;
-
     // The big clip and the "Recent" ones beside it aren't repeated in the grid
     // (except while picking clips, where every clip has to be pickable).
-    let hero_path = newest.as_ref().map(|c| c.path.clone());
-    let recent = recent_clips(this, hero_path.as_deref());
+    let hero_path = this.hero_path.clone();
     let grid: Vec<Clip> = if this.select_mode {
         shown.clone()
     } else {
@@ -130,7 +136,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .h(px(hero_h))
                 .flex_none()
                 .child(featured(this, newest.as_ref(), cx))
-                .child(tonight(this, recent, open.as_deref(), cx)),
+                .child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
         .child(strip(this, &grid, shown.is_empty(), newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
@@ -333,7 +339,7 @@ pub fn close_popout(this: &mut AppView) {
 /// Clicking a clip in the lists: the newest is already big at the top, so
 /// scroll up to it; an older one opens in the popout and plays there.
 fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
-    let newest = shown_clips(this, cx).next().map(|c| c.path.clone());
+    let newest = this.hero_path.clone();
     close_menus(this);
     this.rename = None;
     if newest.as_ref() == Some(&path) {
@@ -677,8 +683,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 let input = cx.new(|cx| TextInput::new(cx, "Clip title", &title));
                 let fh = input.read(cx).focus_handle(cx);
                 fh.focus(window);
-                let newest = shown_clips(this, cx).next().map(|c| c.path.clone());
-                if newest.as_ref() != Some(&path) {
+                if this.hero_path.as_ref() != Some(&path) {
                     this.popout = Some(path.clone());
                 }
                 this.rename = Some((path.clone(), input));
@@ -769,23 +774,25 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
     cx.notify();
 }
 
-/// The clips just before the big one (which isn't repeated here), as many as
-/// fit beside it: "Earlier today" when they're all from today, else "Recent".
-fn recent_clips(this: &AppView, hero: Option<&std::path::Path>) -> Vec<Clip> {
+/// "Recent": the newest clips from today, yesterday and the day before, as
+/// many as fit beside the big clip.
+fn recent_clips(this: &AppView) -> Vec<Clip> {
     // Each row is 80 px (68 px picture, 12 px gap) under a ~30 px heading.
     let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 4);
-    this.library.clips.iter().filter(|c| hero != Some(c.path.as_path())).take(fits).cloned().collect()
+    let now = crate::paths::unix_now();
+    let days = [local_date(now), local_date(now - 86_400), local_date(now - 2 * 86_400)];
+    this.library.clips.iter().filter(|c| days.contains(&local_date(c.created))).take(fits).cloned().collect()
 }
 
-fn tonight(_this: &mut AppView, list: Vec<Clip>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let today = local_date(crate::paths::unix_now());
-    let heading = if !list.is_empty() && list.iter().all(|c| local_date(c.created) == today) { "Earlier today" } else { "Recent" };
-    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(section(heading));
+/// The "Recent" list beside the big clip; hovering a clip makes it the big one.
+fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(section("Recent"));
     if list.is_empty() {
-        col = col.child(muted("Your earlier clips show up here."));
+        col = col.child(muted("Clips from today, yesterday and the day before show up here."));
     }
     for c in list {
         let is_sel = open == Some(c.path.as_path());
+        let is_hero = hero == Some(c.path.as_path());
         let path = c.path.clone();
         let path_r = c.path.clone();
         let (tag, _) = tag_of(&c);
@@ -823,6 +830,17 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, open: Option<&std::path::Path>,
                         .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
                 )
+                .when(is_hero, |d| d.child(accent_ring(10.)))
+                .on_hover(cx.listener({
+                    let path = c.path.clone();
+                    move |this, hovered: &bool, _, cx| {
+                        if *hovered && this.hero_pick.as_ref() != Some(&path) {
+                            this.hero_pick = Some(path.clone());
+                            this.more_open = false;
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );

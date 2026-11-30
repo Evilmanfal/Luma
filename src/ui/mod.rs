@@ -118,6 +118,10 @@ pub struct AppView {
     pub popout: Option<PathBuf>,
     /// The big clip's height on the Clips page (it shrinks in small windows).
     pub hero_h: f32,
+    /// The clip last hovered in "Recent", shown big instead of the newest.
+    pub hero_pick: Option<PathBuf>,
+    /// The clip shown big right now (set each time the Clips page draws).
+    pub hero_path: Option<PathBuf>,
     /// The "…" menu under the big clip is open.
     pub more_open: bool,
     /// A right-click menu: which clip, and where the mouse was.
@@ -329,6 +333,8 @@ impl AppView {
             game_monitor: None,
             popout: None,
             hero_h: 470.,
+            hero_pick: None,
+            hero_path: None,
             more_open: false,
             context_menu: None,
             confirm_delete: None,
