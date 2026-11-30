@@ -14,12 +14,11 @@ use windows_sys::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
     NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
-use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, IsIconic,
     LoadImageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HICON,
-    HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOSIZE,
+    HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WNDCLASSW,
 };
 
@@ -193,13 +192,10 @@ pub fn show_window(hwnd: isize) {
 /// Puts a popover window next to the tray: above the mouse when the taskbar
 /// is at the bottom (below it when at the top, beside it when at a side),
 /// kept inside the work area of the monitor the mouse is on. Then shows it
-/// and gives it the keyboard.
-pub fn place_popover(hwnd: isize) {
+/// and gives it the keyboard. `w`, `ht`: its size in physical pixels.
+pub fn place_popover(hwnd: isize, w: i32, ht: i32) {
     unsafe {
         let h = hwnd as HWND;
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        GetWindowRect(h, &mut r);
-        let (w, ht) = (r.right - r.left, r.bottom - r.top);
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -224,7 +220,7 @@ pub fn place_popover(hwnd: isize) {
         };
         let x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
         let y = y.clamp(work.top + gap, (work.bottom - ht - gap).max(work.top));
-        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, ht, SWP_SHOWWINDOW);
         SetForegroundWindow(h);
     }
 }

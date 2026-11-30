@@ -64,10 +64,10 @@ fn height(rows: usize) -> f32 {
 /// Opens the popover by the tray icon.
 pub fn open(app: Entity<AppView>, cx: &mut App) -> Option<WindowHandle<TrayMenu>> {
     let rows = session_clips(app.read(cx)).len();
-    let h = height(rows);
+    let h_px = height(rows);
     let r = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(W), px(h)), cx))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(W), px(h_px)), cx))),
             titlebar: None,
             kind: WindowKind::PopUp,
             is_movable: false,
@@ -97,7 +97,10 @@ pub fn open(app: Entity<AppView>, cx: &mut App) -> Option<WindowHandle<TrayMenu>
                 })
                 .detach();
                 if let Some(h) = crate::tray::hwnd_of(window) {
-                    crate::tray::place_popover(h);
+                    // GPUI holds back the size of a window opened hidden until it is
+                    // activated, so set it here, in physical pixels.
+                    let s = window.scale_factor();
+                    crate::tray::place_popover(h, (W * s).round() as i32, (h_px * s).round() as i32);
                 }
                 TrayMenu { app, rows, _subs: subs }
             })
