@@ -134,3 +134,13 @@ pub fn avatar(url: &str, size: f32, cx: &mut App) -> AnyElement {
         None => div().size(px(size)).rounded(px(size)).bg(rgb(PANEL_2)).flex_none().into_any_element(),
     }
 }
+
+/// Forgets every picture GPUI has decoded (Luma went to the tray): they're
+/// read from their files again the next time they're shown. `extra`: other
+/// picture files drawn straight from disk (Medal's own thumbnails).
+pub fn free_all(extra: Vec<PathBuf>, cx: &mut App) {
+    let files: Vec<PathBuf> = state(cx).files.drain().filter_map(|(_, p)| p).collect();
+    for p in files.into_iter().chain(extra) {
+        gpui::ImageSource::from(p.as_path()).remove_asset(cx);
+    }
+}

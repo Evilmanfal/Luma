@@ -104,6 +104,11 @@ pub(crate) fn wake_frames(for_how_long: Duration) {
     }
 }
 
+/// LUMA PATCH: when true, closing the last window doesn't end the app (on
+/// Windows). Luma closes its window when it goes to the tray, to free the
+/// window's graphics memory, and opens a new one when it's shown again.
+pub static KEEP_RUNNING_WITHOUT_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const FRAME_GRACE: Duration = Duration::from_millis(250);
 
 struct WindowInvalidatorInner {

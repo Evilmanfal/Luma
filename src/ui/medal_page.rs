@@ -371,9 +371,7 @@ impl AppView {
                                 let ok = matches!(result, LoginResult::Ok(_));
                                 this.after_login(Ok(result), cx);
                                 // Back to Luma once the browser part is done.
-                                if let Some(h) = this.hwnd {
-                                    crate::tray::show_window(h);
-                                }
+                                this.show_window(cx);
                                 let _ = ok;
                                 true
                             }
@@ -2159,4 +2157,12 @@ fn loading_badge() -> AnyElement {
                 .child("Loading…"),
         )
         .into_any_element()
+}
+
+/// Closes the Medal page's players (the feed's autoplay and the ones opened
+/// ahead, and the popout): Luma went to the tray.
+pub fn free_players(this: &mut AppView) {
+    this.medal.pool.clear();
+    this.medal.autoplay = None;
+    this.medal.popout = None;
 }
