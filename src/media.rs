@@ -727,6 +727,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         };
         writer.BeginWriting().context("begin writing")?;
 
+        let mut gate = EncoderGate::new();
         let total: f64 = job.keep.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>().max(0.001);
         let mut out_t: i64 = 0; // where the current part starts in the output
         let mut done = 0.0;
@@ -785,6 +786,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     sample.SetSampleDuration(frame_dur)?;
                     let sample = packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")?;
                     writer.WriteSample(vs, &sample).context("write video")?;
+                    gate.wait(&writer, vs, cancel);
                     video_frames += 1;
                     done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
                     progress.store(((done / total) * 1000.0).min(999.0) as u32, Ordering::Relaxed);
@@ -836,6 +838,54 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
     }
     progress.store(1000, Ordering::Relaxed);
     Ok(())
+}
+
+/// Keeps the export from reading far ahead of the encoder. Throttling is off
+/// (see `MF_SINK_WRITER_DISABLE_THROTTLING`), so `WriteSample` never waits:
+/// without this, every frame not yet encoded waits in RAM uncompressed
+/// (about 3 MB each at 1080p), which used gigabytes on long clips and made
+/// the export seem done while the encoder was still catching up.
+struct EncoderGate {
+    /// Most frames allowed to wait for the encoder.
+    limit: u64,
+}
+
+impl EncoderGate {
+    const START_LIMIT: u64 = 16;
+    /// How long the encoder may make no progress before the limit goes up.
+    const STALL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn new() -> Self {
+        EncoderGate { limit: Self::START_LIMIT }
+    }
+
+    /// Waits until at most `limit` frames are waiting to be encoded. An encoder
+    /// that holds more frames back (look-ahead) raises the limit instead of
+    /// stalling the export.
+    fn wait(&mut self, writer: &IMFSinkWriter, stream: u32, cancel: &AtomicBool) {
+        let mut last_encoded = u64::MAX;
+        let mut since = std::time::Instant::now();
+        loop {
+            let mut st: MF_SINK_WRITER_STATISTICS = unsafe { std::mem::zeroed() };
+            st.cb = std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32;
+            if unsafe { writer.GetStatistics(stream, &mut st) }.is_err() {
+                return;
+            }
+            let queued = st.qwNumSamplesReceived.saturating_sub(st.qwNumSamplesEncoded);
+            if queued <= self.limit || cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if st.qwNumSamplesEncoded != last_encoded {
+                last_encoded = st.qwNumSamplesEncoded;
+                since = std::time::Instant::now();
+            } else if since.elapsed() > Self::STALL {
+                self.limit = queued + Self::START_LIMIT;
+                crate::paths::log(format!("export: the encoder holds {queued} frames back; waiting queue raised to {}", self.limit));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 }
 
 /// Copies a decoded NV12 frame into a plain system-memory sample of exactly

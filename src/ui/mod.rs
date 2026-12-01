@@ -793,6 +793,40 @@ impl AppView {
         );
     }
 
+    /// One line for luma.log: memory, and what could be using it.
+    fn memory_report(&self) -> String {
+        let mb = |b: usize| b / 1_000_000;
+        let mut parts = vec![match crate::system::process_memory() {
+            Some((private, ram)) => format!("memory: {} MB private, {} MB in RAM", mb(private), mb(ram)),
+            None => "memory: unknown".to_string(),
+        }];
+        if self.recorder.is_recording() {
+            let st = self.recorder.state();
+            let (w, h) = *self.recorder.video.size.lock();
+            let r = &self.settings.recording;
+            parts.push(format!("recording {w}x{h}@{} {} Mbit/s with {}", r.fps, r.bitrate_mbps, st.encoder));
+            let buffer = self.recorder.ring.lock().memory_bytes();
+            parts.push(format!("buffer {} MB ({:.0} s)", mb(buffer), self.recorder.buffered_secs()));
+        } else {
+            parts.push("not recording".to_string());
+        }
+        if self.recorder.session_running().is_some() {
+            parts.push("full recording".to_string());
+        }
+        if self.editor.as_ref().map(|e| e.export.is_some()).unwrap_or(false) {
+            parts.push("exporting".to_string());
+        }
+        let previews = self.hover_preview.is_some() as u8 + self.hero_preview.is_some() as u8;
+        if previews > 0 {
+            parts.push(format!("{previews} preview(s) playing"));
+        }
+        parts.push(format!("{} clips", self.library.clips.len()));
+        if self.in_tray {
+            parts.push("in tray".to_string());
+        }
+        parts.join(" | ")
+    }
+
     /// Clip length for the current game (per-game override or the normal one).
     pub fn clip_len(&self) -> u32 {
         let g = self.settings.game(&self.game_name());
@@ -974,6 +1008,11 @@ impl AppView {
                     self.overlay.toast("Disk almost full", format!("{} free where clips are saved", crate::library::human_size(free)));
                 }
             }
+        }
+        // Memory use in luma.log once a minute, with what's running, so a
+        // report of high memory comes with the cause.
+        if self.ticks % 60 == 30 {
+            crate::paths::log(self.memory_report());
         }
         // The Medal page reloads what it shows every 3 seconds while it's open.
         if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {

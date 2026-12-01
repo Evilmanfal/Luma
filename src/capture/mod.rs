@@ -100,7 +100,7 @@ impl Recorder {
     pub fn new(audio: &Audio) -> (Arc<Recorder>, async_channel::Receiver<RecorderEvent>) {
         let (tx, rx) = async_channel::unbounded();
         let r = Arc::new(Recorder {
-            ring: Arc::new(Mutex::new(Ring::new(30))),
+            ring: Arc::new(Mutex::new(Ring::new(30, 0))),
             video: Arc::new(VideoShared::default()),
             system: Arc::new(AudioShared::new(audio.system_volume, 0)),
             mic: Arc::new(AudioShared::new(audio.mic_volume, if audio.push_to_talk { audio.push_to_talk_vk } else { 0 })),
@@ -165,7 +165,7 @@ impl Recorder {
         *self.started_with.lock() = Some(wanted);
         {
             let mut ring = self.ring.lock();
-            *ring = Ring::new(cfg.keep_secs.max(5));
+            *ring = Ring::new(cfg.keep_secs.max(5), cfg.rec.bitrate_mbps.clamp(2, 150) * 1_000_000);
         }
         let clock = Instant::now();
         *self.clock.lock() = clock;

@@ -25,6 +25,12 @@ pub struct Track {
     /// set up for this stream later (see `mux.rs`).
     pub format: Option<StreamFormat>,
     bytes: usize,
+    /// A hard size limit (0 = none). Normally the time limit keeps the track
+    /// small; this only matters if the encoder stops sending keyframes, which
+    /// would otherwise let the track grow without end.
+    pub max_bytes: usize,
+    /// The size limit was hit (logged once).
+    overflowed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +62,32 @@ impl Track {
                 self.bytes -= p.data.len();
             } else {
                 break;
+            }
+        }
+        if self.max_bytes > 0 && self.bytes > self.max_bytes {
+            self.enforce_size_limit();
+        }
+    }
+
+    /// Drops the oldest packets, keyframe or not, until the track fits its
+    /// size limit, then up to the next keyframe so clips still start on one.
+    fn enforce_size_limit(&mut self) {
+        if !self.overflowed {
+            self.overflowed = true;
+            #[cfg(not(test))]
+            crate::paths::log(format!(
+                "replay buffer hit its {} MB limit (the encoder may not be sending keyframes): dropping old video",
+                self.max_bytes / 1_000_000
+            ));
+        }
+        while self.bytes > self.max_bytes && self.packets.len() > 1 {
+            let p = self.packets.pop_front().unwrap();
+            self.bytes -= p.data.len();
+        }
+        if self.packets.iter().skip(1).any(|p| p.key) {
+            while self.packets.front().map(|p| !p.key).unwrap_or(false) {
+                let p = self.packets.pop_front().unwrap();
+                self.bytes -= p.data.len();
             }
         }
     }
@@ -119,9 +151,14 @@ impl Ring {
 }
 
 impl Ring {
-    pub fn new(keep_secs: u32) -> Self {
+    /// `video_bitrate` (bit/s) sets the video track's size limit: twice what
+    /// `keep_secs` should hold at that bitrate, and at least 64 MB.
+    pub fn new(keep_secs: u32, video_bitrate: u32) -> Self {
         // Keep a little more than asked so a clip can start on a keyframe.
-        Ring { keep: (keep_secs as i64 + 3) * SEC, ..Default::default() }
+        let secs = keep_secs as usize + 3;
+        let mut ring = Ring { keep: secs as i64 * SEC, ..Default::default() };
+        ring.video.max_bytes = (2 * secs * video_bitrate as usize / 8).max(64_000_000);
+        ring
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -198,6 +235,26 @@ mod tests {
         assert!(t.packets.front().unwrap().key);
         let span = t.packets.back().unwrap().time - t.packets.front().unwrap().time;
         assert!(span >= 5 * SEC && span <= 6 * SEC + SEC / 60, "span {span}");
+    }
+
+    #[test]
+    fn size_limit_holds_without_keyframes() {
+        let mut t = Track { max_bytes: 1_000, ..Default::default() };
+        // Only the first packet is a keyframe: the time limit alone can't drop anything.
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i == 0), 5 * SEC);
+        }
+        assert!(t.bytes() <= 1_000, "bytes {}", t.bytes());
+    }
+
+    #[test]
+    fn size_limit_starts_on_a_keyframe() {
+        let mut t = Track { max_bytes: 1_000, ..Default::default() };
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i % 30 == 0), 100 * SEC);
+        }
+        assert!(t.bytes() <= 1_000, "bytes {}", t.bytes());
+        assert!(t.packets.front().unwrap().key);
     }
 
     #[test]
