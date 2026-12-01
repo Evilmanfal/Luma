@@ -1381,7 +1381,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // The video takes whatever height the window has left after the controls,
     // so it grows and shrinks with the window.
-    let player = video_surface(ed, &nav, false, false, cx).flex_1().min_w(px(0.)).rounded(px(10.));
+    let player = video_surface(ed, &nav, false, false, [10.; 4], cx).flex_1().min_w(px(0.));
 
     // Timeline: kept range, cut sections, events, playhead.
     let tl_bounds = ed.timeline.clone();
@@ -1893,7 +1893,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .w(viewport.width)
             .h(viewport.height)
             .bg(rgb(0x000000))
-            .child(video_surface(ed, &nav, false, false, cx).w_full().flex_1().min_h(px(0.)))
+            .child(video_surface(ed, &nav, false, false, [0.; 4], cx).w_full().flex_1().min_h(px(0.)))
             .child(bar)
             .into_any_element();
     }
@@ -2191,7 +2191,10 @@ pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &
 /// and the full-screen button. `in_popout`: it's the Clips page's popout.
 /// `in_feed`: the Medal feed's player: no full-screen button, and clicks are left
 /// to the feed (it opens the popout) instead of playing and pausing.
-fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popout: bool, in_feed: bool, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+/// `radius`: the corners of the card it sits in (top-left, top-right,
+/// bottom-right, bottom-left). GPUI doesn't clip children to a rounded
+/// parent, so the black box and the picture are rounded themselves.
+fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popout: bool, in_feed: bool, radius: [f32; 4], cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
     let fullscreen = ed.fullscreen;
     let (prev, next) = nav.clone();
     let video_box = ed.video_box.clone();
@@ -2199,7 +2202,24 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
     let picture = match (&ed.image, ed.video_box.get()) {
         (Some(i), Some(b)) => {
             let (fw, fh) = fit(i.size(0), b.size);
-            Some(img(i.clone()).absolute().left(px((f32::from(b.size.width) - fw) / 2.)).top(px((f32::from(b.size.height) - fh) / 2.)).w(px(fw)).h(px(fh)).object_fit(ObjectFit::Fill).into_any_element())
+            let (x, y) = ((f32::from(b.size.width) - fw) / 2., (f32::from(b.size.height) - fh) / 2.);
+            // The picture's corners are rounded only where it reaches the box's
+            // corners (no black bars there).
+            let r = |v: f32| px(if x < 1. && y < 1. { v } else { 0. });
+            Some(
+                img(i.clone())
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(fw))
+                    .h(px(fh))
+                    .rounded_tl(r(radius[0]))
+                    .rounded_tr(r(radius[1]))
+                    .rounded_br(r(radius[2]))
+                    .rounded_bl(r(radius[3]))
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+            )
         }
         // The box isn't measured yet: draw it next frame.
         (Some(_), None) => None,
@@ -2209,6 +2229,10 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
     div()
         .id("video")
         .relative()
+        .rounded_tl(px(radius[0]))
+        .rounded_tr(px(radius[1]))
+        .rounded_br(px(radius[2]))
+        .rounded_bl(px(radius[3]))
         .bg(rgb(0x000000))
         .flex()
         .items_center()
@@ -2507,12 +2531,13 @@ pub fn pause_popout(this: &mut AppView, path: &std::path::Path) {
     }
 }
 
-/// The popout's video, when `path` is the clip loaded in the player.
-pub fn popout_video(this: &mut AppView, path: &std::path::Path, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+/// The popout's video, when `path` is the clip loaded in the player, with
+/// the popout card's corners (`radius`, as for `video_surface`).
+pub fn popout_video(this: &mut AppView, path: &std::path::Path, radius: [f32; 4], window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     let ed = popout_editor(this, path)?;
     take_new_frame(ed, window);
     let ed = this.editor.as_ref()?;
-    Some(master_drag_handlers(video_surface(ed, &(None, None), true, false, cx).size_full(), cx).into_any_element())
+    Some(master_drag_handlers(video_surface(ed, &(None, None), true, false, radius, cx).size_full(), cx).into_any_element())
 }
 
 /// The Medal feed's player for `path` (a post playing by itself): the video
@@ -2529,7 +2554,7 @@ pub fn feed_video(
     take_new_frame(ed, window);
     let ed = this.editor.as_ref()?;
     Some(
-        master_drag_handlers(video_surface(ed, &(None, None), true, true, cx).size_full(), cx)
+        master_drag_handlers(video_surface(ed, &(None, None), true, true, [12.; 4], cx).size_full(), cx)
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
             .into_any_element(),
     )

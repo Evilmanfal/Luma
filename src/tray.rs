@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
     NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, IsIconic,
@@ -218,6 +219,14 @@ pub fn place_popover(hwnd: isize, w: i32, ht: i32) {
         } else {
             pt.y - ht / 2
         };
+        // GPUI's transparent window background doesn't reach the corners here,
+        // so Windows rounds the window itself and draws its border.
+        let round: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const _ as _, 4);
+        let border = crate::ui::theme::BORDER;
+        // COLORREF is 0x00BBGGRR.
+        let border: u32 = ((border & 0xff) << 16) | (border & 0xff00) | ((border >> 16) & 0xff);
+        DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as u32, &border as *const _ as _, 4);
         let x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
         let y = y.clamp(work.top + gap, (work.bottom - ht - gap).max(work.top));
         SetWindowPos(h, HWND_TOPMOST, x, y, w, ht, SWP_SHOWWINDOW);

@@ -1379,7 +1379,9 @@ pub fn popout(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
     let w = (vw - 96. - COMMENTS_W).min((vh - 96. - 190.) * 16. / 9.).min(1200.).max(320.);
     let video_h = w * 9. / 16.;
-    let Some(video) = super::editor::popout_video(this, &path, window, cx) else {
+    // The video sits in the card's top-left corner (inside its 1px border).
+    let r = 13.;
+    let Some(video) = super::editor::popout_video(this, &path, [r, 0., 0., 0.], window, cx) else {
         // The player went to another clip (one opened on the Clips page): close.
         this.medal.popout = None;
         return None;
@@ -1392,7 +1394,7 @@ pub fn popout(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
             .relative()
             .size_full()
             .child(match images::remote(&c.thumbnail, cx) {
-                Some(p) => img(p).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+                Some(p) => img(p).size_full().rounded_tl(px(r)).object_fit(gpui::ObjectFit::Contain).into_any_element(),
                 None => div().size_full().into_any_element(),
             })
             .child(loading_badge())
@@ -1454,7 +1456,7 @@ pub fn popout(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
         .flex_none()
         .flex()
         .flex_col()
-        .child(div().relative().w_full().h(px(video_h)).flex_none().bg(rgb(0x000000)).child(video).child(close))
+        .child(div().relative().w_full().h(px(video_h)).flex_none().rounded_tl(px(r)).bg(rgb(0x000000)).child(video).child(close))
         .child(
             div()
                 .flex()
