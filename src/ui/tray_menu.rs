@@ -57,7 +57,8 @@ fn session_clips(app: &AppView) -> Vec<Row> {
 /// The window's height for `rows` clips (each part below has a fixed height).
 fn height(rows: usize) -> f32 {
     let session = if rows > 0 { 8. + 26. + ROW_H * rows as f32 + 12. } else { 0. };
-    // Border, padding, status, gap, buttons, gap, session, footer, padding, border.
+    // Padding, status, gap, buttons, gap, session, footer, padding, plus 1px
+    // top and bottom that Windows' border covers.
     1. + 14. + 36. + 12. + 40. + 12. + session + 43. + 8. + 1.
 }
 
@@ -262,10 +263,9 @@ impl Render for TrayMenu {
             .pt(px(14.))
             .px(px(14.))
             .pb(px(8.))
+            // Square and borderless: Windows rounds the window and draws its
+            // border (see `tray::place_popover`).
             .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded(px(14.))
             .font_family(FONT)
             .text_color(rgb(TEXT))
             .child(head)

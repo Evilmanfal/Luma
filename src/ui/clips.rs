@@ -159,7 +159,10 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min((vh - 2. * POPOUT_MARGIN - POPOUT_DETAILS_H) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
     let video_h = w * 9. / 16.;
 
-    let video = match super::editor::popout_video(this, &path, window, cx) {
+    // The card's top corners, inside its 1px border. GPUI doesn't clip to a
+    // rounded parent, so everything in the video's box is rounded to match.
+    let r = POPOUT_RADIUS - 1.;
+    let video = match super::editor::popout_video(this, &path, [r, r, 0., 0.], window, cx) {
         Some(v) => v,
         // Not loaded (a screenshot, or renamed from the menu): the picture,
         // and for a video a play button that starts it here.
@@ -169,8 +172,8 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 None => images::clip_hero(&clip.path, clip.screenshot, cx),
             };
             let pic = match pic {
-                Some(p) => img(p).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-                None => cover(&clip, 0., cx),
+                Some(p) => img(p).size_full().rounded_t(px(r)).object_fit(ObjectFit::Contain).into_any_element(),
+                None => cover(&clip, r, cx),
             };
             let path = path.clone();
             div()
@@ -208,13 +211,13 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .w(px(w))
         .flex()
         .flex_col()
-        .rounded(px(14.))
+        .rounded(px(POPOUT_RADIUS))
         .overflow_hidden()
         .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(BORDER))
         .shadow_lg()
-        .child(div().relative().w_full().h(px(video_h)).flex_none().bg(rgb(0x000000)).child(video))
+        .child(div().relative().w_full().h(px(video_h)).flex_none().rounded_t(px(r)).bg(rgb(0x000000)).child(video))
         .child(
             div()
                 .flex()
@@ -268,6 +271,8 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 /// Space kept around the popout, its widest size, and about how tall the
 /// controls and details under its video are.
 const POPOUT_MARGIN: f32 = 48.;
+/// The popout card's corner radius.
+const POPOUT_RADIUS: f32 = 14.;
 const POPOUT_MAX_W: f32 = 1400.;
 const POPOUT_DETAILS_H: f32 = 210.;
 /// The popout's arrow buttons, and the space each one takes beside the card.
