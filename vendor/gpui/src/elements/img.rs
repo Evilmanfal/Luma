@@ -562,6 +562,25 @@ impl ImageSource {
             ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
         }
     }
+
+    /// LUMA PATCH: removes this image from the asset system and frees its
+    /// texture in every open window. Call it outside a window update (e.g.
+    /// from `App::defer`), or the window being drawn keeps its copy.
+    pub fn free(&self, cx: &mut App) {
+        match self {
+            ImageSource::Resource(resource) => {
+                if let Some(Ok(image)) = cx.take_asset::<ImgResourceLoader>(resource) {
+                    cx.drop_image(image, None);
+                }
+            }
+            ImageSource::Image(data) => {
+                if let Some(Ok(image)) = cx.take_asset::<AssetLogger<ImageDecoder>>(data) {
+                    cx.drop_image(image, None);
+                }
+            }
+            ImageSource::Custom(_) | ImageSource::Render(_) => {}
+        }
+    }
 }
 
 #[derive(Clone)]

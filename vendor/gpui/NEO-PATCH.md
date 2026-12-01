@@ -38,3 +38,9 @@ redrew the window.
 ending the message loop when the last window closes. Luma sets it so it can
 close its window when it goes to the tray (freeing the window's swap chain,
 sprite atlas and decoded pictures) and open a new one when it's shown again.
+
+`src/app.rs` adds `App::take_asset` and `src/elements/img.rs` adds
+`ImageSource::free` (both marked `LUMA PATCH`). Stock GPUI keeps every
+picture drawn with `img(path)` decoded, and its texture in the window's
+atlas, forever; `free` drops both, so Luma can cap how many thumbnails stay
+in memory while the window is open.
