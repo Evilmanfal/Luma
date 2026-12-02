@@ -42,15 +42,16 @@ fn meta_line(c: &Clip) -> String {
     parts.join(" · ")
 }
 
-/// A clip's picture filling its box (or a dark tile while it's made).
-/// A clip's picture filling its tile, with the tile's rounded corners (`radius`).
+/// A clip's whole picture in its tile, with the tile's rounded corners
+/// (`radius`). Tiles are 16:9, so a 16:9 clip fills it; any other shape gets
+/// black bars instead of being cut. A dark tile while the picture is made.
 fn cover(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
     let pic = match &c.thumb {
         Some(t) => images::small_copy(t, cx),
         None => images::clip_thumb(&c.path, c.screenshot, cx),
     };
     match pic {
-        Some(p) => img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element(),
+        Some(p) => div().size_full().rounded(px(radius)).bg(rgb(0x000000)).child(img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Contain)).into_any_element(),
         None => div().size_full().rounded(px(radius)).bg(rgb(PANEL_2)).into_any_element(),
     }
 }
@@ -80,13 +81,19 @@ pub fn neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Op
 }
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
-    let viewport_h = f32::from(window.viewport_size().height);
+    let viewport = window.viewport_size();
+    let viewport_h = f32::from(viewport.height);
     show_preview_frame(this, window);
     let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
 
+    // The page's content width, inside its side padding.
+    let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
+    let grid = GridShape::fit(page_w);
+
     // The big clip leaves room for the filters, a month heading and two rows
-    // of the grid below it, between 300 px (small windows) and 470 px.
-    let below = 20. + 36. + 20. + 34. + 2. * 112. + 14. + 28.;
+    // of the grid below it, between 300 px (small windows) and 470 px. It
+    // fills the row beside "Recent", cropped to fit.
+    let below = 20. + 36. + 20. + 34. + 2. * grid.row_h + GRID_GAP + 28.;
     let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
     this.hero_h = hero_h;
 
@@ -116,7 +123,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // The big clip and the "Recent" ones beside it aren't repeated in the grid
     // (except while picking clips, where every clip has to be pickable).
     let hero_path = this.hero_path.clone();
-    let grid: Vec<Clip> = if this.select_mode {
+    let grid_clips: Vec<Clip> = if this.select_mode {
         shown.clone()
     } else {
         shown.iter().filter(|c| Some(&c.path) != hero_path.as_ref() && !recent.iter().any(|r| r.path == c.path)).cloned().collect()
@@ -126,7 +133,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .flex()
         .flex_col()
         .gap(px(20.))
-        .px(px(28.))
+        .px(px(PAGE_PAD))
         .pt(px(24.))
         .pb(px(28.))
         .child(
@@ -139,7 +146,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
-        .child(strip(this, &grid, shown.is_empty(), newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
+        .child(strip(this, &grid_clips, grid, shown.is_empty(), newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
         .children(context_menu)
         .into_any_element()
 }
@@ -782,7 +789,7 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 /// "Recent": the newest clips from today, yesterday and the day before, as
 /// many as fit beside the big clip.
 fn recent_clips(this: &AppView) -> Vec<Clip> {
-    // Each row is 80 px (68 px picture, 12 px gap) under a ~30 px heading.
+    // Each row is 80 px (67.5 px picture, 12 px gap) under a ~30 px heading.
     let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 4);
     let now = crate::paths::unix_now();
     let days = [local_date(now), local_date(now - 86_400), local_date(now - 2 * 86_400)];
@@ -819,7 +826,7 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                     div()
                         .relative()
                         .w(px(120.))
-                        .h(px(68.))
+                        .h(px(67.5))
                         .flex_none()
                         .rounded(px(8.))
                         .overflow_hidden()
@@ -1016,9 +1023,34 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
 }
 
-/// Every clip as a picture, six to a row, under a heading for the month it
-/// was clipped in (like Medal); click an older one to open it in the popout.
-fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+/// Side padding of the Clips page.
+const PAGE_PAD: f32 = 28.;
+/// Space between grid tiles and rows.
+const GRID_GAP: f32 = 14.;
+/// A grid tile's narrowest width. Wider windows get more columns, not
+/// bigger tiles, so more clips show at once.
+const TILE_MIN_W: f32 = 180.;
+
+/// The clip grid for a page `width` wide: as many 16:9 tiles per row as fit
+/// at TILE_MIN_W or wider (at least 3), stretched to fill the row.
+#[derive(Clone, Copy)]
+struct GridShape {
+    cols: usize,
+    row_h: f32,
+}
+
+impl GridShape {
+    fn fit(width: f32) -> Self {
+        let cols = (((width + GRID_GAP) / (TILE_MIN_W + GRID_GAP)).floor() as usize).max(3);
+        let tile_w = (width - (cols - 1) as f32 * GRID_GAP) / cols as f32;
+        GridShape { cols, row_h: tile_w * 9. / 16. }
+    }
+}
+
+/// Every clip as a 16:9 picture, `shape.cols` to a row, under a heading for
+/// the month it was clipped in (like Medal); click an older one to open it in
+/// the popout.
+fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         // Every clip is already above (the big one and "Recent"): nothing to repeat.
         if !none_match {
@@ -1027,9 +1059,9 @@ fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
     }
-    const ROW_H: f32 = 112.;
+    let (cols, row_h) = (shape.cols, shape.row_h);
     const HEAD_H: f32 = 34.;
-    const GAP: f32 = 14.;
+    const GAP: f32 = GRID_GAP;
     enum Item {
         Month(String, usize),
         Row(std::ops::Range<usize>),
@@ -1046,13 +1078,13 @@ fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std
         items.push(Item::Month(month_label(y, m), j - i));
         let mut k = i;
         while k < j {
-            let end = (k + 6).min(j);
+            let end = (k + cols).min(j);
             items.push(Item::Row(k..end));
             k = end;
         }
         i = j;
     }
-    let heights: Vec<f32> = items.iter().map(|it| if matches!(it, Item::Month(..)) { HEAD_H } else { ROW_H }).collect();
+    let heights: Vec<f32> = items.iter().map(|it| if matches!(it, Item::Month(..)) { HEAD_H } else { row_h }).collect();
     // Only the items on screen (and a little either side) are built; the rest
     // are empty space of the same height. Hundreds of tiles otherwise make
     // every scroll frame slow. Until the grid's place is known: the first few.
@@ -1106,14 +1138,14 @@ fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std
                     .relative()
                     .flex_1()
                     .min_w(px(0.))
-                    .h(px(112.))
+                    .h(px(row_h))
                     .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .child(cover(c, 10., cx))
                     // Hovered for a moment: the clip plays here, muted.
                     .children(this.hover_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone()).map(|i| {
-                        div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover))
+                        div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(10.)).object_fit(ObjectFit::Contain))
                     }))
                     // Darkens the bottom for the title, exactly over the picture.
                     .child(
@@ -1171,10 +1203,10 @@ fn strip(this: &mut AppView, shown: &[Clip], none_match: bool, hero: Option<&std
             );
         }
         // Keep a short row's tiles the same width as the others.
-        for _ in row.len()..6 {
+        for _ in row.len()..cols {
             r = r.child(div().flex_1().min_w(px(0.)));
         }
-        col = col.child(r.h(px(ROW_H)).flex_none());
+        col = col.child(r.h(px(row_h)).flex_none());
     }
     if visible.end < items.len() {
         col = col.child(space(visible.end..items.len()));
