@@ -20,6 +20,10 @@ use super::ring::{Packet, Ring, StreamFormat, SEC};
 
 pub const RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
+/// The longest gap filled with silence (48 kHz frames): 10 s. Loopback sends
+/// nothing while nothing plays, so short gaps are normal. A longer one means
+/// the PC slept or the thread stalled, and the track skips ahead instead.
+const MAX_SILENCE_FILL: i64 = 10 * RATE as i64;
 const AAC_BYTES_PER_SEC: u32 = 24_000; // 192 kbit/s
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,9 +491,15 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
             // so the track keeps time with the video.
             let expected = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
             let have = written + (pending.len() / CHANNELS as usize) as i64 + at48.len() as i64;
-            if expected - have > (RATE / 20) as i64 {
-                let gap = (expected - have) as usize;
-                at48.extend(std::iter::repeat([0.0, 0.0]).take(gap));
+            let behind = expected - have;
+            if behind > MAX_SILENCE_FILL {
+                // The PC slept (the clock keeps counting) or the thread stalled:
+                // skip ahead, like the video thread does. Filling hours of sleep
+                // with silence used gigabytes and a whole CPU core.
+                crate::paths::log(format!("{source:?} audio: {:.0} s behind (the PC slept?), skipping ahead", behind as f64 / RATE as f64));
+                written += behind;
+            } else if behind > (RATE / 20) as i64 {
+                at48.extend(std::iter::repeat([0.0, 0.0]).take(behind as usize));
             }
             if let Some(d) = denoise.as_mut() {
                 d.process(&mut at48);

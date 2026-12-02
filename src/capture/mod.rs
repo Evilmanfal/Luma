@@ -85,6 +85,9 @@ pub struct Recorder {
     /// A full-length recording: when its file really started (None while it
     /// waits for the first picture with sound), and what it's for.
     session: Mutex<Option<(Option<Instant>, ClipRequest)>>,
+    /// When recording stopped because the PC is going to sleep or shutting
+    /// down: it doesn't start again until the PC wakes up (see `start`).
+    power_paused: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,7 +103,7 @@ impl Recorder {
     pub fn new(audio: &Audio) -> (Arc<Recorder>, async_channel::Receiver<RecorderEvent>) {
         let (tx, rx) = async_channel::unbounded();
         let r = Arc::new(Recorder {
-            ring: Arc::new(Mutex::new(Ring::new(30))),
+            ring: Arc::new(Mutex::new(Ring::new(30, 0))),
             video: Arc::new(VideoShared::default()),
             system: Arc::new(AudioShared::new(audio.system_volume, 0)),
             mic: Arc::new(AudioShared::new(audio.mic_volume, if audio.push_to_talk { audio.push_to_talk_vk } else { 0 })),
@@ -112,6 +115,7 @@ impl Recorder {
             failed_at: Mutex::new(None),
             started_with: Mutex::new(None),
             session: Mutex::new(None),
+            power_paused: Mutex::new(None),
         });
         (r, rx)
     }
@@ -162,10 +166,17 @@ impl Recorder {
         if self.failed_at.lock().map(|t| t.elapsed() < Duration::from_secs(20)).unwrap_or(false) {
             return;
         }
+        // Paused for sleep: wait for the wake-up. If that message never comes,
+        // 30 s on the clock also ends the pause. The clock counts the sleep, so
+        // that's right after waking, and a cancelled sleep doesn't stop
+        // recording for good.
+        if self.power_paused.lock().map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(false) {
+            return;
+        }
         *self.started_with.lock() = Some(wanted);
         {
             let mut ring = self.ring.lock();
-            *ring = Ring::new(cfg.keep_secs.max(5));
+            *ring = Ring::new(cfg.keep_secs.max(5), cfg.rec.bitrate_mbps.clamp(2, 150) * 1_000_000);
         }
         let clock = Instant::now();
         *self.clock.lock() = clock;
@@ -310,6 +321,30 @@ impl Recorder {
         let _ = self.events.try_send(RecorderEvent::Stopped);
     }
 
+    /// The PC is going to sleep or shutting down: stops recording until it's
+    /// awake again. A full-length recording ends and is saved; the replay
+    /// buffer is emptied (what's in it would be hours old after the sleep).
+    pub fn pause_for_power(&self) {
+        *self.power_paused.lock() = Some(Instant::now());
+        if self.is_recording() {
+            crate::paths::log("the PC is going to sleep or shutting down: recording paused");
+        }
+        self.stop();
+    }
+
+    /// The PC woke up: recording may start again.
+    pub fn resume_after_power(&self) {
+        *self.power_paused.lock() = None;
+    }
+
+    /// Waits, up to `max`, for a full-length recording's file to be finished.
+    pub fn wait_for_session(&self, max: Duration) {
+        let t = Instant::now();
+        while self.session.lock().is_some() && t.elapsed() < max {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The recorder's clock right now (100 ns since start).
     pub fn now(&self) -> i64 {
         self.clock.lock().elapsed().as_nanos() as i64 / 100
@@ -355,7 +390,14 @@ impl Recorder {
     }
 
     /// How long the full-length recording has run (zero while it's starting).
+    /// None once it's stopped, even while its file is still being finished:
+    /// after a sleep, that must not count as recording (and start the replay
+    /// buffer again with no game open).
     pub fn session_running(&self) -> Option<Duration> {
+        let receiving = self.ring.lock().tap.is_some();
+        if !receiving {
+            return None;
+        }
         self.session.lock().as_ref().map(|(t, _)| t.map(|t| t.elapsed()).unwrap_or(Duration::ZERO))
     }
 

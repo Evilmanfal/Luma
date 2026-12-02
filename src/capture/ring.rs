@@ -25,6 +25,12 @@ pub struct Track {
     /// set up for this stream later (see `mux.rs`).
     pub format: Option<StreamFormat>,
     bytes: usize,
+    /// A hard size limit (0 = none). Normally the time limit keeps the track
+    /// small; this only matters if the encoder stops sending keyframes, which
+    /// would otherwise let the track grow without end.
+    pub max_bytes: usize,
+    /// The size limit was hit (logged once).
+    overflowed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +41,12 @@ pub enum StreamFormat {
 
 impl Track {
     pub fn push(&mut self, p: Packet, keep: i64) {
+        // A jump longer than the whole buffer (the PC slept): everything before
+        // it is too old for any clip. Kept, the last keyframe before the jump
+        // made the next clip span the whole sleep as one frozen picture.
+        if self.packets.back().map(|last| p.time - last.time > keep).unwrap_or(false) {
+            self.clear();
+        }
         self.bytes += p.data.len();
         self.packets.push_back(p);
         let newest = self.packets.back().map(|p| p.time).unwrap_or(0);
@@ -58,6 +70,32 @@ impl Track {
                 break;
             }
         }
+        if self.max_bytes > 0 && self.bytes > self.max_bytes {
+            self.enforce_size_limit();
+        }
+    }
+
+    /// Drops the oldest packets, keyframe or not, until the track fits its
+    /// size limit, then up to the next keyframe so clips still start on one.
+    fn enforce_size_limit(&mut self) {
+        if !self.overflowed {
+            self.overflowed = true;
+            #[cfg(not(test))]
+            crate::paths::log(format!(
+                "replay buffer hit its {} MB limit (the encoder may not be sending keyframes): dropping old video",
+                self.max_bytes / 1_000_000
+            ));
+        }
+        while self.bytes > self.max_bytes && self.packets.len() > 1 {
+            let p = self.packets.pop_front().unwrap();
+            self.bytes -= p.data.len();
+        }
+        if self.packets.iter().skip(1).any(|p| p.key) {
+            while self.packets.front().map(|p| !p.key).unwrap_or(false) {
+                let p = self.packets.pop_front().unwrap();
+                self.bytes -= p.data.len();
+            }
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -70,19 +108,19 @@ impl Track {
 
     /// Packets in `[from, to)`; video starts at the last keyframe at or before `from`.
     pub fn range(&self, from: i64, to: i64, need_key: bool) -> Vec<Packet> {
-        let mut start = 0;
+        let mut start = None;
         for (i, p) in self.packets.iter().enumerate() {
             if p.time > from {
                 break;
             }
             if !need_key || p.key {
-                start = i;
+                start = Some(i);
             }
         }
-        // If nothing is at or before `from`, start at the first usable packet.
-        if self.packets.get(start).map(|p| p.time > from).unwrap_or(false) && need_key {
-            start = self.packets.iter().position(|p| p.key).unwrap_or(0);
-        }
+        // Nothing usable at or before `from` (the buffer starts after it, or
+        // starts on a non-keyframe after the PC woke up): start at the first
+        // usable packet, never on a picture that can't be decoded alone.
+        let start = start.unwrap_or_else(|| if need_key { self.packets.iter().position(|p| p.key).unwrap_or(0) } else { 0 });
         self.packets.iter().skip(start).take_while(|p| p.time < to).cloned().collect()
     }
 
@@ -119,9 +157,14 @@ impl Ring {
 }
 
 impl Ring {
-    pub fn new(keep_secs: u32) -> Self {
+    /// `video_bitrate` (bit/s) sets the video track's size limit: twice what
+    /// `keep_secs` should hold at that bitrate, and at least 64 MB.
+    pub fn new(keep_secs: u32, video_bitrate: u32) -> Self {
         // Keep a little more than asked so a clip can start on a keyframe.
-        Ring { keep: (keep_secs as i64 + 3) * SEC, ..Default::default() }
+        let secs = keep_secs as usize + 3;
+        let mut ring = Ring { keep: secs as i64 * SEC, ..Default::default() };
+        ring.video.max_bytes = (2 * secs * video_bitrate as usize / 8).max(64_000_000);
+        ring
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -198,6 +241,43 @@ mod tests {
         assert!(t.packets.front().unwrap().key);
         let span = t.packets.back().unwrap().time - t.packets.front().unwrap().time;
         assert!(span >= 5 * SEC && span <= 6 * SEC + SEC / 60, "span {span}");
+    }
+
+    #[test]
+    fn size_limit_holds_without_keyframes() {
+        let mut t = Track { max_bytes: 1_000, ..Default::default() };
+        // Only the first packet is a keyframe: the time limit alone can't drop anything.
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i == 0), 5 * SEC);
+        }
+        assert!(t.bytes() <= 1_000, "bytes {}", t.bytes());
+    }
+
+    #[test]
+    fn size_limit_starts_on_a_keyframe() {
+        let mut t = Track { max_bytes: 1_000, ..Default::default() };
+        for i in 0..600 {
+            t.push(pkt(i * SEC / 60, i % 30 == 0), 100 * SEC);
+        }
+        assert!(t.bytes() <= 1_000, "bytes {}", t.bytes());
+        assert!(t.packets.front().unwrap().key);
+    }
+
+    #[test]
+    fn a_jump_in_time_drops_what_came_before() {
+        let mut t = Track::default();
+        for i in 0..120 {
+            t.push(pkt(i * SEC / 60, i % 60 == 0), 5 * SEC);
+        }
+        // The PC sleeps for 44 minutes; the first picture after it isn't a keyframe.
+        let wake = 44 * 60 * SEC;
+        for i in 0..120 {
+            t.push(pkt(wake + i * SEC / 60, i % 60 == 30), 5 * SEC);
+        }
+        assert!(t.packets.iter().all(|p| p.time >= wake));
+        // A clip from just after waking starts on the first keyframe after it.
+        let r = t.range(wake, wake + 2 * SEC, true);
+        assert!(r[0].key && r[0].time >= wake);
     }
 
     #[test]
