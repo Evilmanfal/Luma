@@ -153,6 +153,8 @@ pub struct AppView {
     pub phrase_input: Entity<TextInput>,
     pub sound_input: Entity<TextInput>,
     pub settings_section: settings_page::Section,
+    /// The settings dropdown that's open (its id).
+    pub settings_menu: Option<&'static str>,
     voice: Option<crate::voice::VoiceClipper>,
     pub voice_error: Option<String>,
     voice_rx: async_channel::Receiver<()>,
@@ -355,6 +357,7 @@ impl AppView {
             phrase_input,
             sound_input,
             settings_section: settings_page::Section::Recorder,
+            settings_menu: None,
             voice: None,
             voice_error: None,
             voice_rx: voice_rx.clone(),
