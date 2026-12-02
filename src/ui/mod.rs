@@ -104,6 +104,10 @@ pub struct AppView {
     pub view_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The filters row's top in page coordinates (to tell when it's scrolled out of sight).
     pub filters_top: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The header tabs' places on screen ((x, width) by tab_index; [4] is the tab row's x),
+    /// and the highlight sliding between them.
+    tab_bounds: std::rc::Rc<std::cell::RefCell<[Option<(f32, f32)>; 5]>>,
+    tab_slide: std::cell::RefCell<TabSlide>,
     /// The Clips grid's drag-to-select box, hovered month, and where a rename box is.
     pub clips_ui: clips::ClipsUi,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
@@ -343,6 +347,8 @@ impl AppView {
             view_open: false,
             view_btn: Default::default(),
             filters_top: Default::default(),
+            tab_bounds: Default::default(),
+            tab_slide: Default::default(),
             clips_ui: Default::default(),
             rename: None,
             custom_edit: None,
@@ -1527,10 +1533,29 @@ impl AppView {
     }
 
     /// The top bar: logo, page tabs, search, recording pill and the save buttons.
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The active tab's highlight slides from tab to tab. Each tab's place
+        // is measured as it's drawn; until it is, the active tab is lit by itself.
+        let bounds = *self.tab_bounds.borrow();
+        let active_ix = tab_index(self.page);
+        let slide = match (bounds[active_ix], bounds[4]) {
+            (Some((x, w)), Some((row_x, _))) => {
+                let (pos, moving) = self.tab_slide.borrow_mut().aim((x - row_x, w));
+                if moving {
+                    window.request_animation_frame();
+                }
+                Some(pos)
+            }
+            _ => None,
+        };
+        let highlight = slide.map(|(x, w)| div().absolute().top_0().bottom_0().left(px(x)).w(px(w)).rounded(px(8.)).bg(rgb(PANEL_2)));
         let tab = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
+            let cell = self.tab_bounds.clone();
+            let ix = tab_index(page);
+            let lit = active && slide.is_none();
             div()
                 .id(id)
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1538,7 +1563,9 @@ impl AppView {
                 .py(px(8.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+                .child(gpui::canvas(move |b, _, _| cell.borrow_mut()[ix] = Some((f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0())
+                .when(lit, |d| d.bg(rgb(PANEL_2)))
+                .when(active, |d| d.text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                 .child(label)
                 .children(badge.map(|b| {
@@ -1672,10 +1699,16 @@ impl AppView {
             )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .gap(px(4.))
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child({
+                        let cell = self.tab_bounds.clone();
+                        gpui::canvas(move |b, _, _| cell.borrow_mut()[4] = Some((f32::from(b.origin.x), 0.)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
+                    })
+                    .children(highlight)
                     .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
                     // (A Medal clip plays in the Medal page's popout: no tab for it.)
                     .when(self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
@@ -1946,7 +1979,7 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
-            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
+            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
@@ -1957,6 +1990,58 @@ impl Render for AppView {
 
 /// The height of the bar with the tabs at the top of the window.
 pub const HEADER_H: f32 = 56.;
+
+/// A page's tab, by position in the header (4 is the tab row itself).
+fn tab_index(page: Page) -> usize {
+    match page {
+        Page::Clips => 0,
+        Page::Editor => 1,
+        Page::Medal => 2,
+        Page::Settings => 3,
+    }
+}
+
+/// The header's sliding tab highlight: where it's going (x and width, from
+/// the tab row's left), where it set off from, and when.
+#[derive(Default)]
+pub struct TabSlide {
+    from: (f32, f32),
+    to: Option<(f32, f32)>,
+    start: Option<Instant>,
+}
+
+impl TabSlide {
+    const TIME: f32 = 0.24;
+
+    /// Heads for `target` (starting a slide when it changes); returns where
+    /// the highlight is now, and whether it's still moving.
+    fn aim(&mut self, target: (f32, f32)) -> ((f32, f32), bool) {
+        let now = Instant::now();
+        match self.to {
+            // The first time: just be there.
+            None => self.to = Some(target),
+            Some(to) if (to.0 - target.0).abs() > 0.5 || (to.1 - target.1).abs() > 0.5 => {
+                self.from = self.at(now).0;
+                self.to = Some(target);
+                self.start = Some(now);
+            }
+            _ => {}
+        }
+        self.at(now)
+    }
+
+    fn at(&self, now: Instant) -> ((f32, f32), bool) {
+        let to = self.to.unwrap_or_default();
+        let Some(start) = self.start else { return (to, false) };
+        let t = now.duration_since(start).as_secs_f32() / Self::TIME;
+        if t >= 1. {
+            return (to, false);
+        }
+        // Ease-out cubic.
+        let e = 1. - (1. - t).powi(3);
+        ((self.from.0 + (to.0 - self.from.0) * e, self.from.1 + (to.1 - self.from.1) * e), true)
+    }
+}
 
 pub type Shared<T> = Arc<Mutex<T>>;
 

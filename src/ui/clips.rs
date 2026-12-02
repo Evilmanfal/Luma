@@ -151,17 +151,22 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // the one last hovered in "Recent", else the newest (whatever the sort
     // order); other clips open in the popout. "Recent" can be hidden, and the
     // big clip then takes its room.
-    let show_recent = !this.settings.clips.hide_recent;
+    // Both can be turned off in Settings, leaving just the filters and the grid.
+    let show_top = !this.settings.clips.hide_top;
+    let show_recent = show_top && !this.settings.clips.hide_recent;
     let recent = if show_recent { recent_clips(this) } else { Vec::new() };
     if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
         this.hero_pick = None;
     }
-    let newest = this
-        .hero_pick
-        .as_ref()
-        .and_then(|p| recent.iter().find(|c| &c.path == p))
-        .cloned()
-        .or_else(|| shown.iter().reduce(|a, b| if b.created > a.created { b } else { a }).cloned());
+    let newest = if !show_top {
+        None
+    } else {
+        this.hero_pick
+            .as_ref()
+            .and_then(|p| recent.iter().find(|c| &c.path == p))
+            .cloned()
+            .or_else(|| shown.iter().reduce(|a, b| if b.created > a.created { b } else { a }).cloned())
+    };
     this.hero_path = newest.as_ref().map(|c| c.path.clone());
     let open = this.popout.clone();
     hero_autoplay(this, newest.as_ref(), window, cx);
@@ -182,7 +187,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let hero_path = this.hero_path.clone();
 
     // With "Recent" hidden, a button on the big clip's corner brings it back.
-    let show_recent_btn = (!show_recent).then(|| {
+    let show_recent_btn = (show_top && !show_recent).then(|| {
         div().absolute().top(px(14.)).right(px(14.)).child(
             icon_button("recent-show", "sidebar", 36.)
                 .bg(rgba(0x0a0a0bb0))
@@ -205,17 +210,19 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .px(px(PAGE_PAD))
         .pt(px(24.))
         .pb(px(28.))
-        .child(
-            div()
-                .relative()
-                .flex()
-                .gap(px(24.))
-                .h(px(hero_h))
-                .flex_none()
-                .child(featured(this, newest.as_ref(), cx))
-                .when(show_recent, |d| d.child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)))
-                .children(show_recent_btn),
-        )
+        .when(show_top, |d| {
+            d.child(
+                div()
+                    .relative()
+                    .flex()
+                    .gap(px(24.))
+                    .h(px(hero_h))
+                    .flex_none()
+                    .child(featured(this, newest.as_ref(), cx))
+                    .when(show_recent, |d| d.child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)))
+                    .children(show_recent_btn),
+            )
+        })
         .child(filters_row)
         .child(strip(this, &shown, grid, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
         .children(drag_overlay(this, window, cx))
@@ -1444,10 +1451,9 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         .h(px(HEAD_H))
                         .flex()
                         .items_end()
-                        .gap(px(10.))
+                        .children(month_select(this, month, *n, shown_all, cx))
                         .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
-                        .child(div().pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
-                        .child(month_select(this, month, *n, shown_all, cx))
+                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && this.clips_ui.hover_month != Some(month) {
                                 this.clips_ui.hover_month = Some(month);
@@ -2115,42 +2121,52 @@ fn toggle_month(this: &mut AppView, month: (i32, u32), cx: &mut Context<AppView>
     cx.notify();
 }
 
-/// A month heading's "Select": shown while the mouse is on that month (or
-/// while picking clips); picks the whole month.
-fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> AnyElement {
+/// The month heading's select circle: its size, and the room it takes left
+/// of the month's name (circle and space).
+const MONTH_PICK: f32 = 22.;
+const MONTH_PICK_ROOM: f32 = 32.;
+
+/// A month heading's select circle, left of the month's name: it pops in
+/// while the mouse is on that month (or while picking clips), pushing the
+/// name to the right, and picks the whole month.
+fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
+    use gpui::{Animation, AnimationExt};
     let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
+    if !visible {
+        return None;
+    }
     let all = n > 0 && shown.iter().filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).all(|c| this.picked.contains(&c.path));
-    div()
+    let circle = div()
         .id(SharedString::from(format!("month-sel-{}-{}", month.0, month.1)))
+        .size_full()
+        .rounded(px(99.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .h(px(26.))
-        .px(px(8.))
-        .mb(px(-2.))
-        .rounded(px(99.))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(if all { TEXT } else { MUTED }))
+        .justify_center()
+        .border_2()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT)))
-        // Hidden, not removed, so the heading doesn't shift when it shows.
-        .when(!visible, |d| d.invisible())
-        .child(
-            div()
-                .size(px(16.))
-                .rounded(px(99.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_2()
-                .when(all, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 10., rgb(ON_ACCENT))))
-                .when(!all, |d| d.border_color(rgba(0xf4f1ec90))),
-        )
-        .child(if all { "Selected" } else { "Select month" })
+        .when(all, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 13., rgb(ON_ACCENT))))
+        .when(!all, |d| d.bg(rgba(0x0a0a0b99)).border_color(rgba(0xf4f1ecb0)).hover(|s| s.border_color(rgb(TEXT)).bg(rgb(SURFACE))))
+        .tooltip(move |_, cx| cx.new(|_| Tip(if all { "Unpick this month".into() } else { "Pick this whole month".into() })).into())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| toggle_month(this, month, cx)))
-        .into_any_element()
+        .on_click(cx.listener(move |this, _, _, cx| toggle_month(this, month, cx)));
+    // The circle grows past its size and settles back (ease-out-back: a
+    // little pop) while its slot opens, sliding the month's name right.
+    let anim = || Animation::new(std::time::Duration::from_millis(280));
+    let key = format!("{}-{}", month.0, month.1);
+    let pop = div().flex_none().flex().items_center().justify_center().child(circle).with_animation(SharedString::from(format!("month-pop-{key}")), anim(), |d, t| {
+        let (c1, c3) = (1.70158_f32, 2.70158_f32);
+        let s = (1. + c3 * (t - 1.).powi(3) + c1 * (t - 1.).powi(2)).max(0.);
+        d.size(px(MONTH_PICK * s))
+    });
+    let slot = div().flex_none().h(px(26.)).w(px(MONTH_PICK_ROOM)).flex().items_center().child(div().size(px(MONTH_PICK)).flex_none().flex().items_center().justify_center().child(pop));
+    Some(
+        slot.with_animation(SharedString::from(format!("month-open-{key}")), anim(), |d, t| {
+            let open = 1. - (1. - t).powi(3);
+            d.w(px(MONTH_PICK_ROOM * open)).opacity(open)
+        })
+        .into_any_element(),
+    )
 }
 
 /// Opens a box to type a clip's new name, at `spot`, with the old name
