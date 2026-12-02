@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +85,11 @@ pub struct Editor {
     audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>,
     audio_stop: Arc<AtomicBool>,
     audio_vol: Arc<Mutex<Vec<f32>>>,
+    /// The listening volume (0–200 %): the full-screen slider. It scales
+    /// what you hear, not the track volumes that get exported.
+    master: f32,
+    /// The listening volume before muting, to go back to on unmute.
+    master_before_mute: f32,
     /// Where the full-screen volume slider is on screen.
     master_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the video box is on screen, to fit the picture inside it.
@@ -262,6 +267,8 @@ impl Editor {
             vol_drag: None,
             vol_before_mute: vec![1.0; tracks],
             audio_vol: Arc::new(Mutex::new(volumes)),
+            master: f32::from_bits(LISTEN_VOLUME.load(Ordering::Relaxed)),
+            master_before_mute: 1.0,
             master_bounds: Rc::new(Cell::new(None)),
             video_box: Rc::new(Cell::new(None)),
             master_drag: false,
@@ -467,9 +474,17 @@ impl Editor {
         self.sync_volume();
     }
 
-    /// Hands the playback thread each track's volume.
+    /// Hands the playback thread each track's volume, times the listening volume.
     fn sync_volume(&self) {
-        *self.audio_vol.lock() = self.volumes.clone();
+        *self.audio_vol.lock() = self.volumes.iter().map(|v| v * self.master).collect();
+    }
+
+    /// Sets the listening volume, and remembers it for the next clip opened
+    /// (until Luma quits).
+    fn set_master(&mut self, v: f32) {
+        self.master = v;
+        LISTEN_VOLUME.store(v.to_bits(), Ordering::Relaxed);
+        self.sync_volume();
     }
 
     fn start_audio(&mut self, from: f64) {
@@ -1109,6 +1124,9 @@ impl Stretch {
         self.ready.pop_front().unwrap_or([0.0; 2])
     }
 }
+
+/// The listening volume last set, so the next clip opens at it too (1.0).
+static LISTEN_VOLUME: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
 /// The speed last picked, so the next clip opens at it too.
 static LAST_SPEED: AtomicU64 = AtomicU64::new(0x3ff0_0000_0000_0000); // 1.0
@@ -2081,25 +2099,17 @@ fn volume_at(b: Bounds<Pixels>, x: Pixels) -> f32 {
     if (v - 1.0).abs() < 0.04 { 1.0 } else { v }
 }
 
-/// The track the full-screen volume slider controls: the top one in the
-/// track list ("All Audio" when the clip has it), so the two always match.
-fn main_track(ed: &Editor) -> Option<usize> {
-    track_order(&ed.track_names, ed.volumes.len()).first().copied()
-}
-
 /// Sets the full-screen volume from where the mouse is on its slider.
 fn set_master_at(ed: &mut Editor, x: Pixels) {
-    let Some(k) = main_track(ed) else { return };
     let Some(b) = ed.master_bounds.get() else { return };
-    ed.volumes[k] = volume_at(b, x);
-    ed.sync_volume();
+    ed.set_master(volume_at(b, x));
 }
 
-/// The full-screen bar's volume control: a speaker (mute) and a slider for the
-/// "All Audio" track, the same setting as its slider under the clip (0–200 %).
+/// The full-screen bar's volume control: a speaker (mute) and a slider for
+/// the listening volume (0–200 %). The track sliders and the export stay as
+/// they are.
 fn master_slider(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Div {
-    let Some(k) = main_track(ed) else { return div() };
-    let v = ed.volumes[k];
+    let v = ed.master;
     let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
     let muted = v <= 0.001;
     let bounds = ed.master_bounds.clone();
@@ -2121,13 +2131,12 @@ fn master_slider(ed: &Editor, cx: &mut Context<AppView>) -> gpui::Div {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     let Some(ed) = this.editor.as_mut() else { return };
-                    if ed.volumes[k] > 0.001 {
-                        ed.vol_before_mute[k] = ed.volumes[k];
-                        ed.volumes[k] = 0.0;
+                    if ed.master > 0.001 {
+                        ed.master_before_mute = ed.master;
+                        ed.set_master(0.0);
                     } else {
-                        ed.volumes[k] = if ed.vol_before_mute[k] > 0.001 { ed.vol_before_mute[k] } else { 1.0 };
+                        ed.set_master(if ed.master_before_mute > 0.001 { ed.master_before_mute } else { 1.0 });
                     }
-                    ed.sync_volume();
                     cx.notify();
                 })),
         )
