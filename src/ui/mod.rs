@@ -99,6 +99,13 @@ pub struct AppView {
     pub quick_drag: Option<f32>,
     /// Where the Games button is on screen (to open its dropdown above it when there's no room below).
     pub games_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The Clips page's sort and grid size dropdown: open or not, and where its button is.
+    pub view_open: bool,
+    pub view_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The filters row's top in page coordinates (to tell when it's scrolled out of sight).
+    pub filters_top: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The Clips grid's drag-to-select box, hovered month, and where a rename box is.
+    pub clips_ui: clips::ClipsUi,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
@@ -331,6 +338,10 @@ impl AppView {
             quick_track: Default::default(),
             quick_drag: None,
             games_btn: Default::default(),
+            view_open: false,
+            view_btn: Default::default(),
+            filters_top: Default::default(),
+            clips_ui: Default::default(),
             rename: None,
             custom_edit: None,
             vol_drag: None,
@@ -639,6 +650,7 @@ impl AppView {
         self.context_menu = None;
         self.more_open = false;
         self.games_open = false;
+        self.view_open = false;
         self.quick_open = false;
         // Decoded pictures (thumbnails, Medal images) are kept by GPUI until told
         // otherwise; they're read from their files again when they're shown.
@@ -1884,6 +1896,13 @@ impl Render for AppView {
                     }
                     return;
                 }
+                // Esc leaves a clip name being typed on the Clips page, unchanged.
+                if this.page == Page::Clips && this.rename.is_some() && e.keystroke.key == "escape" {
+                    this.rename = None;
+                    this.focus.focus(window);
+                    cx.notify();
+                    return;
+                }
                 if this.page == Page::Clips && this.select_mode && e.keystroke.key == "escape" {
                     clips::end_select(this);
                     cx.notify();
@@ -1926,6 +1945,7 @@ impl Render for AppView {
             }))
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
             .child(page_body)
+            .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(toast)

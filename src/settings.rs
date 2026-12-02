@@ -23,6 +23,8 @@ pub struct Settings {
     pub upload: Upload,
     pub app: App,
     pub voice: Voice,
+    /// How the Clips page looks and plays.
+    pub clips: ClipsView,
     /// Extra games to record: (exe name, display name).
     pub custom_games: Vec<(String, String)>,
     /// Per-game overrides, keyed by game name.
@@ -42,6 +44,7 @@ impl Default for Settings {
             upload: Upload::default(),
             app: App::default(),
             voice: Voice::default(),
+            clips: ClipsView::default(),
             custom_games: Vec::new(),
             game_settings: BTreeMap::new(),
         }
@@ -497,6 +500,28 @@ impl Default for App {
             notification_popups: true,
             auto_update: true,
         }
+    }
+}
+
+/// The Clips page: autoplay, sort order, grid size and the "Recent" list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipsView {
+    /// The big clip at the top plays by itself (muted).
+    pub autoplay_big: bool,
+    /// A grid tile plays (muted) while the mouse rests on it.
+    pub autoplay_hover: bool,
+    /// "newest", "oldest" or "largest".
+    pub sort: String,
+    /// Bigger grid tiles (fewer to a row).
+    pub large_grid: bool,
+    /// The "Recent" list beside the big clip is hidden.
+    pub hide_recent: bool,
+}
+
+impl Default for ClipsView {
+    fn default() -> Self {
+        ClipsView { autoplay_big: true, autoplay_hover: true, sort: "newest".into(), large_grid: false, hide_recent: false }
     }
 }
 

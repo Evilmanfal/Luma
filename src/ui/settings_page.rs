@@ -28,12 +28,13 @@ pub enum Section {
     Windows,
     Voice,
     Advanced,
+    ClipsPage,
 }
 
 const SECTIONS: &[(&str, &[(Section, &str)])] = &[
     ("RECORDING", &[(Section::Recorder, "Recorder"), (Section::Quality, "Quality"), (Section::ScreenRecording, "Screen recording"), (Section::Hotkeys, "Capture hotkeys"), (Section::Audio, "Audio")]),
     ("CLIPPING", &[(Section::AutoClipping, "Auto-clipping"), (Section::GameSettings, "Custom game settings"), (Section::SoundAlerts, "Sound alerts"), (Section::Overlay, "Overlay"), (Section::Voice, "Voice clipping")]),
-    ("LIBRARY", &[(Section::Storage, "PC storage"), (Section::Uploads, "Uploads & privacy")]),
+    ("LIBRARY", &[(Section::Storage, "PC storage"), (Section::ClipsPage, "Clips page"), (Section::Uploads, "Uploads & privacy")]),
     ("ACCOUNT", &[(Section::Account, "My account"), (Section::Notifications, "Notifications")]),
     ("APP", &[(Section::Windows, "Windows settings"), (Section::Advanced, "Advanced")]),
 ];
@@ -261,6 +262,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         Section::Windows => windows_settings(this, cx),
         Section::Voice => voice(this, cx),
         Section::Advanced => advanced(this, cx),
+        Section::ClipsPage => clips_page(this, cx),
     };
     div().px(px(28.)).py(px(24.)).flex().child(nav).child(div().flex_1().min_w(px(0.)).max_w(px(860.)).child(body)).into_any_element()
 }
@@ -1001,6 +1003,17 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             group("Email & push").child(muted("Which emails and phone notifications Medal sends you is set on medal.tv.")).child(
                 div().pt(px(6.)).child(button("notes-web", "Open notification settings on medal.tv").on_click(cx.listener(|_, _, _, _| crate::win::shell_open("https://medal.tv/settings/notification-preferences")))),
             ),
+        )
+        .into_any_element()
+}
+
+fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let c = this.settings.clips.clone();
+    page("Clips page", "")
+        .child(
+            group("Autoplay")
+                .child(switch("autoplay-big", "Play the big clip by itself", "The clip at the top of the Clips page plays, muted, while Luma is in front", c.autoplay_big, cx, |t| t.settings.clips.autoplay_big = !t.settings.clips.autoplay_big))
+                .child(switch("autoplay-hover", "Play clips on hover", "A clip in the grid plays, muted, while the mouse rests on it", c.autoplay_hover, cx, |t| t.settings.clips.autoplay_hover = !t.settings.clips.autoplay_hover)),
         )
         .into_any_element()
 }
