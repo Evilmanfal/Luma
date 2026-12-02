@@ -96,6 +96,8 @@ pub struct AppView {
     /// When a dropdown last closed from a click outside it. A click on its
     /// own button closes it that way first; the button then doesn't reopen it.
     menu_closed_at: Option<Instant>,
+    /// A redraw for the sound level meters is on its way.
+    level_tick: bool,
     rec_pill: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub games_search: Entity<TextInput>,
     /// The editor's quick clip picker (beside Close): open or not, and its list's scroll.
@@ -348,6 +350,7 @@ impl AppView {
             games_open: false,
             rec_menu: false,
             menu_closed_at: None,
+            level_tick: false,
             rec_pill: Default::default(),
             games_search,
             quick_open: false,
@@ -671,6 +674,7 @@ impl AppView {
         self.more_open = false;
         self.games_open = false;
         self.rec_menu = false;
+        self.recorder.monitor_levels(false, &self.settings.audio);
         self.view_open = false;
         self.quick_open = false;
         // Decoded pictures (thumbnails, Medal images) are kept by GPUI until told
@@ -922,6 +926,25 @@ impl AppView {
 
     fn play(&self, a: Alert) {
         sounds::play(a, &self.settings.sounds);
+    }
+
+    /// The sound level meters (the status menu and the Audio settings) read the
+    /// audio devices only while one of them is on screen, and redraw about 20
+    /// times a second meanwhile. Everything stops once they're closed.
+    fn update_level_meters(&mut self, cx: &mut Context<Self>) {
+        let showing = self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio);
+        self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
+        if showing && !self.level_tick {
+            self.level_tick = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.level_tick = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// A dropdown closed because of a click outside it.
@@ -1711,28 +1734,6 @@ impl AppView {
             .child(icons::icon("search", 16., rgb(MUTED)))
             .child(div().flex_1().min_w(px(0.)).child(self.search.clone()));
 
-        let session_btn = match session {
-            Some(_) => div()
-                .id("session-stop")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(36.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .bg(rgba(0xff5a3c26))
-                .text_color(rgb(ACCENT))
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xff5a3c40)))
-                .child(icons::icon("stop", 14., rgb(ACCENT)))
-                .child("Stop")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-            None => icon_button("session-start", "film", 36.)
-                .tooltip(|_, cx| cx.new(|_| Tip("Start a full-length recording".into())).into())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-        };
 
         div()
             .h(px(HEADER_H))
@@ -1816,10 +1817,6 @@ impl AppView {
                     .occlude()
                     .child({
                         // Under the pill, lined up with its right edge.
-                        // The sound levels in it move, so it redraws while open.
-                        if self.rec_menu {
-                            window.request_animation_frame();
-                        }
                         let menu = self.rec_menu.then(|| {
                             let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
                                 let _ = e;
@@ -1832,7 +1829,6 @@ impl AppView {
                         });
                         div().relative().child(pill).children(menu)
                     })
-                    .child(session_btn)
                     .child(
                         primary("save-now", "Save clip")
                             // Dimmed while nothing is recording (it would only say so).
@@ -1875,6 +1871,7 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_level_meters(cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
         let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);

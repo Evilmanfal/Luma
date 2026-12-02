@@ -580,6 +580,61 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
     Ok(())
 }
 
+/// Reads a source only to measure how loud it is, for the level meters while
+/// nothing is recording: no encoding, no buffer, a few wake-ups a second.
+/// Stops (and sets the level back to 0) when `running` is cleared.
+pub fn monitor(cfg: AudioConfig, shared: Arc<AudioShared>, running: Arc<AtomicBool>) -> Result<()> {
+    mf::init_thread();
+    let result = unsafe { monitor_loop(&cfg, &shared, &running) };
+    shared.level.store(0, Ordering::Relaxed);
+    result
+}
+
+unsafe fn monitor_loop(cfg: &AudioConfig, shared: &AudioShared, running: &AtomicBool) -> Result<()> {
+    let (client, fmt) = open_client(cfg, shared)?;
+    let cap: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
+    let ch = fmt.channels.max(1) as usize;
+    while running.load(Ordering::Relaxed) {
+        // About 20 updates a second: enough for a meter, little CPU.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut peak = 0f32;
+        loop {
+            let n = cap.GetNextPacketSize()?;
+            if n == 0 {
+                break;
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 {
+                let samples = frames as usize * ch;
+                for idx in 0..samples {
+                    let v = if fmt.float && fmt.bits == 32 {
+                        *(data as *const f32).add(idx)
+                    } else if fmt.bits == 16 {
+                        *(data as *const i16).add(idx) as f32 / 32768.0
+                    } else if fmt.bits == 32 {
+                        *(data as *const i32).add(idx) as f32 / 2147483648.0
+                    } else {
+                        0.0
+                    };
+                    peak = peak.max(v.abs());
+                }
+            }
+            cap.ReleaseBuffer(frames)?;
+        }
+        // As it would be recorded: at its volume, and silent while push-to-talk is up.
+        let vol = shared.volume.load(Ordering::Relaxed) as f32 / 100.0;
+        let ptt = shared.ptt_vk.load(Ordering::Relaxed);
+        let level = if ptt != 0 && !crate::win::key_down(ptt as i32) { 0.0 } else { (peak * vol).min(1.0) };
+        shared.level.store((level * 1000.0) as u32, Ordering::Relaxed);
+    }
+    let _ = client.Stop();
+    Ok(())
+}
+
 /// Whether the system has a default device for this source.
 pub fn available(source: AudioSource) -> Result<()> {
     mf::init_thread();

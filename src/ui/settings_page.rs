@@ -789,7 +789,7 @@ fn full_recording(this: &AppView, cx: &mut Context<AppView>) -> Div {
         .items_center()
         .gap(px(16.))
         .child(div().flex_1().min_w(px(0.)).child(muted(format!(
-            "Records everything until you stop it, alongside the replay buffer. Start or stop it with {} or the button at the top.",
+            "Records everything until you stop it, alongside the replay buffer. Start or stop it with {} or from the status menu at the top.",
             this.settings.hotkeys.toggle_session.label()
         ))))
         .child(

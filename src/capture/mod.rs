@@ -88,6 +88,9 @@ pub struct Recorder {
     /// When recording stopped because the PC is going to sleep or shutting
     /// down: it doesn't start again until the PC wakes up (see `start`).
     power_paused: Mutex<Option<Instant>>,
+    /// The level meters' own audio readers while nothing records: their run
+    /// flag and the settings they were opened with.
+    monitor: Mutex<Option<(Arc<AtomicBool>, String)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,12 +119,53 @@ impl Recorder {
             started_with: Mutex::new(None),
             session: Mutex::new(None),
             power_paused: Mutex::new(None),
+            monitor: Mutex::new(None),
         });
         (r, rx)
     }
 
     pub fn state(&self) -> State {
         self.state.lock().clone()
+    }
+
+    /// Keeps the level meters moving while the menu or Audio settings show them:
+    /// `want` true opens light readers for the mic and game sound (unless the
+    /// recording already measures them); false, or a recording starting, closes them.
+    pub fn monitor_levels(&self, want: bool, audio: &Audio) {
+        let want = want && !self.is_recording();
+        let key = format!("{}|{}|{}|{}", audio.system_audio, audio.output_device, audio.microphone, audio.mic_device);
+        let mut m = self.monitor.lock();
+        if let Some((stop, k)) = m.as_ref() {
+            if want && *k == key {
+                return;
+            }
+            stop.store(false, Ordering::Relaxed);
+        }
+        *m = None;
+        if !want {
+            return;
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false };
+        let sources = [
+            (audio.system_audio, audio::AudioConfig { device: audio.output_device.clone(), ..base.clone() }, self.system.clone()),
+            (audio.microphone, audio::AudioConfig { source: audio::AudioSource::Mic, device: audio.mic_device.clone(), ..base }, self.mic.clone()),
+        ];
+        for (on, cfg, shared) in sources {
+            if !on {
+                continue;
+            }
+            let running = running.clone();
+            std::thread::Builder::new()
+                .name("luma-level-meter".into())
+                .spawn(move || {
+                    if let Err(e) = audio::monitor(cfg, shared, running) {
+                        crate::paths::log(format!("level meter: {e:#}"));
+                    }
+                })
+                .ok();
+        }
+        *m = Some((running, key));
     }
 
     pub fn is_recording(&self) -> bool {
