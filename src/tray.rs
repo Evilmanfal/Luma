@@ -38,6 +38,29 @@ pub enum TrayEvent {
 static EVENTS: Mutex<Option<async_channel::Sender<TrayEvent>>> = Mutex::new(None);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
+/// Windows is about to sleep, has woken up, or is shutting down.
+#[derive(Clone, Copy, Debug)]
+pub enum PowerEvent {
+    Suspend,
+    Resume,
+    EndSession,
+}
+
+static POWER: OnceLock<Box<dyn Fn(PowerEvent) + Send + Sync>> = OnceLock::new();
+
+/// Runs `f` for sleep, wake-up and shutdown. The tray's hidden window hears
+/// these, open window or not. `f` runs right away, on the UI thread, because
+/// Windows waits only a moment before it sleeps or shuts down.
+pub fn on_power(f: impl Fn(PowerEvent) + Send + Sync + 'static) {
+    let _ = POWER.set(Box::new(f));
+}
+
+fn power(e: PowerEvent) {
+    if let Some(f) = POWER.get() {
+        f(e);
+    }
+}
+
 const WM_TRAY: u32 = WM_APP + 1;
 /// Keyboard "select" on the icon (NIN_SELECT | NINF_KEY).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -164,6 +187,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
     if TASKBAR_CREATED.get() == Some(&msg) {
         send(TrayEvent::Readd);
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_ENDSESSION, WM_POWERBROADCAST};
+    if msg == WM_POWERBROADCAST {
+        match wparam as u32 {
+            PBT_APMSUSPEND => power(PowerEvent::Suspend),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => power(PowerEvent::Resume),
+            _ => {}
+        }
+        return 1;
+    }
+    // wparam is 0 when the shutdown or sign-out was cancelled.
+    if msg == WM_ENDSESSION && wparam != 0 {
+        power(PowerEvent::EndSession);
+        return 0;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
