@@ -33,8 +33,8 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Games, "Games", ""),
     (Section::Storage, "Storage", "Library"),
     (Section::ClipsPage, "Clips page", ""),
-    (Section::Alerts, "Alerts and overlay", "Feedback"),
-    (Section::Medal, "Medal", "Online"),
+    (Section::Alerts, "Alerts and overlay", "General"),
+    (Section::Medal, "Medal", ""),
     (Section::App, "App", ""),
 ];
 
