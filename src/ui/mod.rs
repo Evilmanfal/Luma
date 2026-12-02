@@ -637,6 +637,8 @@ impl AppView {
         self.hwnd = crate::tray::hwnd_of(window);
         self.in_tray = false;
         self.reopening = false;
+        // Folder checks were slower in the tray: catch up now.
+        self.refresh_clips(cx);
         if let Some(r) = self.editor_resume.take() {
             if let Some(clip) = self.library.clips.iter().find(|c| c.path == r.path).cloned() {
                 let mut ed = editor::Editor::open(clip, cx);
@@ -956,8 +958,10 @@ impl AppView {
         }
         // Every 3 seconds, in the background: clips added to or removed from
         // the clips folder (rescanned only when something changed), and the
-        // Medal app's clips when Medal's library changed.
-        if self.ticks % 3 == 0 {
+        // Medal app's clips when Medal's library changed. In the tray nobody's
+        // looking, so every 30 (and once more as soon as the window opens).
+        let every = if self.in_tray { 30 } else { 3 };
+        if self.ticks % every == 0 {
             self.refresh_clips(cx);
         }
         // Luma clips (new ones and edits) are added to Medal every 30 seconds.

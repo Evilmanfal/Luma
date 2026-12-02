@@ -9,10 +9,22 @@ use gpui::{div, img, prelude::*, px, AnyElement, App, Global, ObjectFit};
 
 use super::theme::*;
 
+/// How many pictures stay decoded (in memory and on the GPU) at once. A
+/// screen of the clips grid shows a few dozen; past this, the ones drawn
+/// longest ago are let go and read from their files again if scrolled back to.
+/// About 230 KB each for a 320 px thumbnail.
+const KEEP_DECODED: usize = 240;
+/// Pictures are let go in batches, so it isn't a scan on every draw.
+const EVICT_BATCH: usize = 40;
+
 #[derive(Default)]
 struct Images {
     /// None = still being made / downloaded, or failed.
     files: HashMap<String, Option<PathBuf>>,
+    /// Picture file → when it was last drawn (a counter), for the ones GPUI
+    /// may have decoded.
+    used: HashMap<PathBuf, u64>,
+    clock: u64,
 }
 
 impl Global for Images {}
@@ -34,8 +46,11 @@ fn hash(s: &str) -> u64 {
 }
 
 fn request(key: String, cx: &mut App, make: impl FnOnce() -> Option<PathBuf> + Send + 'static) -> Option<PathBuf> {
-    if let Some(s) = state(cx).files.get(&key) {
-        return s.clone();
+    if let Some(s) = state(cx).files.get(&key).cloned() {
+        if let Some(p) = &s {
+            touch(p, cx);
+        }
+        return s;
     }
     state(cx).files.insert(key.clone(), None);
     cx.spawn(async move |cx| {
@@ -49,6 +64,35 @@ fn request(key: String, cx: &mut App, make: impl FnOnce() -> Option<PathBuf> + S
     })
     .detach();
     None
+}
+
+/// Marks a picture as drawn now, and lets go of the ones drawn longest ago
+/// once more than `KEEP_DECODED` are held.
+fn touch(path: &PathBuf, cx: &mut App) {
+    let st = state(cx);
+    st.clock += 1;
+    let now = st.clock;
+    st.used.insert(path.clone(), now);
+    if st.used.len() <= KEEP_DECODED + EVICT_BATCH {
+        return;
+    }
+    let mut by_age: Vec<(u64, PathBuf)> = st.used.iter().map(|(p, t)| (*t, p.clone())).collect();
+    by_age.sort_unstable_by_key(|(t, _)| *t);
+    let n = st.used.len() - KEEP_DECODED;
+    let drop: Vec<PathBuf> = by_age.into_iter().take(n).map(|(_, p)| p).collect();
+    for p in &drop {
+        st.used.remove(p);
+    }
+    // After this draw: the window being drawn is out of GPUI's window list
+    // until it's done, so freeing now would leave its texture behind.
+    cx.defer(move |cx| {
+        for p in drop {
+            // Drawn again in the meantime? Keep it.
+            if !state(cx).used.contains_key(&p) {
+                gpui::ImageSource::from(p.as_path()).free(cx);
+            }
+        }
+    });
 }
 
 /// A clip's thumbnail file (made in the background the first time).
@@ -94,7 +138,9 @@ pub fn clip_hero(clip: &Path, screenshot: bool, cx: &mut App) -> Option<PathBuf>
 
 /// Forgets a clip's thumbnail (after an edit).
 pub fn forget_thumb(clip: &Path, cx: &mut App) {
-    state(cx).files.remove(&format!("clip:{}", clip.display()));
+    if let Some(Some(p)) = state(cx).files.remove(&format!("clip:{}", clip.display())) {
+        state(cx).used.remove(&p);
+    }
 }
 
 /// A remote image, cached on disk.
@@ -139,6 +185,7 @@ pub fn avatar(url: &str, size: f32, cx: &mut App) -> AnyElement {
 /// read from their files again the next time they're shown. `extra`: other
 /// picture files drawn straight from disk (Medal's own thumbnails).
 pub fn free_all(extra: Vec<PathBuf>, cx: &mut App) {
+    state(cx).used.clear();
     let files: Vec<PathBuf> = state(cx).files.drain().filter_map(|(_, p)| p).collect();
     for p in files.into_iter().chain(extra) {
         gpui::ImageSource::from(p.as_path()).remove_asset(cx);

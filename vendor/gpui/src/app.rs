@@ -2000,6 +2000,18 @@ impl App {
         self.loading_assets.remove(&asset_id);
     }
 
+    /// LUMA PATCH: removes an asset from GPUI's cache and returns it if it
+    /// had finished loading (so its owner can free what it holds).
+    pub fn take_asset<A: Asset>(&mut self, source: &A::Source) -> Option<A::Output> {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        let boxed = self.loading_assets.remove(&asset_id)?;
+        boxed
+            .downcast::<Shared<Task<A::Output>>>()
+            .ok()?
+            .peek()
+            .cloned()
+    }
+
     /// Asynchronously load an asset, if the asset hasn't finished loading this will return None.
     ///
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
