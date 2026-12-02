@@ -471,16 +471,18 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         None => images::clip_hero(&c.path, c.screenshot, cx),
     };
     let hero = match hero_pic {
-        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+        // Rounded like the box: overflow_hidden clips square, so square
+        // corners would show past the orange ring.
+        Some(p) => img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover).into_any_element(),
         None => cover(c, 14., cx),
     };
     // Playing by itself (muted) over the still picture, once its first frame is in.
     let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
     base.id(SharedString::from(format!("featured-{key}")))
         .child(hero)
-        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().object_fit(ObjectFit::Cover))))
+        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
-        .child(div().absolute().top_0().left_0().right_0().bottom_0().bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
+        .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
         .child(
             div().absolute().top_0().left_0().right_0().bottom(px(90.)).flex().items_center().justify_center().child(
                 div()
@@ -501,10 +503,29 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
             ),
         )
         .child(bottom)
+        .child(corner_mask(14.))
         // The same ring marks this clip in the Tonight list and the grid.
         .child(accent_ring(14.))
         .children(more_menu)
         .into_any_element()
+}
+
+/// Paints the page colour over a box's four corners, outside a curve of
+/// `radius`. GPUI clips to square boxes only, and a picture cropped to fill
+/// its box (ObjectFit::Cover) is rounded at its full size, outside the box,
+/// so its square corners would show past the rounded ring. A border of the
+/// page colour sitting just outside the box: its inner edge is the curve.
+fn corner_mask(radius: f32) -> Div {
+    let w = radius;
+    div()
+        .absolute()
+        .top(px(-w))
+        .left(px(-w))
+        .right(px(-w))
+        .bottom(px(-w))
+        .rounded(px(radius + w))
+        .border(px(w))
+        .border_color(rgb(BG))
 }
 
 /// The orange ring around the clip shown big at the top, and around the
