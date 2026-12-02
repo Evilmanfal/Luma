@@ -611,6 +611,11 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
             tracks[t].extend(floats.chunks_exact(2).map(|c| [q(c[0]), q(c[1])]));
         }
     }
+    // The tracks grew by doubling: give back the unused half (up to 2x the
+    // audio's size, which adds up on long recordings).
+    for t in &mut tracks {
+        t.shrink_to_fit();
+    }
     Ok(tracks)
 }
 

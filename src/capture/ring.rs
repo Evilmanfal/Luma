@@ -41,6 +41,12 @@ pub enum StreamFormat {
 
 impl Track {
     pub fn push(&mut self, p: Packet, keep: i64) {
+        // A jump longer than the whole buffer (the PC slept): everything before
+        // it is too old for any clip. Kept, the last keyframe before the jump
+        // made the next clip span the whole sleep as one frozen picture.
+        if self.packets.back().map(|last| p.time - last.time > keep).unwrap_or(false) {
+            self.clear();
+        }
         self.bytes += p.data.len();
         self.packets.push_back(p);
         let newest = self.packets.back().map(|p| p.time).unwrap_or(0);
@@ -102,19 +108,19 @@ impl Track {
 
     /// Packets in `[from, to)`; video starts at the last keyframe at or before `from`.
     pub fn range(&self, from: i64, to: i64, need_key: bool) -> Vec<Packet> {
-        let mut start = 0;
+        let mut start = None;
         for (i, p) in self.packets.iter().enumerate() {
             if p.time > from {
                 break;
             }
             if !need_key || p.key {
-                start = i;
+                start = Some(i);
             }
         }
-        // If nothing is at or before `from`, start at the first usable packet.
-        if self.packets.get(start).map(|p| p.time > from).unwrap_or(false) && need_key {
-            start = self.packets.iter().position(|p| p.key).unwrap_or(0);
-        }
+        // Nothing usable at or before `from` (the buffer starts after it, or
+        // starts on a non-keyframe after the PC woke up): start at the first
+        // usable packet, never on a picture that can't be decoded alone.
+        let start = start.unwrap_or_else(|| if need_key { self.packets.iter().position(|p| p.key).unwrap_or(0) } else { 0 });
         self.packets.iter().skip(start).take_while(|p| p.time < to).cloned().collect()
     }
 
@@ -255,6 +261,23 @@ mod tests {
         }
         assert!(t.bytes() <= 1_000, "bytes {}", t.bytes());
         assert!(t.packets.front().unwrap().key);
+    }
+
+    #[test]
+    fn a_jump_in_time_drops_what_came_before() {
+        let mut t = Track::default();
+        for i in 0..120 {
+            t.push(pkt(i * SEC / 60, i % 60 == 0), 5 * SEC);
+        }
+        // The PC sleeps for 44 minutes; the first picture after it isn't a keyframe.
+        let wake = 44 * 60 * SEC;
+        for i in 0..120 {
+            t.push(pkt(wake + i * SEC / 60, i % 60 == 30), 5 * SEC);
+        }
+        assert!(t.packets.iter().all(|p| p.time >= wake));
+        // A clip from just after waking starts on the first keyframe after it.
+        let r = t.range(wake, wake + 2 * SEC, true);
+        assert!(r[0].key && r[0].time >= wake);
     }
 
     #[test]
