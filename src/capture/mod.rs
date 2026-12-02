@@ -85,6 +85,9 @@ pub struct Recorder {
     /// A full-length recording: when its file really started (None while it
     /// waits for the first picture with sound), and what it's for.
     session: Mutex<Option<(Option<Instant>, ClipRequest)>>,
+    /// When recording stopped because the PC is going to sleep or shutting
+    /// down: it doesn't start again until the PC wakes up (see `start`).
+    power_paused: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,6 +115,7 @@ impl Recorder {
             failed_at: Mutex::new(None),
             started_with: Mutex::new(None),
             session: Mutex::new(None),
+            power_paused: Mutex::new(None),
         });
         (r, rx)
     }
@@ -160,6 +164,13 @@ impl Recorder {
             self.stop();
         }
         if self.failed_at.lock().map(|t| t.elapsed() < Duration::from_secs(20)).unwrap_or(false) {
+            return;
+        }
+        // Paused for sleep: wait for the wake-up. If that message never comes,
+        // 30 s on the clock also ends the pause. The clock counts the sleep, so
+        // that's right after waking, and a cancelled sleep doesn't stop
+        // recording for good.
+        if self.power_paused.lock().map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(false) {
             return;
         }
         *self.started_with.lock() = Some(wanted);
@@ -308,6 +319,30 @@ impl Recorder {
         }
         *self.started_with.lock() = None;
         let _ = self.events.try_send(RecorderEvent::Stopped);
+    }
+
+    /// The PC is going to sleep or shutting down: stops recording until it's
+    /// awake again. A full-length recording ends and is saved; the replay
+    /// buffer is emptied (what's in it would be hours old after the sleep).
+    pub fn pause_for_power(&self) {
+        *self.power_paused.lock() = Some(Instant::now());
+        if self.is_recording() {
+            crate::paths::log("the PC is going to sleep or shutting down: recording paused");
+        }
+        self.stop();
+    }
+
+    /// The PC woke up: recording may start again.
+    pub fn resume_after_power(&self) {
+        *self.power_paused.lock() = None;
+    }
+
+    /// Waits, up to `max`, for a full-length recording's file to be finished.
+    pub fn wait_for_session(&self, max: Duration) {
+        let t = Instant::now();
+        while self.session.lock().is_some() && t.elapsed() < max {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The recorder's clock right now (100 ns since start).

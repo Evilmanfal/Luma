@@ -377,6 +377,20 @@ impl AppView {
             tray_menu_closed: None,
         };
         this.setup_tray(cx);
+        // Sleep and shutdown: stop recording first. A full-length recording is
+        // saved, and the replay buffer doesn't carry the sleep into a clip.
+        {
+            let rec = this.recorder.clone();
+            crate::tray::on_power(move |e| match e {
+                crate::tray::PowerEvent::Suspend => rec.pause_for_power(),
+                crate::tray::PowerEvent::Resume => rec.resume_after_power(),
+                crate::tray::PowerEvent::EndSession => {
+                    rec.pause_for_power();
+                    // Windows ends Luma about 5 s after this: finish the file first.
+                    rec.wait_for_session(Duration::from_secs(4));
+                }
+            });
+        }
         // Updates: one may already be downloaded; otherwise look right away
         // (in the background, so starting isn't slowed), then every 6 hours.
         if let Some((v, _)) = crate::updater::staged() {
