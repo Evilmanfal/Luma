@@ -115,6 +115,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let menu = clip_menu(this, &clip, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.context_menu = None;
             this.confirm_delete = None;
+            this.confirm_unupload = None;
             cx.notify();
         }));
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
@@ -459,11 +460,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                 let path = path.clone();
                 move |this, _, _, cx| {
                     let text = input.read(cx).text().trim().to_string();
-                    if let Some(c) = this.library.get_mut(&path) {
-                        c.title = text;
-                        c.title_from_medal = false;
-                    }
-                    this.library.save();
+                    this.rename_clip(path.clone(), text, cx);
                     this.rename = None;
                     cx.notify();
                 }
@@ -597,6 +594,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
             this.more_open = !this.more_open;
             this.context_menu = None;
             this.confirm_delete = None;
+            this.confirm_unupload = None;
             cx.notify();
         })));
 
@@ -622,6 +620,7 @@ fn more_menu(this: &AppView, c: &Clip, _key: &str, cx: &mut Context<AppView>) ->
 pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
     let path = c.path.clone();
     let confirming = this.confirm_delete.as_ref() == Some(&c.path);
+    let unuploading = this.confirm_unupload.as_ref() == Some(&c.path);
     let item = |id: &'static str, ic: &'static str, label: String, color: u32| {
         div()
             .id(id)
@@ -659,6 +658,19 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 move |this, _, _, cx| {
                     close_menus(this);
                     this.set_on_profile(path.clone(), !public, cx);
+                }
+            })),
+            item("m-unupload", "x", if unuploading { "Click again to remove".into() } else { "Remove from Medal".into() }, RED).on_click(cx.listener({
+                let path = path.clone();
+                move |this, _, _, cx| {
+                    if this.confirm_unupload.as_ref() != Some(&path) {
+                        this.confirm_unupload = Some(path.clone());
+                        this.confirm_delete = None;
+                        cx.notify();
+                        return;
+                    }
+                    close_menus(this);
+                    this.remove_from_medal(path.clone(), cx);
                 }
             })),
         ]
@@ -725,6 +737,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
             move |this, _, _, cx| {
                 if this.confirm_delete.as_ref() != Some(&path) {
                     this.confirm_delete = Some(path.clone());
+                    this.confirm_unupload = None;
                     cx.notify();
                     return;
                 }
@@ -742,6 +755,7 @@ fn close_menus(this: &mut AppView) {
     this.more_open = false;
     this.context_menu = None;
     this.confirm_delete = None;
+    this.confirm_unupload = None;
 }
 
 fn toggle_favorite(this: &mut AppView, path: &std::path::Path) {
@@ -782,6 +796,7 @@ fn star_button(c: &Clip, id: SharedString, cx: &mut Context<AppView>) -> Statefu
 fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &mut Context<AppView>) {
     this.more_open = false;
     this.confirm_delete = None;
+    this.confirm_unupload = None;
     this.context_menu = Some((path, at));
     cx.notify();
 }

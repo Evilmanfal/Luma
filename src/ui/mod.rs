@@ -128,6 +128,8 @@ pub struct AppView {
     /// A right-click menu: which clip, and where the mouse was.
     pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
     pub confirm_delete: Option<PathBuf>,
+    /// "Remove from Medal" was clicked once; a second click does it.
+    pub confirm_unupload: Option<PathBuf>,
     /// Picking several clips on the Clips page (Select), and the ones picked.
     pub select_mode: bool,
     pub picked: std::collections::HashSet<PathBuf>,
@@ -344,6 +346,7 @@ impl AppView {
             more_open: false,
             context_menu: None,
             confirm_delete: None,
+            confirm_unupload: None,
             select_mode: false,
             picked: Default::default(),
             confirm_bulk_delete: false,
@@ -512,6 +515,11 @@ impl AppView {
         }
         if self.tray_menu_closed.map(|t| t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
             return;
+        }
+        // The folder isn't watched in the tray: drop clips deleted meanwhile
+        // (the popover updates when the check is done).
+        if self.in_tray {
+            self.refresh_clips(cx);
         }
         let me = cx.entity();
         gpui::App::defer(cx, move |cx| {
@@ -772,6 +780,8 @@ impl AppView {
         if !crate::medal_local::installed() {
             return;
         }
+        // Medal may have just synced down a clip Luma uploaded: link it to its file.
+        self.link_medal_uploads(cx);
         spawn_job(cx, crate::medal_local::read_clips, |this, r, cx| match r {
             Ok(list) => {
                 if this.settings.storage.show_medal_clips && this.library.sync_medal(list) {
@@ -841,6 +851,34 @@ impl AppView {
             parts.push("in tray".to_string());
         }
         parts.join(" | ")
+    }
+
+    /// Moves the oldest clips to the Recycle Bin while the library is over the
+    /// storage limit. Brings the clip list up to date with the folder first
+    /// (in the background), so clips deleted or added outside Luma are counted
+    /// right: the folder isn't checked while Luma is in the tray.
+    fn enforce_storage_limit(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.auto_delete {
+            return;
+        }
+        let dir = PathBuf::from(self.settings.clips_dir());
+        let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+        spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
+            if changed.unwrap_or(false) {
+                let dir = PathBuf::from(this.settings.clips_dir());
+                this.library.rescan(&dir);
+                this.library.save();
+                this.picked.retain(|p| p.exists());
+            }
+            let st = &this.settings.storage;
+            if !st.auto_delete {
+                return;
+            }
+            let n = this.library.enforce_limit(st.limit_gb, st.only_delete_long);
+            if n > 0 {
+                this.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
+            }
+        });
     }
 
     /// Clip length for the current game (per-game override or the normal one).
@@ -1004,12 +1042,13 @@ impl AppView {
             self.overlay.toast("Luma", msg.clone());
             self.notify(msg, true, cx);
         }
-        // Every 3 seconds, in the background: clips added to or removed from
-        // the clips folder (rescanned only when something changed), and the
-        // Medal app's clips when Medal's library changed. In the tray nobody's
-        // looking, so every 30 (and once more as soon as the window opens).
-        let every = if self.in_tray { 30 } else { 3 };
-        if self.ticks % every == 0 {
+        // Every 3 seconds while the window is open, in the background: clips
+        // added to or removed from the clips folder (rescanned only when
+        // something changed), and the Medal app's clips when Medal's library
+        // changed. Not in the tray: nobody's looking, and what reads the list
+        // there checks first (the window opening, the tray popover, the
+        // storage limit). Luma's own new clips are added as they're saved.
+        if !self.in_tray && self.ticks % 3 == 0 {
             self.refresh_clips(cx);
         }
         // Luma clips (new ones and edits) are added to Medal every 30 seconds.
@@ -1219,13 +1258,7 @@ impl AppView {
                     self.upload(path, cx);
                 }
                 self.push_to_medal(cx);
-                let st = &self.settings.storage;
-                if st.auto_delete {
-                    let n = self.library.enforce_limit(st.limit_gb, st.only_delete_long);
-                    if n > 0 {
-                        self.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
-                    }
-                }
+                self.enforce_storage_limit(cx);
                 cx.notify();
             }
             RecorderEvent::ScreenshotSaved(path) => {
@@ -1309,6 +1342,7 @@ impl AppView {
                             c.medal_public = public;
                         }
                         this.library.save();
+                        this.link_medal_uploads(cx);
                         let what = if public { "Posted to your Medal profile" } else { "Medal share link ready" };
                         if copy_link {
                             if crate::win::copy_text_to_clipboard(&content.url) {
@@ -1325,6 +1359,84 @@ impl AppView {
                 }
             },
         );
+    }
+
+    /// Points the Medal app's row for each uploaded clip at its upload, so
+    /// Medal shows the clip once (with its file) instead of twice.
+    pub fn link_medal_uploads(&mut self, cx: &mut Context<Self>) {
+        if !crate::medal_local::installed() {
+            return;
+        }
+        let ups: Vec<(PathBuf, String)> = self.library.clips.iter().filter_map(|c| c.medal_id.clone().map(|id| (c.path.clone(), id))).collect();
+        if ups.is_empty() {
+            return;
+        }
+        spawn_job(cx, move || crate::medal_local::link_uploads(&ups), |_, r, _| match r {
+            Ok(0) => {}
+            Ok(n) => crate::paths::log(format!("linked {n} uploaded clip(s) in Medal's library")),
+            Err(e) => crate::paths::log(format!("linking uploads in Medal's library: {e:#}")),
+        });
+    }
+
+    /// Renames a clip in Luma, in the Medal app's library, and on Medal if
+    /// it's uploaded. Empty = back to the automatic name.
+    pub fn rename_clip(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
+        let Some(c) = self.library.get_mut(&path) else { return };
+        c.title = text;
+        c.title_from_medal = false;
+        let title = c.display_title();
+        let id = c.medal_id.clone();
+        self.library.save();
+        if crate::medal_local::installed() {
+            let (p, id) = (path.clone(), id.clone());
+            spawn_job(cx, move || crate::medal_local::set_title(&p, id.as_deref(), &title), |_, r, _| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("renaming in Medal's library: {e:#}"));
+                }
+            });
+        }
+        if let Some(id) = id {
+            let title = self.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title()).unwrap_or_default();
+            let client = self.medal.client.clone();
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).update_content(&id, Some(&title), None), |this, r, cx| {
+                if let Err(e) = r {
+                    this.notify(format!("Renamed here, but not on Medal: {e:#}"), false, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Deletes a clip's upload from Medal. The file stays; the share link stops working.
+    pub fn remove_from_medal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(id) = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.medal_id.clone()) else { return };
+        let client = self.medal.client.clone();
+        spawn_job(
+            cx,
+            move || {
+                crate::medal::Client::snapshot(&client).delete_content(&id)?;
+                if crate::medal_local::installed() {
+                    if let Err(e) = crate::medal_local::unlink_upload(&id) {
+                        crate::paths::log(format!("unlinking upload in Medal's library: {e:#}"));
+                    }
+                }
+                anyhow::Ok(())
+            },
+            move |this, r, cx| match r {
+                Ok(()) => {
+                    if let Some(c) = this.library.get_mut(&path) {
+                        c.medal_id = None;
+                        c.medal_url = None;
+                        c.medal_public = false;
+                    }
+                    this.uploads.retain(|u| u.path != path);
+                    this.library.save();
+                    this.notify("Removed from Medal (the clip is still here)", true, cx);
+                }
+                Err(e) => this.notify(format!("Couldn't remove it from Medal: {e:#}"), false, cx),
+            },
+        );
+        cx.notify();
     }
 
     /// Puts an uploaded clip on your Medal profile, or takes it off (it keeps
