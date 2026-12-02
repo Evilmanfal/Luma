@@ -1584,16 +1584,18 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         })))
     };
 
+    let layout = choose_layout(ed, window);
+
     // Audio tracks: the name and value, then a mute button and a volume
-    // slider (0–200 %). The list scrolls when there are more than fit.
-    let mut tracks = div()
-        .id("tracks")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
+    // slider (0–200 %). Beside the video they're a list (one line each when
+    // space is short); under the controls they sit in columns.
+    let compact = matches!(layout, Layout::Side { compact: true });
+    let tracks = div().id("tracks").flex().gap(px(if compact { TRACK_GAP_COMPACT } else { TRACK_GAP }));
+    let mut tracks = match layout {
+        Layout::Below { .. } => tracks.flex_row().flex_wrap(),
+        // Only when nothing fits does the list scroll (a lot of tracks in a tiny window).
+        _ => tracks.flex_1().min_h(px(0.)).overflow_y_scroll().flex_col(),
+    }
         // Dragging keeps working when the mouse slides off the slider.
         .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             let Some(ed) = this.editor.as_mut() else { return };
@@ -1666,22 +1668,33 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 }
                 cx.notify();
             }));
-        tracks = tracks.child(
+        let name_el = div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name);
+        let value_el = div().flex_none().text_size(px(12.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) });
+        let row = if compact {
+            // One line: mute, name, slider, value.
+            div()
+                .flex_none()
+                .h(px(TRACK_H_COMPACT))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(mute_btn)
+                .child(name_el.w(px(96.)).flex_none())
+                .child(slider)
+                .child(value_el.w(px(44.)).flex().justify_end())
+        } else {
             div()
                 .flex_none()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name))
-                        .child(div().flex_none().text_size(px(12.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) })),
-                )
-                .child(div().flex().items_center().gap(px(8.)).child(mute_btn).child(slider)),
-        );
+                .child(div().flex().items_center().gap(px(8.)).child(name_el.flex_1().min_w(px(0.))).child(value_el))
+                .child(div().flex().items_center().gap(px(8.)).child(mute_btn).child(slider))
+        };
+        tracks = tracks.child(match layout {
+            Layout::Below { track_w } => row.w(px(track_w)),
+            _ => row,
+        });
     }
 
     // Export.
@@ -1739,29 +1752,28 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .flex()
         .flex_col()
         .gap(px(12.))
-        .pt(px(14.))
-        .border_t_1()
-        .border_color(rgb(BORDER))
-        .child(caps("EXPORT"))
+        .child(div().flex().items_center().justify_between().gap(px(8.)).child(caps("EXPORT")).child(muted(format!("New length {}", duration(kept)))))
         .child(sizes)
-        .child(muted(format!("New length {}", duration(kept))))
         .child(actions);
-    // The panel beside the video: audio tracks on top, export at the bottom.
-    let side_panel = div()
-        .w(px(SIDE_PANEL_W))
-        .flex_none()
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .p(px(18.))
-        .rounded(px(12.))
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .child(caps("AUDIO TRACKS"))
-        .child(tracks)
-        .child(export_box);
+    let panel = div().min_h(px(0.)).flex().p(px(PANEL_PAD)).rounded(px(12.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER));
+    let side_panel = match layout {
+        // Under the controls, across the page: audio tracks on the left, export on the right.
+        Layout::Below { .. } => panel
+            .flex_none()
+            .w_full()
+            .gap(px(PANEL_GAP))
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(14.)).child(caps("AUDIO TRACKS")).child(tracks))
+            .child(export_box.w(px(EXPORT_W)).pl(px(PANEL_GAP)).border_l_1().border_color(rgb(BORDER))),
+        // Beside the video: audio tracks on top, export at the bottom.
+        _ => panel
+            .w(px(SIDE_PANEL_W))
+            .flex_none()
+            .flex_col()
+            .gap(px(14.))
+            .child(caps("AUDIO TRACKS"))
+            .child(tracks)
+            .child(export_box.pt(px(14.)).border_t_1().border_color(rgb(BORDER))),
+    };
 
     let header = if let Some(w) = ed.watch.clone() {
         let author_id = w.author_id.clone();
@@ -1898,45 +1910,130 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .into_any_element();
     }
 
-    let watching = ed.watch.is_some();
-    // At least the window's height under the app header, so the video fills
-    // the room between the header and the controls.
+    // Exactly the window's height under the app header, so the page never
+    // scrolls: the video takes whatever room the rest leaves.
     let page_h = (f32::from(window.viewport_size().height) - super::HEADER_H).max(0.);
+    let (beside, below) = match layout {
+        Layout::Side { .. } => (Some(side_panel), None),
+        Layout::Below { .. } => (None, Some(side_panel)),
+        Layout::Watching => (None, None),
+    };
     master_drag_handlers(
         div()
             .id("editor-page")
-            .min_h(px(page_h))
-            .px(px(28.))
-            .py(px(24.))
+            .h(px(page_h))
+            .px(px(PAGE_PAD_X))
+            .py(px(PAGE_PAD_Y))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(header)
-            // The video top left and, when editing, the audio and export panel
-            // on the right; the timeline and controls run along the bottom.
+            .gap(px(ROW_GAP))
+            .child(header.flex_none().h(px(HEADER_ROW_H)))
+            // The video and, when there's room beside it, the audio and
+            // export panel; the timeline and controls run under them.
             .child(
                 div()
                     .flex()
-                    .gap(px(16.))
-                    .flex_grow()
-                    .flex_shrink_0()
-                    .flex_basis(px(0.))
-                    .min_h(px(MIN_PLAYER_H))
+                    .gap(px(PANEL_GAP))
+                    .flex_1()
+                    .min_h(px(0.))
                     .child(player)
-                    .when(!watching, |d| d.child(side_panel)),
+                    .children(beside),
             )
-            .children(lane)
-            .child(timeline)
-            .child(controls),
+            .children(lane.map(|l| l.flex_none()))
+            .child(timeline.flex_none())
+            .child(controls.flex_none().h(px(CONTROLS_H)))
+            // Short of room beside the video: the panel moves under the controls.
+            .children(below),
         cx,
     )
     .into_any_element()
 }
 
-/// The player never gets shorter than this; below it, the page scrolls.
-const MIN_PLAYER_H: f32 = 220.;
-/// The width of the audio and export panel beside the video.
+/// Where the audio and export panel goes.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// Beside the video. `compact`: one line per audio track, so it fits.
+    Side { compact: bool },
+    /// Under the controls, across the page, the tracks in columns `track_w` wide.
+    Below { track_w: f32 },
+    /// Watching someone else's clip: no panel.
+    Watching,
+}
+
+// The editor page's sizes, which `choose_layout` adds up. Text lines are
+// about 1.6 times their font size tall.
+const PAGE_PAD_X: f32 = 28.;
+const PAGE_PAD_Y: f32 = 24.;
+const ROW_GAP: f32 = 14.;
+const HEADER_ROW_H: f32 = 46.;
+const LANE_H: f32 = 26.;
+const TIMELINE_H: f32 = 46.;
+const CONTROLS_H: f32 = 36.;
+/// The audio and export panel: its width beside the video, its padding,
+/// and the space between it and the video (or between its two halves).
 const SIDE_PANEL_W: f32 = 340.;
+const PANEL_PAD: f32 = 18.;
+const PANEL_GAP: f32 = 16.;
+const CAPS_H: f32 = 18.;
+/// One audio track: name over a slider, or (compact) all on one line.
+const TRACK_H: f32 = 59.;
+const TRACK_GAP: f32 = 14.;
+const TRACK_H_COMPACT: f32 = 32.;
+const TRACK_GAP_COMPACT: f32 = 8.;
+/// The narrowest audio track column under the controls.
+const TRACK_MIN_W: f32 = 220.;
+/// The export part: heading and new length, sizes, and buttons.
+const EXPORT_H: f32 = 21. + 12. + 32. + 12. + 36.;
+const EXPORT_W: f32 = 320.;
+/// The shortest the video may get with the panel under it.
+const MIN_VIDEO_H: f32 = 140.;
+
+/// Picks where the audio and export panel goes so nothing on the page
+/// scrolls and the video is as big as it can be. Beside the video wins
+/// while it fits there (a short window uses one-line tracks); a narrow,
+/// tall window puts it under the controls, where the video gets the full
+/// width.
+fn choose_layout(ed: &Editor, window: &Window) -> Layout {
+    if ed.watch.is_some() {
+        return Layout::Watching;
+    }
+    let vp = window.viewport_size();
+    let page_w = f32::from(vp.width) - 2. * PAGE_PAD_X;
+    let page_h = f32::from(vp.height) - super::HEADER_H - 2. * PAGE_PAD_Y;
+    let lane = if ed.clip.events.is_empty() { 0. } else { LANE_H + ROW_GAP };
+    // The room the video (and the panel beside it) shares.
+    let area_h = page_h - HEADER_ROW_H - TIMELINE_H - CONTROLS_H - 3. * ROW_GAP - lane;
+
+    let n = ed.volumes.len().max(1) as f32;
+    let list_h = |h: f32, gap: f32| n * h + (n - 1.) * gap;
+    let side_h = |h: f32, gap: f32| 2. * PANEL_PAD + 2. + CAPS_H + 14. + list_h(h, gap) + 14. + 14. + 1. + EXPORT_H;
+    let side_full = side_h(TRACK_H, TRACK_GAP);
+    let side_compact = side_h(TRACK_H_COMPACT, TRACK_GAP_COMPACT);
+
+    // Under the controls: as many track columns as fit, in as few rows.
+    let tracks_w = page_w - 2. * PANEL_PAD - 2. - PANEL_GAP - EXPORT_W;
+    let cols = (((tracks_w + TRACK_GAP) / (TRACK_MIN_W + TRACK_GAP)).floor() as usize).clamp(1, n as usize);
+    let rows = (n as usize).div_ceil(cols) as f32;
+    let track_w = ((tracks_w - (cols - 1) as f32 * TRACK_GAP) / cols as f32).max(0.);
+    let below_h = 2. * PANEL_PAD + 2. + (CAPS_H + 14. + rows * TRACK_H + (rows - 1.) * TRACK_GAP).max(EXPORT_H);
+    let below_video_h = area_h - ROW_GAP - below_h;
+
+    // How much picture each layout shows, at the clip's shape.
+    let aspect = if ed.info.width > 0 && ed.info.height > 0 { ed.info.width as f32 / ed.info.height as f32 } else { 16. / 9. };
+    let shown = |w: f32, h: f32| {
+        let w = w.min(h * aspect).max(0.);
+        w * w / aspect
+    };
+    let side_fits = area_h >= side_compact;
+    let below_fits = below_video_h >= MIN_VIDEO_H;
+    let side_area = shown(page_w - PANEL_GAP - SIDE_PANEL_W, area_h);
+    let below_area = shown(page_w, below_video_h);
+    if below_fits && (!side_fits || below_area > side_area) {
+        Layout::Below { track_w }
+    } else {
+        Layout::Side { compact: area_h < side_full }
+    }
+}
 
 /// Keeps a volume drag going while the mouse moves anywhere over `el`.
 fn master_drag_handlers(el: gpui::Stateful<gpui::Div>, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
