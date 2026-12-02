@@ -390,7 +390,14 @@ impl Recorder {
     }
 
     /// How long the full-length recording has run (zero while it's starting).
+    /// None once it's stopped, even while its file is still being finished:
+    /// after a sleep, that must not count as recording (and start the replay
+    /// buffer again with no game open).
     pub fn session_running(&self) -> Option<Duration> {
+        let receiving = self.ring.lock().tap.is_some();
+        if !receiving {
+            return None;
+        }
         self.session.lock().as_ref().map(|(t, _)| t.map(|t| t.elapsed()).unwrap_or(Duration::ZERO))
     }
 
