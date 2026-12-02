@@ -41,7 +41,7 @@ impl Scroller {
         (-f32::from(self.handle.offset().y)).clamp(0.0, self.max())
     }
 
-    fn set_pos(&self, y: f32) {
+    pub fn set_pos(&self, y: f32) {
         let x = self.handle.offset().x;
         self.handle.set_offset(point(x, px(-y.clamp(0.0, self.max()))));
     }

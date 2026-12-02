@@ -3,7 +3,7 @@
 //! minus Premium/billing, Medal Cloud, quests, the Discord bot, ads and
 //! café/shared-PC modes.
 
-use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Window};
+use gpui::{canvas, deferred, div, FontWeight, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Window};
 
 use super::theme::*;
 use super::AppView;
@@ -13,29 +13,29 @@ use crate::text_input::{Submitted, TextInput};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Recorder,
-    Quality,
-    ScreenRecording,
-    Hotkeys,
     Audio,
-    SoundAlerts,
-    AutoClipping,
-    GameSettings,
-    Overlay,
+    Hotkeys,
+    AutoClip,
+    Games,
     Storage,
-    Uploads,
-    Account,
-    Notifications,
-    Windows,
-    Voice,
-    Advanced,
+    ClipsPage,
+    Alerts,
+    Medal,
+    App,
 }
 
-const SECTIONS: &[(&str, &[(Section, &str)])] = &[
-    ("RECORDING", &[(Section::Recorder, "Recorder"), (Section::Quality, "Quality"), (Section::ScreenRecording, "Screen recording"), (Section::Hotkeys, "Capture hotkeys"), (Section::Audio, "Audio")]),
-    ("CLIPPING", &[(Section::AutoClipping, "Auto-clipping"), (Section::GameSettings, "Custom game settings"), (Section::SoundAlerts, "Sound alerts"), (Section::Overlay, "Overlay"), (Section::Voice, "Voice clipping")]),
-    ("LIBRARY", &[(Section::Storage, "PC storage"), (Section::Uploads, "Uploads & privacy")]),
-    ("ACCOUNT", &[(Section::Account, "My account"), (Section::Notifications, "Notifications")]),
-    ("APP", &[(Section::Windows, "Windows settings"), (Section::Advanced, "Advanced")]),
+/// The sidebar: each section, and the small label above the first of each group.
+const SECTIONS: &[(Section, &str, &str)] = &[
+    (Section::Recorder, "Recording", "Capture"),
+    (Section::Audio, "Audio", ""),
+    (Section::Hotkeys, "Hotkeys", ""),
+    (Section::AutoClip, "Auto-clip", "Clipping"),
+    (Section::Games, "Games", ""),
+    (Section::Storage, "Storage", "Library"),
+    (Section::ClipsPage, "Clips page", ""),
+    (Section::Alerts, "Alerts and overlay", "General"),
+    (Section::Medal, "Medal", ""),
+    (Section::App, "App", ""),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,13 +49,14 @@ pub enum HotkeyField {
     PushToTalk,
 }
 
-fn page(title_text: &str, hint: &str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(div().pb(px(2.)).child(title(title_text.to_string())))
-        .when(!hint.is_empty(), |d| d.child(div().pb(px(10.)).child(muted(hint.to_string()))))
+/// A part of a settings page (its title is the section's, shown above).
+fn page(hint: &str) -> Div {
+    div().flex().flex_col().gap(px(4.)).when(!hint.is_empty(), |d| d.child(div().pb(px(10.)).child(muted(hint.to_string()))))
+}
+
+/// A heading between the parts of a page that holds more than one.
+fn subhead(text: &str) -> Div {
+    div().pt(px(20.)).pb(px(10.)).child(section(text.to_string()))
 }
 
 fn group(name: &str) -> Div {
@@ -94,37 +95,39 @@ fn choices_custom(this: &AppView, id: &'static str, current: u32, options: &[(&s
     let is_custom = !options.iter().any(|(_, v)| *v == current);
     let editing = this.custom_edit.as_ref().filter(|(k, _)| k == id).map(|(_, i)| i.clone());
     match editing {
-        Some(input) => {
-            let pick2 = pick.clone();
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("{id}-custom-edit")))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(field(input).w(px(86.)).h(px(32.)).border_color(rgb(ACCENT)))
-                    .child(muted(range.unit))
-                    .on_mouse_down_out(cx.listener(move |this, _, window, cx| commit_custom(this, id, range, &pick2, window, cx))),
-            );
-        }
+        Some(input) => row = row.child(custom_box(id, input, range, cx, pick.clone())),
         None => {
             let label = if is_custom { format!("Custom · {}", (range.show)(current)) } else { "Custom".to_string() };
-            row = row.child(chip(SharedString::from(format!("{id}-custom")), label, is_custom).on_click(cx.listener(move |this, _, window, cx| {
-                let start = this_value(this, id).to_string();
-                let input = cx.new(|cx| {
-                    let mut t = TextInput::new(cx, "", &start);
-                    t.select_everything(cx);
-                    t
-                });
-                input.read(cx).focus_handle(cx).focus(window);
-                let pick = pick.clone();
-                cx.subscribe_in(&input, window, move |this, _, _: &Submitted, window, cx| commit_custom(this, id, range, &pick, window, cx)).detach();
-                this.custom_edit = Some((id.to_string(), input));
-                cx.notify();
-            })));
+            row = row.child(chip(SharedString::from(format!("{id}-custom")), label, is_custom).on_click(cx.listener(move |this, _, window, cx| start_custom(this, id, range, pick.clone(), window, cx))));
         }
     }
     row
+}
+
+/// Opens the box for typing a custom value.
+fn start_custom(this: &mut AppView, id: &'static str, range: CustomRange, pick: impl Fn(&mut AppView, u32) + Clone + 'static, window: &mut Window, cx: &mut Context<AppView>) {
+    let start = this_value(this, id).to_string();
+    let input = cx.new(|cx| {
+        let mut t = TextInput::new(cx, "", &start);
+        t.select_everything(cx);
+        t
+    });
+    input.read(cx).focus_handle(cx).focus(window);
+    cx.subscribe_in(&input, window, move |this, _, _: &Submitted, window, cx| commit_custom(this, id, range, &pick, window, cx)).detach();
+    this.custom_edit = Some((id.to_string(), input));
+    cx.notify();
+}
+
+/// The box for a custom value while it's being typed.
+fn custom_box(id: &'static str, input: gpui::Entity<TextInput>, range: CustomRange, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, u32) + 'static) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("{id}-custom-edit")))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(field(input).w(px(86.)).h(px(32.)).border_color(rgb(ACCENT)))
+        .child(muted(range.unit))
+        .on_mouse_down_out(cx.listener(move |this, _, window, cx| commit_custom(this, id, range, &pick, window, cx)))
 }
 
 /// The current value of a setting that has a Custom box.
@@ -217,120 +220,302 @@ fn level_bar(v: u32) -> Div {
 
 pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let current = this.settings_section;
-    let mut nav = div().w(px(210.)).flex_none().flex().flex_col().gap(px(2.)).pr(px(16.));
-    for (group_name, items) in SECTIONS {
-        nav = nav.child(div().pt(px(12.)).pb(px(4.)).px(px(10.)).child(caps(group_name.to_string())));
-        for (sec, label) in *items {
-            let sec = *sec;
-            let active = current == sec;
-            nav = nav.child(
-                div()
-                    .id(SharedString::from(format!("sec-{sec:?}")))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(13.))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
-                    .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
-                    .child(label.to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_section = sec;
-                        if sec == Section::Account {
-                            this.medal.load_connections(cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+    // The section list stays put; it only scrolls by itself in a window too short for it.
+    let mut nav = div().id("settings-nav").w(px(220.)).flex_none().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).py(px(24.)).pr(px(14.)).border_r_1().border_color(rgb(LINE));
+    for (sec, label, group_label) in SECTIONS {
+        let sec = *sec;
+        let active = current == sec;
+        if !group_label.is_empty() {
+            let first = SECTIONS.first().map(|s| s.0) == Some(sec);
+            nav = nav.child(div().px(px(12.)).pt(px(if first { 0. } else { 14. })).pb(px(4.)).child(caps(group_label.to_uppercase())));
         }
+        nav = nav.child(
+            div()
+                .id(SharedString::from(format!("sec-{sec:?}")))
+                .flex()
+                .items_center()
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+                .when(!active, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(SURFACE))))
+                .child(label.to_string())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_section = sec;
+                    this.settings_menu = None;
+                    if sec == Section::Medal {
+                        this.medal.load_connections(cx);
+                    }
+                    cx.notify();
+                })),
+        );
     }
+    let title_text = SECTIONS.iter().find(|(s, _, _)| *s == current).map(|(_, l, _)| *l).unwrap_or("");
+    let parts = |first: AnyElement, rest: Vec<(&str, AnyElement)>| {
+        let mut d = div().max_w(px(760.)).child(first);
+        for (name, el) in rest {
+            d = d.child(subhead(name)).child(el);
+        }
+        d.into_any_element()
+    };
     let body: AnyElement = match current {
         Section::Recorder => recorder(this, cx),
-        Section::Quality => quality(this, cx),
-        Section::ScreenRecording => screen_recording(this, cx),
-        Section::Hotkeys => hotkeys(this, cx),
-        Section::Audio => audio(this, cx),
-        Section::SoundAlerts => sound_alerts(this, cx),
-        Section::AutoClipping => auto_clipping(this, cx),
-        Section::GameSettings => game_settings(this, cx),
-        Section::Overlay => overlay(this, cx),
-        Section::Storage => storage(this, cx),
-        Section::Uploads => uploads(this, cx),
-        Section::Account => account(this, cx),
-        Section::Notifications => notifications(this, cx),
-        Section::Windows => windows_settings(this, cx),
-        Section::Voice => voice(this, cx),
-        Section::Advanced => advanced(this, cx),
+        Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
+        Section::Audio => parts(audio(this, cx), vec![]),
+        Section::AutoClip => {
+            let a = auto_clipping(this, cx);
+            parts(a, vec![("Voice clipping", voice(this, cx))])
+        }
+        Section::Games => parts(game_settings(this, cx), vec![]),
+        Section::Storage => parts(storage(this, cx), vec![]),
+        Section::ClipsPage => parts(clips_page(this, cx), vec![]),
+        Section::Alerts => {
+            let o = overlay(this, cx);
+            parts(o, vec![("Sound alerts", sound_alerts(this, cx))])
+        }
+        Section::Medal => {
+            let a = account(this, cx);
+            let u = uploads(this, cx);
+            let m = page("").child(medal_app_group(this, cx)).into_any_element();
+            parts(a, vec![("Sharing", u), ("Medal app on this PC", m), ("Notifications", notifications(this, cx))])
+        }
+        Section::App => {
+            let w = windows_settings(this, cx);
+            parts(w, vec![("Troubleshooting", advanced(this, cx))])
+        }
     };
-    div().px(px(28.)).py(px(24.)).flex().child(nav).child(div().flex_1().min_w(px(0.)).max_w(px(860.)).child(body)).into_any_element()
-}
-
-fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let r = this.settings.recording.clone();
-    let gpus = crate::capture::d3d::adapters();
-    let mut gpu_opts: Vec<(String, String)> = vec![("Automatic".into(), String::new())];
-    gpu_opts.extend(gpus.into_iter().map(|g| (g.clone(), g)));
-    let mut gpu_row = div().flex().flex_wrap().justify_end().gap(px(6.));
-    for (label, value) in gpu_opts {
-        let on = r.gpu == value;
-        gpu_row = gpu_row.child(chip(SharedString::from(format!("gpu-{label}")), label, on).on_click(cx.listener(move |this, _, _, cx| {
-            this.settings.recording.gpu = value.clone();
-            this.save_settings(cx);
-        })));
-    }
-    let encoder = this.recorder.state().encoder;
-    page("Recorder", "How Luma records your games.")
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .px(px(28.))
+        .child(nav)
         .child(
-            group("")
-                .child(switch("rec-on", "Recording enabled", "Starts by itself when a game opens, and stops when it closes", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
-                .child(switch("rec-unknown", "Record games Luma doesn't know", "Any full-screen program counts as a game, except browsers, video players, Discord and the like", r.record_unknown_games, cx, |t| {
-                    t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
-                }))
-                .child(setting_row("What to record", "Just the game: only the game's window, even when other windows or pop-ups are on top or you alt-tab. Whole monitor: everything on the screen the game is on").child(choices(
-                    "capture",
-                    r.capture,
-                    &[("Just the game", CaptureMode::GameWindow), ("Whole monitor", CaptureMode::Monitor)],
-                    cx,
-                    |t, v| t.settings.recording.capture = v,
-                )))
-                .child(switch("cursor", "Show cursor", "Include the mouse cursor in recordings", r.record_cursor, cx, |t| t.settings.recording.record_cursor = !t.settings.recording.record_cursor)),
-        )
-        .child(
-            group("Encoder")
-                .child(setting_row("Video codec", "H.264 plays everywhere. AV1 and HEVC are smaller at the same quality. HEVC clips need Microsoft's \"HEVC Video Extensions\" to play and edit in Luma and Windows").child(choices(
-                    "codec",
-                    r.codec,
-                    &[("H.264", Codec::H264), ("HEVC", Codec::Hevc), ("AV1", Codec::Av1)],
-                    cx,
-                    |t, v| t.settings.recording.codec = v,
-                )))
-                .when(r.codec == Codec::Hevc && !crate::media::hevc_supported(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .p(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgba(0xf5a62322))
-                            .child(div().flex_1().text_size(px(12.)).child("This PC can't play HEVC yet, so new clips won't play in Luma. Microsoft's HEVC add-on fixes that, and there's a free version."))
-                            .child(primary("hevc-get-settings", "Get free HEVC support").on_click(|_, _, _| crate::win::shell_open(crate::media::HEVC_STORE_LINK))),
-                    )
-                })
-                .child(setting_row("Graphics card", "Which GPU encodes the video").child(gpu_row))
-                .child(switch("vfr", "Variable frame rate", "Skip frames where nothing changed. Smaller files; some editors prefer constant frame rate", r.vfr, cx, |t| t.settings.recording.vfr = !t.settings.recording.vfr))
-                .child(muted(if encoder.is_empty() { "The encoder in use shows here once recording starts.".to_string() } else { format!("In use: {encoder}") })),
+            // An id per section, so each one opens at its top.
+            div()
+                .id(SharedString::from(format!("settings-body-{current:?}")))
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .pl(px(40.))
+                .py(px(24.))
+                .child(div().pb(px(24.)).text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).child(title_text.to_string()))
+                .child(body)
+                .child(div().flex_none().h(px(24.))),
         )
         .into_any_element()
 }
 
-fn quality(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+/// One option in a segmented control.
+fn seg(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(36.))
+        .px(px(12.))
+        .rounded(px(8.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(TEXT)).text_color(rgb(ON_ACCENT)))
+        .when(!on, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(PANEL_2))))
+        .child(label.into())
+}
+
+fn seg_box() -> Div {
+    div().flex().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
+}
+
+/// A segmented control; `pick` gets the chosen value.
+fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&str, T)], cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
+    let mut row = seg_box();
+    for (label, value) in options {
+        let v = *value;
+        let pick = pick.clone();
+        row = row.child(seg(SharedString::from(format!("{id}-{label}")), label.to_string(), current == v).on_click(cx.listener(move |this, _, _, cx| {
+            pick(this, v);
+            this.save_settings(cx);
+        })));
+    }
+    row
+}
+
+/// An on/off switch.
+fn knob(on: bool) -> Div {
+    div()
+        .w(px(38.))
+        .h(px(22.))
+        .flex_none()
+        .rounded(px(999.))
+        .bg(rgb(if on { ACCENT } else { BORDER_2 }))
+        .flex()
+        .items_center()
+        .px(px(3.))
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(16.)).rounded(px(999.)).bg(rgb(if on { ON_ACCENT } else { MUTED })))
+}
+
+/// A settings line: label on the left, control on the right, a rule above.
+fn line(label: &str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(16.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(div().flex_1().min_w(px(200.)).text_size(px(14.)).font_weight(FontWeight::BOLD).child(label.to_string()))
+        .child(control)
+}
+
+/// A line with an on/off switch; clicking anywhere on it flips the setting.
+fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
+    line(label, knob(on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        flip(this);
+        this.save_settings(cx);
+    }))
+}
+
+/// A button that opens a list to pick from. `id` names it in `settings_menu`.
+fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, current: &T, options: Vec<(String, T)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
+    let open = this.settings_menu == Some(id);
+    let label = options.iter().find(|(_, v)| v == current).map(|(l, _)| l.clone()).unwrap_or_default();
+    let button = div()
+        .id(SharedString::from(format!("{id}-btn")))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(36.))
+        .px(px(12.))
+        .rounded(px(10.))
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(if open { MUTED } else { BORDER }))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(MUTED)))
+        .child(label)
+        .child(super::icons::icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.settings_menu != Some(id) && this.just_closed_menu() {
+                return;
+            }
+            this.settings_menu = if this.settings_menu == Some(id) { None } else { Some(id) };
+            cx.notify();
+        }));
+    let mut holder = div().relative().child(button);
+    if open {
+        let mut list = div()
+            .id(SharedString::from(format!("{id}-list")))
+            .flex()
+            .flex_col()
+            .min_w(px(240.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.settings_menu = None;
+                this.closed_menu();
+                cx.notify();
+            }));
+        for (i, (label, value)) in options.into_iter().enumerate() {
+            let on = &value == current;
+            let pick = pick.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("{id}-opt-{i}")))
+                    .flex()
+                    .items_center()
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if on { TEXT } else { SOFT }))
+                    .when(on, |d| d.bg(rgb(BORDER)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_menu = None;
+                        pick(this, value.clone());
+                        this.save_settings(cx);
+                    })),
+            );
+        }
+        holder = holder.child(div().absolute().top(px(40.)).right_0().child(deferred(list).with_priority(1)));
+    }
+    holder
+}
+
+/// "1440p" / "4K" / "Source".
+fn res_label(h: u32) -> String {
+    match h {
+        0 => "Source".into(),
+        2160 => "4K".into(),
+        h => format!("{h}p"),
+    }
+}
+
+const LENGTHS: &[(&str, u32)] = &[("30 s", 30), ("1 min", 60), ("2 min", 120), ("5 min", 300)];
+const LEN_RANGE: CustomRange = CustomRange { min: 5, max: 1200, unit: "seconds", show: clip_len_label };
+
+/// Clip length: a segmented control with a Custom option that opens a box.
+fn clip_length(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let current = this.settings.recording.clip_seconds;
+    let pick = |t: &mut AppView, v: u32| t.settings.recording.clip_seconds = v;
+    let mut row = segmented("len", current, LENGTHS, cx, pick);
+    let is_custom = !LENGTHS.iter().any(|(_, v)| *v == current);
+    let editing = this.custom_edit.as_ref().filter(|(k, _)| k == "len").map(|(_, i)| i.clone());
+    let label = if is_custom { format!("Custom · {}", clip_len_label(current)) } else { "Custom".into() };
+    row = row.child(seg("len-custom", label, is_custom || editing.is_some()).on_click(cx.listener(move |this, _, window, cx| start_custom(this, "len", LEN_RANGE, pick, window, cx))));
+    let mut out = div().flex().flex_wrap().items_center().gap(px(12.)).child(row.max_w(px(560.)).flex_1());
+    if let Some(input) = editing {
+        out = out.child(custom_box("len", input, LEN_RANGE, cx, pick));
+    }
+    out
+}
+
+/// A quality preset as a card.
+fn preset_card(id: impl Into<gpui::ElementId>, name: String, spec: String, on: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .flex_grow()
+        .flex_basis(px(150.))
+        .p(px(16.))
+        .rounded(px(14.))
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| d.border_color(rgb(ACCENT)).bg(rgb(0x1a1412)))
+        .when(!on, |d| d.border_color(rgb(BORDER)).bg(rgb(PANEL)).hover(|s| s.border_color(rgb(0x3a3a40))))
+        .child(div().text_size(px(15.)).font_weight(FontWeight::EXTRA_BOLD).child(name))
+        .child(div().text_size(px(12.)).text_color(rgb(SOFT)).child(spec))
+}
+
+fn quality(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let r = this.settings.recording.clone();
-    let mut presets = div().flex().flex_wrap().justify_end().gap(px(6.));
+    let mut grid = div().flex().flex_wrap().gap(px(12.));
     for (name, h, fps, br) in PRESETS {
-        let on = r.preset == *name;
-        let label = format!("{}{} ({}p{})", name[..1].to_uppercase(), &name[1..], h, fps);
-        presets = presets.child(chip(SharedString::from(format!("preset-{name}")), label, on).on_click(cx.listener(move |this, _, _, cx| {
+        let title = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+        let spec = format!("{} · {fps} fps · {br} Mbps", res_label(*h));
+        grid = grid.child(preset_card(SharedString::from(format!("preset-{name}")), title, spec, r.preset == *name).on_click(cx.listener(move |this, _, _, cx| {
             let r = &mut this.settings.recording;
             r.preset = name.to_string();
             r.height = *h;
@@ -339,30 +524,22 @@ fn quality(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             this.save_settings(cx);
         })));
     }
-    presets = presets.child(chip("preset-custom", "Custom", r.preset == "custom"));
-    let custom = |t: &mut AppView| t.settings.recording.preset = "custom".into();
-    page("Quality", "Higher settings look better but use more disk space and memory.")
-        .child(
+    let custom_on = r.preset == "custom";
+    let custom_spec = if custom_on { format!("{} · {} fps · {} Mbps", res_label(r.height), r.fps, r.bitrate_mbps) } else { "Your own".into() };
+    grid = grid.child(preset_card("preset-custom", "Custom".into(), custom_spec, custom_on).on_click(cx.listener(|this, _, _, cx| {
+        this.settings.recording.preset = "custom".into();
+        this.save_settings(cx);
+    })));
+    let mut out = div().flex().flex_col().gap(px(12.)).child(grid);
+    if custom_on {
+        out = out.child(
             group("")
-                .child(setting_row("Preset", "").child(presets))
-                .child(setting_row("Clip length", "How many seconds the clip hotkey saves").child(choices_custom(
-                    this,
-                    "len",
-                    r.clip_seconds,
-                    &[("15s", 15), ("30s", 30), ("60s", 60), ("2 min", 120)],
-                    CustomRange { min: 5, max: 1200, unit: "seconds", show: clip_len_label },
-                    cx,
-                    |t, v| t.settings.recording.clip_seconds = v,
-                )))
                 .child(setting_row("Resolution", "").child(choices(
                     "res",
                     r.height,
                     &[("720p", 720), ("1080p", 1080), ("1440p", 1440), ("4K", 2160), ("Source", 0)],
                     cx,
-                    move |t, v| {
-                        custom(t);
-                        t.settings.recording.height = v;
-                    },
+                    |t, v| t.settings.recording.height = v,
                 )))
                 .child(setting_row("Frame rate", "").child(choices_custom(
                     this,
@@ -371,44 +548,223 @@ fn quality(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     &[("30", 30), ("60", 60), ("144", 144), ("240", 240)],
                     CustomRange { min: 15, max: 240, unit: "fps", show: |v| format!("{v} fps") },
                     cx,
-                    move |t, v| {
-                        custom(t);
-                        t.settings.recording.fps = v;
-                    },
+                    |t, v| t.settings.recording.fps = v,
                 )))
                 .child(setting_row("Bitrate", "").child(choices(
                     "br",
                     r.bitrate_mbps,
                     &[("15", 15), ("25", 25), ("50", 50), ("75", 75), ("100 Mbps", 100)],
                     cx,
-                    move |t, v| {
-                        custom(t);
-                        t.settings.recording.bitrate_mbps = v;
-                    },
-                )))
-                .child(setting_row("Aspect ratio", "Fit recordings to a shape (black bars added). Useful for stretched resolutions").child(choices(
-                    "aspect",
-                    match r.aspect.as_str() {
-                        "16:9" => "16:9",
-                        "4:3" => "4:3",
-                        "21:9" => "21:9",
-                        _ => "original",
-                    },
-                    &[("Original", "original"), ("16:9", "16:9"), ("4:3", "4:3"), ("21:9", "21:9")],
-                    cx,
-                    |t, v| t.settings.recording.aspect = v.to_string(),
+                    |t, v| t.settings.recording.bitrate_mbps = v,
                 ))),
-        )
-        .child(muted(format!(
-            "About {} per minute of video, and about {} of memory for the replay buffer.",
-            crate::library::human_size(r.bitrate_mbps as u64 * 1_000_000 / 8 * 60),
-            crate::library::human_size(r.bitrate_mbps as u64 * 1_000_000 / 8 * (this.clip_len() as u64 + 25))
-        )))
-        .into_any_element()
+        );
+    }
+    out
 }
 
-fn screen_recording(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+/// Key caps for a hotkey ("Alt", "F10").
+fn keycaps(k: Hotkey) -> Div {
+    let mut d = div().flex().gap(px(6.));
+    if k.vk == 0 {
+        return d.child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Not set"));
+    }
+    for part in k.label().split(" + ") {
+        d = d.child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .bg(rgb(PANEL_2))
+                .border_1()
+                .border_b_2()
+                .border_color(rgb(BORDER_2))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(part.to_string()),
+        );
+    }
+    d
+}
+
+/// The main hotkeys at a glance, with a way to the Hotkeys section.
+fn hotkeys_card(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let hk = &this.settings.hotkeys;
+    let mut d = div()
+        .flex()
+        .flex_col()
+        .px(px(18.))
+        .py(px(6.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .py(px(12.))
+                .child(section("Hotkeys"))
+                .child(
+                    div()
+                        .id("hk-edit-all")
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT_HOVER))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(ACCENT)))
+                        .child("Edit all")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_section = Section::Hotkeys;
+                            cx.notify();
+                        })),
+                ),
+        );
+    for (label, key) in [("Save clip", hk.save_clip), ("Bookmark", hk.bookmark), ("Screenshot", hk.screenshot), ("Start / stop full recording", hk.toggle_session)] {
+        d = d.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(div().flex_1().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(keycaps(key)),
+        );
+    }
+    d
+}
+
+/// "What this means": the clip length and what the settings add up to.
+fn summary(this: &AppView) -> Div {
+    let r = &this.settings.recording;
+    let len = this.clip_len();
+    let bytes_per_sec = r.bitrate_mbps as u64 * 1_000_000 / 8;
+    let codec = match r.codec {
+        Codec::H264 => "H.264",
+        Codec::Hevc => "HEVC",
+        Codec::Av1 => "AV1",
+    };
+    let kv = |k: &str, v: String| {
+        div()
+            .flex()
+            .justify_between()
+            .gap(px(12.))
+            .text_size(px(13.))
+            .child(div().text_color(rgb(MUTED)).child(k.to_string()))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(v))
+    };
+    div()
+        .flex_none()
+        .w(px(300.))
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .p(px(20.))
+        .rounded(px(16.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+        .child(caps("WHAT THIS MEANS"))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(32.)).font_weight(FontWeight::EXTRA_BOLD).child(clip_len_label(len)))
+                .child(muted("kept in the replay buffer")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(kv("Output", format!("{} · {} fps", res_label(r.height), r.fps)))
+                .child(kv("Codec", codec.to_string()))
+                .child(kv("Per saved clip", format!("≈ {}", crate::library::human_size(bytes_per_sec * len as u64))))
+                .child(kv("Buffer memory", format!("≈ {}", crate::library::human_size(bytes_per_sec * (len as u64 + 25))))),
+        )
+}
+
+fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let r = this.settings.recording.clone();
+    let mut gpus: Vec<(String, String)> = vec![("Automatic".into(), String::new())];
+    gpus.extend(crate::capture::d3d::adapters().into_iter().map(|g| (g.clone(), g)));
+    let block = |name: &str, el: Div| div().flex().flex_col().gap(px(12.)).child(section(name.to_string())).child(el);
+    let hevc_missing = r.codec == Codec::Hevc && !crate::media::hevc_supported();
+    let encoder = div()
+        .flex()
+        .flex_col()
+        .child(line_switch("rec-on", "Recording enabled", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
+        .child(line("Graphics card", dropdown(this, "gpu", &r.gpu, gpus, cx, |t, v| t.settings.recording.gpu = v)))
+        .child(line("Codec", segmented("codec", r.codec, &[("H.264", Codec::H264), ("HEVC", Codec::Hevc), ("AV1", Codec::Av1)], cx, |t, v| t.settings.recording.codec = v).w(px(260.))))
+        .when(hevc_missing, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .mb(px(14.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgba(0xf5a62322))
+                    .child(div().flex_1().text_size(px(12.)).child("This PC can't play HEVC clips yet."))
+                    .child(primary("hevc-get-settings", "Get free HEVC support").on_click(|_, _, _| crate::win::shell_open(crate::media::HEVC_STORE_LINK))),
+            )
+        })
+        .child(line(
+            "Aspect ratio",
+            segmented(
+                "aspect",
+                match r.aspect.as_str() {
+                    "16:9" => "16:9",
+                    "4:3" => "4:3",
+                    "21:9" => "21:9",
+                    _ => "original",
+                },
+                &[("Original", "original"), ("16:9", "16:9"), ("4:3", "4:3"), ("21:9", "21:9")],
+                cx,
+                |t, v| t.settings.recording.aspect = v.to_string(),
+            )
+            .w(px(300.)),
+        ))
+        .child(line_switch("vfr", "Variable frame rate", r.vfr, cx, |t| t.settings.recording.vfr = !t.settings.recording.vfr));
+    // What gets recorded: the game's window or its monitor, the cursor, and the desktop when no game is open.
+    let capture = div()
+        .flex()
+        .flex_col()
+        .child(line(
+            "Record",
+            segmented("capture", r.capture, &[("Game window", CaptureMode::GameWindow), ("Whole monitor", CaptureMode::Monitor)], cx, |t, v| t.settings.recording.capture = v).w(px(260.)),
+        ))
+        .child(line_switch("cursor", "Show cursor", r.record_cursor, cx, |t| t.settings.recording.record_cursor = !t.settings.recording.record_cursor))
+        .child(line_switch("desktop", "Record the desktop when no game is open", r.record_desktop, cx, |t| t.settings.recording.record_desktop = !t.settings.recording.record_desktop))
+        .child(line("Monitor", monitor_choices(this, cx)));
+    let main = div()
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .flex_grow()
+        .flex_shrink()
+        .flex_basis(px(520.))
+        .min_w(px(0.))
+        .max_w(px(760.))
+        .child(block("Clip length", clip_length(this, cx)))
+        .child(block("Quality", quality(this, cx)))
+        .child(block("Encoder", encoder))
+        .child(block("Capture", capture))
+        .child(block("Full-length recording", full_recording(this, cx)));
+    // The summary, with the hotkeys under it.
+    let side = div().flex_none().flex().flex_col().gap(px(20.)).w(px(300.)).child(summary(this)).child(hotkeys_card(this, cx));
+    div().flex().flex_wrap().items_start().gap(px(40.)).child(main).child(side).into_any_element()
+}
+
+/// Which monitor to record when no game is open.
+fn monitor_choices(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let r = &this.settings.recording;
     let mons = crate::capture::d3d::monitors();
     let mut mon_row = div().flex().flex_wrap().justify_end().gap(px(6.));
     mon_row = mon_row.child(chip("mon-main", "Main monitor", r.monitor.is_empty()).on_click(cx.listener(|this, _, _, cx| {
@@ -422,35 +778,32 @@ fn screen_recording(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
             this.save_settings(cx);
         })));
     }
+    mon_row
+}
+
+/// A recording with no time limit, beside the replay buffer: what it is, and start / stop.
+fn full_recording(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let running = this.recorder.session_running();
-    page("Screen recording", "Record your desktop, and make full-length recordings with no time limit.")
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .child(div().flex_1().min_w(px(0.)).child(muted(format!(
+            "Records everything until you stop it, alongside the replay buffer. Start or stop it with {} or from the status menu at the top.",
+            this.settings.hotkeys.toggle_session.label()
+        ))))
         .child(
-            group("")
-                .child(switch("desktop", "Record the desktop", "Keep the replay buffer running even when no game is open", r.record_desktop, cx, |t| t.settings.recording.record_desktop = !t.settings.recording.record_desktop))
-                .child(setting_row("Monitor", "Which screen to record when no game is open").child(mon_row)),
+            button("sess-btn", match running {
+                Some(d) => format!("Stop recording ({})", duration(d.as_secs_f64())),
+                None => "Start full recording".to_string(),
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
         )
-        .child(
-            group("Full-length recording")
-                .child(muted(format!(
-                    "Records everything until you stop it, alongside the replay buffer. Start/stop with {} or the button at the top.",
-                    this.settings.hotkeys.toggle_session.label()
-                )))
-                .child(
-                    div().pt(px(8.)).child(
-                        primary("sess-btn", match running {
-                            Some(d) => format!("Stop recording ({})", duration(d.as_secs_f64())),
-                            None => "Start full recording".to_string(),
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-                    ),
-                ),
-        )
-        .into_any_element()
 }
 
 fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let hk = this.settings.hotkeys.clone();
-    page("Capture hotkeys", "Click a hotkey, then press the new key or mouse button. Esc clears it. Hotkeys work while a game is in focus.")
+    page("")
         .child(
             group("")
                 .child(hotkey_row(this, "Clip", &format!("Saves the last {} seconds", this.clip_len()), HotkeyField::SaveClip, hk.save_clip, cx))
@@ -486,7 +839,7 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.audio.clone();
     let sys_level = this.recorder.system.level.load(std::sync::atomic::Ordering::Relaxed);
     let mic_level = this.recorder.mic.level.load(std::sync::atomic::Ordering::Relaxed);
-    page("Audio", "Game and microphone sound.")
+    page("")
         // Dragging a volume slider: follow the mouse anywhere on the page; save on release.
         .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             let Some(k) = this.vol_drag else { return };
@@ -574,14 +927,14 @@ fn sound_alerts(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             })))
             .child(button("snd-test", "Test").on_click(cx.listener(|this, _, _, _| crate::sounds::play(crate::sounds::Alert::ClipSaved, &this.settings.sounds)))),
     );
-    page("Sound alerts", "").child(g).child(custom).into_any_element()
+    page("").child(g).child(custom).into_any_element()
 }
 
 fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let ac = this.settings.autoclip.clone();
     let game = this.game.as_ref().map(|g| g.name.clone());
     let taught = game.as_deref().map(crate::events::vision::template_count).unwrap_or(0);
-    page("Auto-clipping", "Clip your best moments automatically. League of Legends, CS2 and Dota 2 use the game's own data; other games are read from the screen.")
+    page("")
         .child(
             group("")
                 .child(switch("ac-on", "Auto-clipping", "", ac.enabled, cx, |t| t.settings.autoclip.enabled = !t.settings.autoclip.enabled))
@@ -685,7 +1038,11 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
     names.sort();
     names.dedup();
-    let mut list = group("");
+    let unknown = this.settings.recording.record_unknown_games;
+    let others = group("").child(switch("rec-unknown", "Record games Luma doesn't know", "Also record any full-screen program that isn't a browser, video player or the like", unknown, cx, |t| {
+        t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
+    }));
+    let mut list = group("Your games");
     for name in names {
         let gs = this.settings.game(&name);
         let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
@@ -760,7 +1117,7 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     this.custom_game_input.update(cx, |i, cx| i.clear(cx));
                 }))),
         );
-    page("Custom game settings", "Turn recording and auto-clipping on or off per game, and give a game its own clip length.").child(add).child(list).into_any_element()
+    page("").child(others).child(add).child(list).into_any_element()
 }
 
 fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -827,13 +1184,13 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             |t, v| t.settings.overlay.input_corner = ["top-left", "top-right", "bottom-left", "bottom-right"][v as usize].into(),
         )));
     }
-    page("Overlay", "").child(g).child(kbm).child(inj).into_any_element()
+    page("").child(g).child(kbm).child(inj).into_any_element()
 }
 
 fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let st = this.settings.storage.clone();
     let free = crate::system::free_space(&st.clips_dir).map(crate::library::human_size).unwrap_or_else(|| "?".into());
-    page("PC storage", "")
+    page("")
         .child(
             group("Clip folder")
                 .child(muted(format!("{} clips using {} · {} free on this drive", this.library.clips.len(), crate::library::human_size(this.library.total_bytes()), free)))
@@ -876,7 +1233,6 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 }))
                 .child(switch("onlylong", "Only remove full-length recordings", "", st.only_delete_long, cx, |t| t.settings.storage.only_delete_long = !t.settings.storage.only_delete_long)),
         )
-        .child(medal_app_group(this, cx))
         .child(
             group("File names").child(muted("Use {game}, {date}, {time} and {event}. Example: {game} {event} {date}")).child(
                 div().flex().gap(px(6.)).pt(px(6.)).child(field(this.file_name_input.clone()).flex_1()).child(button("fname", "Save").on_click(cx.listener(|this, _, _, cx| {
@@ -892,7 +1248,7 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 
 fn uploads(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let u = this.settings.upload.clone();
-    page("Uploads & privacy", if this.medal.signed_in() { "" } else { "Sign in on the Medal page to upload." })
+    page(if this.medal.signed_in() { "" } else { "Sign in on the Medal page to upload." })
         .child(
             group("")
                 .child(setting_row("Make a Medal share link", "Uploads the clip to Medal so it has a medal.tv link you can send. Goes slower while you're in a game").child(choices(
@@ -971,7 +1327,6 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             cx.notify();
         }))));
     }
-    g = g.child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", streamer, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode));
     let mut conns = group("Connected accounts").child(muted("Accounts linked to your Medal profile (Discord, Steam, Riot, Xbox…). Linking a new one is done on medal.tv."));
     match this.medal.connections() {
         Some(list) if !list.is_empty() => {
@@ -984,18 +1339,17 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         None => {}
     }
     conns = conns.child(div().pt(px(6.)).child(button("conn-web", "Manage connections on medal.tv").on_click(cx.listener(|_, _, _, _| crate::win::shell_open("https://medal.tv/settings/connected-accounts")))));
-    page("My account", "").child(g).child(conns).into_any_element()
+    page("").child(g).child(conns).into_any_element()
 }
 
 fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.app.clone();
-    page("Notifications", "")
+    page("")
         .child(
             group("")
                 .child(switch("popups", "Notification pop-ups", "Show a Windows notification for new Medal likes, comments, follows and messages", a.notification_popups, cx, |t| {
                     t.settings.app.notification_popups = !t.settings.app.notification_popups
-                }))
-                .child(switch("notesound", "Notification sound", "", this.settings.sounds.notifications, cx, |t| t.settings.sounds.notifications = !t.settings.sounds.notifications)),
+                })),
         )
         .child(
             group("Email & push").child(muted("Which emails and phone notifications Medal sends you is set on medal.tv.")).child(
@@ -1005,16 +1359,35 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
+fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let c = this.settings.clips.clone();
+    page("")
+        .child(
+            group("Layout")
+                .child(switch("show-top", "Show the big clip and recent clips", "Off: the page starts with the filters and the grid, with more room for clips", !c.hide_top, cx, |t| t.settings.clips.hide_top = !t.settings.clips.hide_top)),
+        )
+        .child(
+            group("Autoplay")
+                .child(switch("autoplay-big", "Play the big clip by itself", "The clip at the top of the Clips page plays, muted, while Luma is in front", c.autoplay_big, cx, |t| t.settings.clips.autoplay_big = !t.settings.clips.autoplay_big))
+                .child(switch("autoplay-hover", "Play clips on hover", "A clip in the grid plays, muted, while the mouse rests on it", c.autoplay_hover, cx, |t| t.settings.clips.autoplay_hover = !t.settings.clips.autoplay_hover)),
+        )
+        .into_any_element()
+}
+
 fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.app.clone();
     let elevated = crate::system::is_elevated();
-    page("Windows settings", "")
+    page("")
         .child(
-            group("")
+            group("Startup and window")
                 .child(switch("autolaunch", "Launch automatically", "Start Luma when Windows starts", a.launch_automatically, cx, |t| t.settings.app.launch_automatically = !t.settings.app.launch_automatically))
                 .child(switch("startmin", "Start minimized", "Start in the tray instead of opening the window", a.start_minimized, cx, |t| t.settings.app.start_minimized = !t.settings.app.start_minimized))
                 .child(switch("quitclose", "Quit on close", "Off: closing the window keeps Luma recording in the tray", a.quit_on_close, cx, |t| t.settings.app.quit_on_close = !t.settings.app.quit_on_close))
-                .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus))
+                .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
+        )
+        .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
+        .child(
+            group("Performance")
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
                     t.settings.app.disable_game_mode = !t.settings.app.disable_game_mode;
                     if !t.settings.app.disable_game_mode {
@@ -1082,11 +1455,11 @@ fn voice(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             None => muted("Listening.").text_color(rgb(ACCENT)),
         });
     }
-    page("Voice clipping", "Medal AI's \"clip that\", done on your PC.").child(g).into_any_element()
+    page("").child(g).into_any_element()
 }
 
 fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    page("Advanced", "")
+    page("")
         .child(
             group("")
                 .child(setting_row("Logs", "What Luma did, for troubleshooting").child(button("logs", "Open log").on_click(cx.listener(|_, _, _, _| {
@@ -1215,4 +1588,198 @@ fn volume_slider(this: &AppView, k: usize, v: f32, cx: &mut Context<AppView>) ->
         .child(mute_btn)
         .child(slider)
         .child(div().w(px(48.)).text_size(px(13.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) }))
+}
+
+/// The dropdown under the top bar's status pill: pause the replay buffer,
+/// the quality, and the two volumes over their live sound levels.
+pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
+    let a = &this.settings.audio;
+    let r = &this.settings.recording;
+    let paused = this.is_paused();
+    let rule = || div().flex_none().h(px(1.)).bg(rgb(LINE));
+    // Every button in the menu looks the same: full width, icon and label.
+    let menu_button = |id: &'static str, glyph: &'static str, label: SharedString| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(38.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(PANEL_2)).border_color(rgb(MUTED)))
+            .child(super::icons::icon(glyph, 15., rgb(TEXT)))
+            .child(div().flex_1().child(label))
+    };
+
+    let pause = menu_button("rec-pause", if paused { "play" } else { "pause" }, (if paused { "Resume buffer" } else { "Pause buffer" }).into())
+        .on_click(cx.listener(move |this, _, _, cx| this.set_paused(!paused, cx)));
+    // A full-length recording, beside the buffer: start, or stop with how long it ran.
+    let session = this.recorder.session_running();
+    let full_label: SharedString = match session {
+        Some(d) => format!("Stop ({})", duration(d.as_secs_f64())).into(),
+        None => "Full recording".into(),
+    };
+    let full = menu_button("rec-full", if session.is_some() { "stop" } else { "rec" }, full_label)
+        .when(session.is_some(), |d| d.border_color(rgb(ACCENT)))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx)));
+    let buttons = div().flex().gap(px(8.)).child(pause.flex_1()).child(full.flex_1());
+
+    // Quality: a dropdown of the presets; Custom opens the Recording settings.
+    let open = this.settings_menu == Some("rec-quality");
+    let name = |p: &str| format!("{}{}", p[..1].to_uppercase(), &p[1..]);
+    let spec = format!("{} · {} fps · {} Mbps", res_label(r.height), r.fps, r.bitrate_mbps);
+    let current = if r.preset == "custom" { "Custom".to_string() } else { name(&r.preset) };
+    let mut quality = div().flex().flex_col().gap(px(4.)).child(
+        menu_button("rec-quality", "film", "Quality".into())
+            .child(div().text_color(rgb(SOFT)).font_weight(FontWeight::MEDIUM).child(format!("{current} · {spec}")))
+            .child(super::icons::icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_menu = if this.settings_menu == Some("rec-quality") { None } else { Some("rec-quality") };
+                cx.notify();
+            })),
+    );
+    if open {
+        let option = |id: SharedString, label: String, detail: String, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .when(on, |d| d.bg(rgb(PANEL_2)))
+                .hover(|s| s.bg(rgb(BORDER)))
+                .child(div().w(px(16.)).flex_none().children(on.then(|| super::icons::icon("check", 14., rgb(ACCENT)))))
+                .child(div().flex_1().child(label))
+                .child(div().text_color(rgb(MUTED)).font_weight(FontWeight::MEDIUM).child(detail))
+        };
+        for (p, h, fps, br) in PRESETS {
+            quality = quality.child(option(SharedString::from(format!("rec-q-{p}")), name(p), format!("{} · {fps} fps · {br} Mbps", res_label(*h)), r.preset == *p).on_click(cx.listener(move |this, _, _, cx| {
+                let r = &mut this.settings.recording;
+                r.preset = p.to_string();
+                r.height = *h;
+                r.fps = *fps;
+                r.bitrate_mbps = *br;
+                this.settings_menu = None;
+                this.save_settings(cx);
+            })));
+        }
+        quality = quality.child(option("rec-q-custom".into(), "Custom".into(), "In settings".into(), r.preset == "custom").on_click(cx.listener(|this, _, _, cx| {
+            open_settings(this, Section::Recorder);
+            cx.notify();
+        })));
+    }
+
+    let mic_level = this.recorder.mic.level.load(std::sync::atomic::Ordering::Relaxed);
+    let sys_level = this.recorder.system.level.load(std::sync::atomic::Ordering::Relaxed);
+
+    div()
+        .id("rec-menu")
+        .w(px(380.))
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        // Dragging a volume slider: follow the mouse; save on release.
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            let Some(k) = this.vol_drag else { return };
+            if e.pressed_button != Some(MouseButton::Left) {
+                this.vol_drag = None;
+                this.save_settings(cx);
+                return;
+            }
+            set_volume_at(this, k, e.position.x);
+            cx.notify();
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if this.vol_drag.take().is_some() {
+                this.save_settings(cx);
+            }
+        }))
+        .child(buttons)
+        .child(quality)
+        .child(rule())
+        .child(caps("SOUND"))
+        .child(level_slider(this, 1, "Mic", a.mic_volume, mic_level, a.microphone, cx))
+        .child(level_slider(this, 0, "Game", a.system_volume, sys_level, a.system_audio, cx))
+        .child(menu_button("rec-advanced", "search", "Advanced settings".into()).on_click(cx.listener(|this, _, _, cx| {
+            open_settings(this, Section::Audio);
+            cx.notify();
+        })))
+}
+
+/// Closes the status pill's menu and opens a settings section.
+fn open_settings(this: &mut AppView, section: Section) {
+    this.rec_menu = false;
+    this.settings_menu = None;
+    this.settings_section = section;
+    this.page = super::Page::Settings;
+}
+
+/// A volume slider with the source's live sound level moving behind it: a
+/// mute button, the name, the slider and the volume. `on` is whether that
+/// source is recorded at all.
+fn level_slider(this: &AppView, k: usize, label: &'static str, v: f32, level: u32, on: bool, cx: &mut Context<AppView>) -> Div {
+    let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
+    let muted = v <= 0.001 || !on;
+    // The level as heard: the louder the volume, the further it reaches.
+    let live = if muted { 0.0 } else { (level as f32 / 1000.0).min(1.0) * frac };
+    let bounds = this.vol_bounds[k].clone();
+    let track = div()
+        .id(SharedString::from(format!("rec-vol-{k}")))
+        .relative()
+        .flex_1()
+        .h(px(28.))
+        .cursor_pointer()
+        .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0())
+        // The track, the live level over it, then the volume.
+        .child(div().absolute().left_0().right_0().top(px(10.)).h(px(8.)).rounded(px(4.)).bg(rgb(BORDER_2)))
+        .child(div().absolute().left_0().top(px(10.)).h(px(8.)).rounded(px(4.)).w(gpui::relative(live)).bg(rgba(0x3ccf8ecc)))
+        .child(div().absolute().left_0().top(px(13.)).h(px(2.)).rounded(px(1.)).w(gpui::relative(frac)).bg(rgb(if muted { MUTED } else { ACCENT })))
+        .child(div().absolute().left(gpui::relative(frac)).top(px(6.)).ml(px(-8.)).size(px(16.)).rounded(px(99.)).bg(rgb(TEXT)).border_2().border_color(rgb(PANEL)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+            this.vol_drag = Some(k);
+            set_volume_at(this, k, e.position.x);
+            cx.notify();
+        }));
+    let mute = div()
+        .id(SharedString::from(format!("rec-mute-{k}")))
+        .size(px(28.))
+        .flex_none()
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BORDER)))
+        .child(super::icons::icon(if muted { "mute" } else { "volume" }, 16., rgb(if muted { MUTED } else { TEXT })))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let v = volume_mut(this, k);
+            *v = if *v > 0.001 { 0.0 } else { 1.0 };
+            this.save_settings(cx);
+        }));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(mute)
+        .child(div().w(px(40.)).flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(track)
+        .child(div().w(px(44.)).flex_none().text_size(px(12.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if !on { "Off".to_string() } else if v <= 0.001 { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) }))
 }

@@ -2491,11 +2491,8 @@ pub fn commit_title(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
     if text != ed.clip.display_title().to_string() {
         ed.clip.title = text.clone();
         ed.clip.title_from_medal = false;
-        if let Some(c) = this.library.get_mut(&ed.clip.path) {
-            c.title = text;
-            c.title_from_medal = false;
-        }
-        this.library.save();
+        let path = ed.clip.path.clone();
+        this.rename_clip(path, text, cx);
     }
     this.focus.focus(window);
     cx.notify();

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
@@ -90,6 +90,15 @@ pub struct AppView {
     pub search: Entity<TextInput>,
     /// The Clips page's Games filter dropdown: open or not, and its search box.
     pub games_open: bool,
+    /// The status pill's dropdown (pause clipping, quality, sound): open or not,
+    /// and where the pill is.
+    pub rec_menu: bool,
+    /// When a dropdown last closed from a click outside it. A click on its
+    /// own button closes it that way first; the button then doesn't reopen it.
+    menu_closed_at: Option<Instant>,
+    /// A redraw for the sound level meters is on its way.
+    level_tick: bool,
+    rec_pill: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub games_search: Entity<TextInput>,
     /// The editor's quick clip picker (beside Close): open or not, and its list's scroll.
     pub quick_open: bool,
@@ -99,6 +108,17 @@ pub struct AppView {
     pub quick_drag: Option<f32>,
     /// Where the Games button is on screen (to open its dropdown above it when there's no room below).
     pub games_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The Clips page's sort and grid size dropdown: open or not, and where its button is.
+    pub view_open: bool,
+    pub view_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The filters row's top in page coordinates (to tell when it's scrolled out of sight).
+    pub filters_top: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The header tabs' places on screen ((x, width) by tab_index; [4] is the tab row's x),
+    /// and the highlight sliding between them.
+    tab_bounds: std::rc::Rc<std::cell::RefCell<[Option<(f32, f32)>; 5]>>,
+    tab_slide: std::cell::RefCell<TabSlide>,
+    /// The Clips grid's drag-to-select box, hovered month, and where a rename box is.
+    pub clips_ui: clips::ClipsUi,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
@@ -128,6 +148,8 @@ pub struct AppView {
     /// A right-click menu: which clip, and where the mouse was.
     pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
     pub confirm_delete: Option<PathBuf>,
+    /// "Remove from Medal" was clicked once; a second click does it.
+    pub confirm_unupload: Option<PathBuf>,
     /// Picking several clips on the Clips page (Select), and the ones picked.
     pub select_mode: bool,
     pub picked: std::collections::HashSet<PathBuf>,
@@ -154,6 +176,8 @@ pub struct AppView {
     pub phrase_input: Entity<TextInput>,
     pub sound_input: Entity<TextInput>,
     pub settings_section: settings_page::Section,
+    /// The settings dropdown that's open (its id).
+    pub settings_menu: Option<&'static str>,
     voice: Option<crate::voice::VoiceClipper>,
     pub voice_error: Option<String>,
     voice_rx: async_channel::Receiver<()>,
@@ -213,7 +237,8 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
     let r = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions { title: Some("Luma".into()), ..Default::default() }),
+            // No Windows title bar: the top bar with the tabs is the title bar.
+            titlebar: Some(TitlebarOptions { title: Some("Luma".into()), appears_transparent: true, ..Default::default() }),
             window_min_size: Some(size(px(1000.), px(620.))),
             show: !start_hidden,
             focus: !start_hidden,
@@ -323,12 +348,22 @@ impl AppView {
             favorites_only: false,
             search,
             games_open: false,
+            rec_menu: false,
+            menu_closed_at: None,
+            level_tick: false,
+            rec_pill: Default::default(),
             games_search,
             quick_open: false,
             quick_scroll: Default::default(),
             quick_track: Default::default(),
             quick_drag: None,
             games_btn: Default::default(),
+            view_open: false,
+            view_btn: Default::default(),
+            filters_top: Default::default(),
+            tab_bounds: Default::default(),
+            tab_slide: Default::default(),
+            clips_ui: Default::default(),
             rename: None,
             custom_edit: None,
             vol_drag: None,
@@ -344,6 +379,7 @@ impl AppView {
             more_open: false,
             context_menu: None,
             confirm_delete: None,
+            confirm_unupload: None,
             select_mode: false,
             picked: Default::default(),
             confirm_bulk_delete: false,
@@ -361,6 +397,7 @@ impl AppView {
             phrase_input,
             sound_input,
             settings_section: settings_page::Section::Recorder,
+            settings_menu: None,
             voice: None,
             voice_error: None,
             voice_rx: voice_rx.clone(),
@@ -513,6 +550,11 @@ impl AppView {
         if self.tray_menu_closed.map(|t| t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
             return;
         }
+        // The folder isn't watched in the tray: drop clips deleted meanwhile
+        // (the popover updates when the check is done).
+        if self.in_tray {
+            self.refresh_clips(cx);
+        }
         let me = cx.entity();
         gpui::App::defer(cx, move |cx| {
             let h = tray_menu::open(me.clone(), cx);
@@ -631,6 +673,9 @@ impl AppView {
         self.context_menu = None;
         self.more_open = false;
         self.games_open = false;
+        self.rec_menu = false;
+        self.recorder.monitor_levels(false, &self.settings.audio);
+        self.view_open = false;
         self.quick_open = false;
         // Decoded pictures (thumbnails, Medal images) are kept by GPUI until told
         // otherwise; they're read from their files again when they're shown.
@@ -772,6 +817,8 @@ impl AppView {
         if !crate::medal_local::installed() {
             return;
         }
+        // Medal may have just synced down a clip Luma uploaded: link it to its file.
+        self.link_medal_uploads(cx);
         spawn_job(cx, crate::medal_local::read_clips, |this, r, cx| match r {
             Ok(list) => {
                 if this.settings.storage.show_medal_clips && this.library.sync_medal(list) {
@@ -843,6 +890,34 @@ impl AppView {
         parts.join(" | ")
     }
 
+    /// Moves the oldest clips to the Recycle Bin while the library is over the
+    /// storage limit. Brings the clip list up to date with the folder first
+    /// (in the background), so clips deleted or added outside Luma are counted
+    /// right: the folder isn't checked while Luma is in the tray.
+    fn enforce_storage_limit(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.auto_delete {
+            return;
+        }
+        let dir = PathBuf::from(self.settings.clips_dir());
+        let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+        spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
+            if changed.unwrap_or(false) {
+                let dir = PathBuf::from(this.settings.clips_dir());
+                this.library.rescan(&dir);
+                this.library.save();
+                this.picked.retain(|p| p.exists());
+            }
+            let st = &this.settings.storage;
+            if !st.auto_delete {
+                return;
+            }
+            let n = this.library.enforce_limit(st.limit_gb, st.only_delete_long);
+            if n > 0 {
+                this.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
+            }
+        });
+    }
+
     /// Clip length for the current game (per-game override or the normal one).
     pub fn clip_len(&self) -> u32 {
         let g = self.settings.game(&self.game_name());
@@ -851,6 +926,52 @@ impl AppView {
 
     fn play(&self, a: Alert) {
         sounds::play(a, &self.settings.sounds);
+    }
+
+    /// The sound level meters (the status menu and the Audio settings) read the
+    /// audio devices only while one of them is on screen, and redraw about 20
+    /// times a second meanwhile. Everything stops once they're closed.
+    fn update_level_meters(&mut self, cx: &mut Context<Self>) {
+        let showing = self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio);
+        self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
+        if showing && !self.level_tick {
+            self.level_tick = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.level_tick = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// A dropdown closed because of a click outside it.
+    pub fn closed_menu(&mut self) {
+        self.menu_closed_at = Some(Instant::now());
+    }
+
+    /// A dropdown just closed from this same click: its button shouldn't reopen it.
+    pub fn just_closed_menu(&mut self) -> bool {
+        self.menu_closed_at.take().is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+    }
+
+    /// Clipping was stopped by hand.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Stops clipping (the replay buffer too) until resumed or a game opens.
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.paused = paused;
+        if paused {
+            self.manual = false;
+            self.recorder.stop();
+        } else {
+            self.tick(cx);
+        }
+        cx.notify();
     }
 
     /// Settings that change the encoder need a restart of the recording.
@@ -1004,12 +1125,13 @@ impl AppView {
             self.overlay.toast("Luma", msg.clone());
             self.notify(msg, true, cx);
         }
-        // Every 3 seconds, in the background: clips added to or removed from
-        // the clips folder (rescanned only when something changed), and the
-        // Medal app's clips when Medal's library changed. In the tray nobody's
-        // looking, so every 30 (and once more as soon as the window opens).
-        let every = if self.in_tray { 30 } else { 3 };
-        if self.ticks % every == 0 {
+        // Every 3 seconds while the window is open, in the background: clips
+        // added to or removed from the clips folder (rescanned only when
+        // something changed), and the Medal app's clips when Medal's library
+        // changed. Not in the tray: nobody's looking, and what reads the list
+        // there checks first (the window opening, the tray popover, the
+        // storage limit). Luma's own new clips are added as they're saved.
+        if !self.in_tray && self.ticks % 3 == 0 {
             self.refresh_clips(cx);
         }
         // Luma clips (new ones and edits) are added to Medal every 30 seconds.
@@ -1219,13 +1341,7 @@ impl AppView {
                     self.upload(path, cx);
                 }
                 self.push_to_medal(cx);
-                let st = &self.settings.storage;
-                if st.auto_delete {
-                    let n = self.library.enforce_limit(st.limit_gb, st.only_delete_long);
-                    if n > 0 {
-                        self.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
-                    }
-                }
+                self.enforce_storage_limit(cx);
                 cx.notify();
             }
             RecorderEvent::ScreenshotSaved(path) => {
@@ -1309,6 +1425,7 @@ impl AppView {
                             c.medal_public = public;
                         }
                         this.library.save();
+                        this.link_medal_uploads(cx);
                         let what = if public { "Posted to your Medal profile" } else { "Medal share link ready" };
                         if copy_link {
                             if crate::win::copy_text_to_clipboard(&content.url) {
@@ -1325,6 +1442,84 @@ impl AppView {
                 }
             },
         );
+    }
+
+    /// Points the Medal app's row for each uploaded clip at its upload, so
+    /// Medal shows the clip once (with its file) instead of twice.
+    pub fn link_medal_uploads(&mut self, cx: &mut Context<Self>) {
+        if !crate::medal_local::installed() {
+            return;
+        }
+        let ups: Vec<(PathBuf, String)> = self.library.clips.iter().filter_map(|c| c.medal_id.clone().map(|id| (c.path.clone(), id))).collect();
+        if ups.is_empty() {
+            return;
+        }
+        spawn_job(cx, move || crate::medal_local::link_uploads(&ups), |_, r, _| match r {
+            Ok(0) => {}
+            Ok(n) => crate::paths::log(format!("linked {n} uploaded clip(s) in Medal's library")),
+            Err(e) => crate::paths::log(format!("linking uploads in Medal's library: {e:#}")),
+        });
+    }
+
+    /// Renames a clip in Luma, in the Medal app's library, and on Medal if
+    /// it's uploaded. Empty = back to the automatic name.
+    pub fn rename_clip(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
+        let Some(c) = self.library.get_mut(&path) else { return };
+        c.title = text;
+        c.title_from_medal = false;
+        let title = c.display_title();
+        let id = c.medal_id.clone();
+        self.library.save();
+        if crate::medal_local::installed() {
+            let (p, id) = (path.clone(), id.clone());
+            spawn_job(cx, move || crate::medal_local::set_title(&p, id.as_deref(), &title), |_, r, _| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("renaming in Medal's library: {e:#}"));
+                }
+            });
+        }
+        if let Some(id) = id {
+            let title = self.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title()).unwrap_or_default();
+            let client = self.medal.client.clone();
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).update_content(&id, Some(&title), None), |this, r, cx| {
+                if let Err(e) = r {
+                    this.notify(format!("Renamed here, but not on Medal: {e:#}"), false, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Deletes a clip's upload from Medal. The file stays; the share link stops working.
+    pub fn remove_from_medal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(id) = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.medal_id.clone()) else { return };
+        let client = self.medal.client.clone();
+        spawn_job(
+            cx,
+            move || {
+                crate::medal::Client::snapshot(&client).delete_content(&id)?;
+                if crate::medal_local::installed() {
+                    if let Err(e) = crate::medal_local::unlink_upload(&id) {
+                        crate::paths::log(format!("unlinking upload in Medal's library: {e:#}"));
+                    }
+                }
+                anyhow::Ok(())
+            },
+            move |this, r, cx| match r {
+                Ok(()) => {
+                    if let Some(c) = this.library.get_mut(&path) {
+                        c.medal_id = None;
+                        c.medal_url = None;
+                        c.medal_public = false;
+                    }
+                    this.uploads.retain(|u| u.path != path);
+                    this.library.save();
+                    this.notify("Removed from Medal (the clip is still here)", true, cx);
+                }
+                Err(e) => this.notify(format!("Couldn't remove it from Medal: {e:#}"), false, cx),
+            },
+        );
+        cx.notify();
     }
 
     /// Puts an uploaded clip on your Medal profile, or takes it off (it keeps
@@ -1400,10 +1595,29 @@ impl AppView {
     }
 
     /// The top bar: logo, page tabs, search, recording pill and the save buttons.
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The active tab's highlight slides from tab to tab. Each tab's place
+        // is measured as it's drawn; until it is, the active tab is lit by itself.
+        let bounds = *self.tab_bounds.borrow();
+        let active_ix = tab_index(self.page);
+        let slide = match (bounds[active_ix], bounds[4]) {
+            (Some((x, w)), Some((row_x, _))) => {
+                let (pos, moving) = self.tab_slide.borrow_mut().aim((x - row_x, w));
+                if moving {
+                    window.request_animation_frame();
+                }
+                Some(pos)
+            }
+            _ => None,
+        };
+        let highlight = slide.map(|(x, w)| div().absolute().top_0().bottom_0().left(px(x)).w(px(w)).rounded(px(8.)).bg(rgb(PANEL_2)));
         let tab = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
+            let cell = self.tab_bounds.clone();
+            let ix = tab_index(page);
+            let lit = active && slide.is_none();
             div()
                 .id(id)
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1411,7 +1625,9 @@ impl AppView {
                 .py(px(8.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+                .child(gpui::canvas(move |b, _, _| cell.borrow_mut()[ix] = Some((f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0())
+                .when(lit, |d| d.bg(rgb(PANEL_2)))
+                .when(active, |d| d.text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                 .child(label)
                 .children(badge.map(|b| {
@@ -1461,6 +1677,21 @@ impl AppView {
         let mem = self.recorder.ring.lock().memory_bytes();
         let pill = div()
             .id("rec-pill")
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child({
+                let cell = self.rec_pill.clone();
+                gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.rec_menu && this.just_closed_menu() {
+                    return;
+                }
+                this.rec_menu = !this.rec_menu;
+                this.settings_menu = None;
+                cx.notify();
+            }))
+            .relative()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -1492,6 +1723,8 @@ impl AppView {
             .items_center()
             .gap(px(8.))
             .w(px(260.))
+            .min_w(px(120.))
+            .flex_shrink()
             .h(px(36.))
             .px(px(12.))
             .rounded(px(10.))
@@ -1501,38 +1734,25 @@ impl AppView {
             .child(icons::icon("search", 16., rgb(MUTED)))
             .child(div().flex_1().min_w(px(0.)).child(self.search.clone()));
 
-        let session_btn = match session {
-            Some(_) => div()
-                .id("session-stop")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(36.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .bg(rgba(0xff5a3c26))
-                .text_color(rgb(ACCENT))
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xff5a3c40)))
-                .child(icons::icon("stop", 14., rgb(ACCENT)))
-                .child("Stop")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-            None => icon_button("session-start", "film", 36.)
-                .tooltip(|_, cx| cx.new(|_| Tip("Start a full-length recording".into())).into())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-        };
 
         div()
             .h(px(HEADER_H))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(28.))
-            .px(px(28.))
+            .relative()
+            .gap(px(20.))
+            .pl(px(28.))
+            // Room for the window buttons.
+            .pr(px(3. * WINDOW_BUTTON_W + 12.))
             .border_b_1()
             .border_color(rgb(LINE))
+            // Empty parts of the bar drag the window (and double-click maximizes).
+            // It starts below the top edge so the window can still be resized there;
+            // everything clickable on the bar blocks it (occlude). The drag layer itself
+            // occludes too: otherwise the root view takes the click for keyboard focus,
+            // and Windows never gets it to start the drag.
+            .child(div().absolute().top(px(4.)).left_0().right_0().bottom_0().occlude().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
                     .flex()
@@ -1545,10 +1765,17 @@ impl AppView {
             )
             .child(
                 div()
+                    .occlude()
+                    .relative()
                     .flex()
                     .gap(px(4.))
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child({
+                        let cell = self.tab_bounds.clone();
+                        gpui::canvas(move |b, _, _| cell.borrow_mut()[4] = Some((f32::from(b.origin.x), 0.)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
+                    })
+                    .children(highlight)
                     .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
                     // (A Medal clip plays in the Medal page's popout: no tab for it.)
                     .when(self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
@@ -1561,6 +1788,7 @@ impl AppView {
                 d.child(
                     div()
                         .id("update-ready")
+                        .occlude()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1580,14 +1808,27 @@ impl AppView {
                         .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),
                 )
             })
-            .child(search)
+            .child(search.occlude())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(pill)
-                    .child(session_btn)
+                    .occlude()
+                    .child({
+                        // Under the pill, lined up with its right edge.
+                        let menu = self.rec_menu.then(|| {
+                            let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                                let _ = e;
+                                this.rec_menu = false;
+                                this.closed_menu();
+                                this.settings_menu = None;
+                                cx.notify();
+                            }));
+                            div().absolute().right_0().top(px(40.)).child(gpui::deferred(panel).with_priority(1))
+                        });
+                        div().relative().child(pill).children(menu)
+                    })
                     .child(
                         primary("save-now", "Save clip")
                             // Dimmed while nothing is recording (it would only say so).
@@ -1630,6 +1871,7 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_level_meters(cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
         let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);
@@ -1687,6 +1929,9 @@ impl Render for AppView {
                 Some(bar) => div().flex_1().min_h(px(0.)).flex().flex_col().child(bar).child(scroll_body).into_any_element(),
                 None => scroll_body.into_any_element(),
             }
+        } else if self.page == Page::Settings {
+            // Settings scrolls its own columns, so the section list stays put.
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(scroll_body.overflow_hidden().flex().flex_col()).into_any_element()
         } else {
             scroll_body.into_any_element()
         };
@@ -1772,6 +2017,13 @@ impl Render for AppView {
                     }
                     return;
                 }
+                // Esc leaves a clip name being typed on the Clips page, unchanged.
+                if this.page == Page::Clips && this.rename.is_some() && e.keystroke.key == "escape" {
+                    this.rename = None;
+                    this.focus.focus(window);
+                    cx.notify();
+                    return;
+                }
                 if this.page == Page::Clips && this.select_mode && e.keystroke.key == "escape" {
                     clips::end_select(this);
                     cx.notify();
@@ -1812,16 +2064,103 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
-            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(cx)))
+            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
+            .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(toast)
+            // Last, so they stay usable over a clip popout.
+            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
+}
+
+/// A window button's width; they are as tall as the top bar.
+const WINDOW_BUTTON_W: f32 = 56.;
+
+/// Minimize, maximize / restore and close, in the window's top right corner.
+/// Windows itself acts on the clicks (so Snap layouts work on maximize), and
+/// close behaves like the old title bar's: to the tray unless "Quit on close".
+fn window_buttons(window: &Window) -> gpui::Div {
+    let button = |id: &'static str, glyph: &'static str, area: WindowControlArea, hover: u32| {
+        div()
+            .id(id)
+            .w(px(WINDOW_BUTTON_W))
+            // The bar, less its bottom line.
+            .h(px(HEADER_H - 1.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .window_control_area(area)
+            .hover(move |s| s.bg(rgb(hover)))
+            .child(icons::icon(glyph, 16., rgb(TEXT)))
+    };
+    let max = if window.is_maximized() { "window-restore" } else { "window-max" };
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .flex()
+        .child(button("window-min", "window-min", WindowControlArea::Min, PANEL_2))
+        .child(button("window-max", max, WindowControlArea::Max, PANEL_2))
+        .child(button("window-close", "window-close", WindowControlArea::Close, 0xc42b1c))
 }
 
 /// The height of the bar with the tabs at the top of the window.
 pub const HEADER_H: f32 = 56.;
+
+/// A page's tab, by position in the header (4 is the tab row itself).
+fn tab_index(page: Page) -> usize {
+    match page {
+        Page::Clips => 0,
+        Page::Editor => 1,
+        Page::Medal => 2,
+        Page::Settings => 3,
+    }
+}
+
+/// The header's sliding tab highlight: where it's going (x and width, from
+/// the tab row's left), where it set off from, and when.
+#[derive(Default)]
+pub struct TabSlide {
+    from: (f32, f32),
+    to: Option<(f32, f32)>,
+    start: Option<Instant>,
+}
+
+impl TabSlide {
+    const TIME: f32 = 0.24;
+
+    /// Heads for `target` (starting a slide when it changes); returns where
+    /// the highlight is now, and whether it's still moving.
+    fn aim(&mut self, target: (f32, f32)) -> ((f32, f32), bool) {
+        let now = Instant::now();
+        match self.to {
+            // The first time: just be there.
+            None => self.to = Some(target),
+            Some(to) if (to.0 - target.0).abs() > 0.5 || (to.1 - target.1).abs() > 0.5 => {
+                self.from = self.at(now).0;
+                self.to = Some(target);
+                self.start = Some(now);
+            }
+            _ => {}
+        }
+        self.at(now)
+    }
+
+    fn at(&self, now: Instant) -> ((f32, f32), bool) {
+        let to = self.to.unwrap_or_default();
+        let Some(start) = self.start else { return (to, false) };
+        let t = now.duration_since(start).as_secs_f32() / Self::TIME;
+        if t >= 1. {
+            return (to, false);
+        }
+        // Ease-out cubic.
+        let e = 1. - (1. - t).powi(3);
+        ((self.from.0 + (to.0 - self.from.0) * e, self.from.1 + (to.1 - self.from.1) * e), true)
+    }
+}
 
 pub type Shared<T> = Arc<Mutex<T>>;
 

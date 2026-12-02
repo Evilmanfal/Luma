@@ -60,20 +60,70 @@ fn small_tag(text: impl Into<SharedString>) -> Div {
     div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgba(0x000000b3)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
 }
 
-/// The clips the Clips page shows, in its order (game filter, favourites, search).
-fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> impl Iterator<Item = &'a Clip> {
+/// The clips the Clips page shows (game filter, favourites, search), in the
+/// order picked in the View dropdown.
+fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
     let query = this.search.read(cx).text().to_lowercase();
-    this.library
+    let mut list: Vec<&Clip> = this
+        .library
         .clips
         .iter()
         .filter(|c| this.filter_game.as_ref().map(|g| &c.game == g).unwrap_or(true))
         .filter(|c| !this.favorites_only || c.favorite)
-        .filter(move |c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+        .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+        .collect();
+    match Sort::of(this) {
+        Sort::Newest => list.sort_by(|a, b| b.created.cmp(&a.created)),
+        Sort::Oldest => list.sort_by_key(|c| c.created),
+        Sort::Largest => list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+    }
+    list
+}
+
+/// The Clips page's order.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Newest,
+    Oldest,
+    Largest,
+}
+
+impl Sort {
+    const ALL: [Sort; 3] = [Sort::Newest, Sort::Oldest, Sort::Largest];
+
+    fn of(this: &AppView) -> Sort {
+        match this.settings.clips.sort.as_str() {
+            "oldest" => Sort::Oldest,
+            "largest" => Sort::Largest,
+            _ => Sort::Newest,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Sort::Newest => "newest",
+            Sort::Oldest => "oldest",
+            Sort::Largest => "largest",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Newest => "Newest first",
+            Sort::Oldest => "Oldest first",
+            Sort::Largest => "Largest first",
+        }
+    }
+
+    /// Sorted by date, the grid is grouped under month headings.
+    fn by_date(self) -> bool {
+        self != Sort::Largest
+    }
 }
 
 /// The video clips before and after `path` on the Clips page (screenshots skipped).
 pub fn neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Option<PathBuf>, Option<PathBuf>) {
-    let list: Vec<&Clip> = shown_clips(this, cx).filter(|c| !c.screenshot || c.path == path).collect();
+    let list: Vec<&Clip> = shown_clips(this, cx).into_iter().filter(|c| !c.screenshot || c.path == path).collect();
     let Some(i) = list.iter().position(|c| c.path == path) else { return (None, None) };
     let prev = i.checked_sub(1).map(|j| list[j].path.clone());
     let next = list.get(i + 1).map(|c| c.path.clone());
@@ -84,11 +134,11 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let viewport = window.viewport_size();
     let viewport_h = f32::from(viewport.height);
     show_preview_frame(this, window);
-    let shown: Vec<Clip> = shown_clips(this, cx).cloned().collect();
+    let shown: Vec<Clip> = shown_clips(this, cx).into_iter().cloned().collect();
 
     // The page's content width, inside its side padding.
     let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
-    let grid = GridShape::fit(page_w);
+    let grid = GridShape::fit(page_w, this.settings.clips.large_grid);
 
     // The big clip leaves room for the filters, a month heading and two rows
     // of the grid below it, between 300 px (small windows) and 470 px. It
@@ -98,13 +148,25 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     this.hero_h = hero_h;
 
     // "Recent" (the last three days) includes the big clip. The big clip is
-    // the one last hovered in "Recent", else the newest; other clips open in
-    // the popout.
-    let recent = recent_clips(this);
+    // the one last hovered in "Recent", else the newest (whatever the sort
+    // order); other clips open in the popout. "Recent" can be hidden, and the
+    // big clip then takes its room.
+    // Both can be turned off in Settings, leaving just the filters and the grid.
+    let show_top = !this.settings.clips.hide_top;
+    let show_recent = show_top && !this.settings.clips.hide_recent;
+    let recent = if show_recent { recent_clips(this) } else { Vec::new() };
     if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
         this.hero_pick = None;
     }
-    let newest = this.hero_pick.as_ref().and_then(|p| recent.iter().find(|c| &c.path == p)).cloned().or_else(|| shown.first().cloned());
+    let newest = if !show_top {
+        None
+    } else {
+        this.hero_pick
+            .as_ref()
+            .and_then(|p| recent.iter().find(|c| &c.path == p))
+            .cloned()
+            .or_else(|| shown.iter().reduce(|a, b| if b.created > a.created { b } else { a }).cloned())
+    };
     this.hero_path = newest.as_ref().map(|c| c.path.clone());
     let open = this.popout.clone();
     hero_autoplay(this, newest.as_ref(), window, cx);
@@ -115,19 +177,31 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let menu = clip_menu(this, &clip, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.context_menu = None;
             this.confirm_delete = None;
+            this.confirm_unupload = None;
             cx.notify();
         }));
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     });
 
-    // The big clip and the "Recent" ones beside it aren't repeated in the grid
-    // (except while picking clips, where every clip has to be pickable).
+    // Every clip is in the grid below, the big one and "Recent" ones too.
     let hero_path = this.hero_path.clone();
-    let grid_clips: Vec<Clip> = if this.select_mode {
-        shown.clone()
-    } else {
-        shown.iter().filter(|c| Some(&c.path) != hero_path.as_ref() && !recent.iter().any(|r| r.path == c.path)).cloned().collect()
-    };
+
+    // With "Recent" hidden, a button on the big clip's corner brings it back.
+    let show_recent_btn = (show_top && !show_recent).then(|| {
+        div().absolute().top(px(14.)).right(px(14.)).child(
+            icon_button("recent-show", "sidebar", 36.)
+                .bg(rgba(0x0a0a0bb0))
+                .tooltip(|_, cx| cx.new(|_| Tip("Show recent clips".into())).into())
+                .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, false, cx))),
+        )
+    });
+
+    // Where the filters row is, to show a Select button once it's scrolled away.
+    let (top_cell, handle) = (this.filters_top.clone(), this.scroll.handle.clone());
+    let filters_row = div()
+        .relative()
+        .child(canvas(move |b, _, _| top_cell.set(Some(f32::from(b.origin.y) - f32::from(handle.offset().y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)))
+        .child(filters(this, viewport_h, cx));
 
     div()
         .flex()
@@ -136,17 +210,22 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .px(px(PAGE_PAD))
         .pt(px(24.))
         .pb(px(28.))
-        .child(
-            div()
-                .flex()
-                .gap(px(24.))
-                .h(px(hero_h))
-                .flex_none()
-                .child(featured(this, newest.as_ref(), cx))
-                .child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)),
-        )
-        .child(filters(this, viewport_h, cx))
-        .child(strip(this, &grid_clips, grid, shown.is_empty(), newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
+        .when(show_top, |d| {
+            d.child(
+                div()
+                    .relative()
+                    .flex()
+                    .gap(px(24.))
+                    .h(px(hero_h))
+                    .flex_none()
+                    .child(featured(this, newest.as_ref(), cx))
+                    .when(show_recent, |d| d.child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)))
+                    .children(show_recent_btn),
+            )
+        })
+        .child(filters_row)
+        .child(strip(this, &shown, grid, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
+        .children(drag_overlay(this, window, cx))
         .children(context_menu)
         .into_any_element()
 }
@@ -288,7 +367,7 @@ const POPOUT_ARROW_SPACE: f32 = 64.;
 
 /// The clips before and after `path` on the Clips page, for the popout's arrows.
 fn popout_neighbours(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> (Option<PathBuf>, Option<PathBuf>) {
-    let list: Vec<&PathBuf> = shown_clips(this, cx).map(|c| &c.path).collect();
+    let list: Vec<&PathBuf> = shown_clips(this, cx).into_iter().map(|c| &c.path).collect();
     let Some(i) = list.iter().position(|p| p.as_path() == path) else { return (None, None) };
     (i.checked_sub(1).map(|j| list[j].clone()), list.get(i + 1).map(|p| (*p).clone()))
 }
@@ -467,7 +546,7 @@ fn accent_ring(radius: f32) -> Div {
 fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div, Div) {
     let path = c.path.clone();
     let (tag, hot) = tag_of(c);
-    let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path).map(|(_, i)| i.clone());
+    let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == RenameSpot::Big).map(|(_, i)| i.clone());
     let upload = this.upload_state(&c.path).map(|u| (u.progress.load(std::sync::atomic::Ordering::Relaxed), u.done, u.error.clone()));
 
     // Title, or the rename box.
@@ -480,11 +559,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                 let path = path.clone();
                 move |this, _, _, cx| {
                     let text = input.read(cx).text().trim().to_string();
-                    if let Some(c) = this.library.get_mut(&path) {
-                        c.title = text;
-                        c.title_from_medal = false;
-                    }
-                    this.library.save();
+                    this.rename_clip(path.clone(), text, cx);
                     this.rename = None;
                     cx.notify();
                 }
@@ -494,7 +569,32 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                 cx.notify();
             })))
             .into_any_element(),
-        None => div().text_size(px(40.)).line_height(px(42.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(c.display_title()).into_any_element(),
+        // Hover the name for a pencil; click it to type a new one right there.
+        None => {
+            let path = path.clone();
+            div()
+                .id("big-title")
+                .group("big-title")
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(0.))
+                .max_w_full()
+                .px(px(6.))
+                .mx(px(-6.))
+                .rounded(px(8.))
+                .cursor_text()
+                .hover(|s| s.bg(rgba(0xf4f1ec1a)))
+                .child(div().min_w(px(0.)).text_size(px(40.)).line_height(px(42.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(c.display_title()))
+                .child(div().flex_none().invisible().group_hover("big-title", |s| s.visible()).child(icon("pencil", 22., rgb(SOFT))))
+                .tooltip(|_, cx| cx.new(|_| Tip("Click to rename".into())).into())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    close_menus(this);
+                    begin_rename(this, path.clone(), RenameSpot::Big, window, cx);
+                }))
+                .into_any_element()
+        }
     };
 
     // The trigger tag only when it says something ("Kill", "Screenshot"…), not a plain "Clip".
@@ -618,6 +718,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
             this.more_open = !this.more_open;
             this.context_menu = None;
             this.confirm_delete = None;
+            this.confirm_unupload = None;
             cx.notify();
         })));
 
@@ -643,6 +744,7 @@ fn more_menu(this: &AppView, c: &Clip, _key: &str, cx: &mut Context<AppView>) ->
 pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
     let path = c.path.clone();
     let confirming = this.confirm_delete.as_ref() == Some(&c.path);
+    let unuploading = this.confirm_unupload.as_ref() == Some(&c.path);
     let item = |id: &'static str, ic: &'static str, label: String, color: u32| {
         div()
             .id(id)
@@ -660,7 +762,6 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
             .child(icon(ic, 16., rgb(color)))
             .child(label)
     };
-    let title = c.display_title();
     // Medal sharing: the share link (made on first use) and "Post to profile".
     let share: Vec<Stateful<Div>> = if c.screenshot {
         Vec::new()
@@ -680,6 +781,19 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 move |this, _, _, cx| {
                     close_menus(this);
                     this.set_on_profile(path.clone(), !public, cx);
+                }
+            })),
+            item("m-unupload", "x", if unuploading { "Click again to remove".into() } else { "Remove from Medal".into() }, RED).on_click(cx.listener({
+                let path = path.clone();
+                move |this, _, _, cx| {
+                    if this.confirm_unupload.as_ref() != Some(&path) {
+                        this.confirm_unupload = Some(path.clone());
+                        this.confirm_delete = None;
+                        cx.notify();
+                        return;
+                    }
+                    close_menus(this);
+                    this.remove_from_medal(path.clone(), cx);
                 }
             })),
         ]
@@ -713,15 +827,11 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
             let path = path.clone();
             move |this, _, window, cx| {
                 // Renaming happens on the big clip, or in the popout for an older clip.
-                let input = cx.new(|cx| TextInput::new(cx, "Clip title", &title));
-                let fh = input.read(cx).focus_handle(cx);
-                fh.focus(window);
                 if this.hero_path.as_ref() != Some(&path) {
                     this.popout = Some(path.clone());
                 }
-                this.rename = Some((path.clone(), input));
                 close_menus(this);
-                cx.notify();
+                begin_rename(this, path.clone(), RenameSpot::Big, window, cx);
             }
         })))
         .child(item("m-fav", if c.favorite { "star-filled" } else { "star" }, if c.favorite { "Remove favourite".into() } else { "Favourite".into() }, TEXT).on_click(cx.listener({
@@ -746,6 +856,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
             move |this, _, _, cx| {
                 if this.confirm_delete.as_ref() != Some(&path) {
                     this.confirm_delete = Some(path.clone());
+                    this.confirm_unupload = None;
                     cx.notify();
                     return;
                 }
@@ -763,6 +874,7 @@ fn close_menus(this: &mut AppView) {
     this.more_open = false;
     this.context_menu = None;
     this.confirm_delete = None;
+    this.confirm_unupload = None;
 }
 
 fn toggle_favorite(this: &mut AppView, path: &std::path::Path) {
@@ -803,6 +915,7 @@ fn star_button(c: &Clip, id: SharedString, cx: &mut Context<AppView>) -> Statefu
 fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &mut Context<AppView>) {
     this.more_open = false;
     this.confirm_delete = None;
+    this.confirm_unupload = None;
     this.context_menu = Some((path, at));
     cx.notify();
 }
@@ -819,7 +932,21 @@ fn recent_clips(this: &AppView) -> Vec<Clip> {
 
 /// The "Recent" list beside the big clip; hovering a clip makes it the big one.
 fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(section("Recent"));
+    // The heading, with a button that hides the list (the big clip takes its room).
+    let hide = div()
+        .id("recent-hide")
+        .size(px(30.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(SURFACE)))
+        .child(icon("sidebar", 17., rgb(MUTED)))
+        .tooltip(|_, cx| cx.new(|_| Tip("Hide recent clips".into())).into())
+        .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx)));
+    let head = div().flex().items_center().justify_between().child(section("Recent")).child(hide);
+    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(head);
     if list.is_empty() {
         col = col.child(muted("Clips from today, yesterday and the day before show up here."));
     }
@@ -860,7 +987,7 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                         .flex()
                         .flex_col()
                         .min_w(px(0.))
-                        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                        .child(div().flex().min_w(px(0.)).child(rename_label(_this, &c, RenameSpot::Recent, 14., cx)))
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
                 )
                 .when(is_hero, |d| d.child(accent_ring(10.)))
@@ -886,10 +1013,14 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     if this.select_mode {
         return select_bar(this, cx);
     }
-    let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
-    let label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    let mut label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    // The Favourites filter lives in this dropdown: the button says when it's on.
+    if this.favorites_only {
+        label.push_str(" · Favourites");
+    }
+    let filtering = this.filter_game.is_some() || this.favorites_only;
     let games_btn = div()
         .id("games-filter")
         .flex()
@@ -902,11 +1033,14 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .border_1()
-        .when(this.filter_game.is_some() || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
-        .when(this.filter_game.is_none() && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
+        .when(filtering || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
+        .when(!filtering && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
         .child(label)
-        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if filtering || open { rgb(BG) } else { rgb(MUTED) }))
         .on_click(cx.listener(|this, _, window, cx| {
+            if !this.games_open && this.just_closed_menu() {
+                return;
+            }
             this.games_open = !this.games_open;
             if this.games_open {
                 this.games_search.update(cx, |i, cx| i.clear(cx));
@@ -922,6 +1056,7 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     if open {
         let panel = games_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.games_open = false;
+            this.closed_menu();
             cx.notify();
         }));
         // Below the button, like Medal; above it when there's no room below.
@@ -935,10 +1070,7 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .items_center()
         .gap(px(8.))
         .child(games)
-        .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).on_click(cx.listener(|this, _, _, cx| {
-            this.favorites_only = !this.favorites_only;
-            cx.notify();
-        })));
+        .child(view_dropdown(this, viewport_h, cx));
     let quiet = |id: &'static str, ic: &'static str, label: &'static str| {
         div()
             .id(id)
@@ -961,19 +1093,173 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .items_center()
         .gap(px(8.))
         .child(row.flex_1())
-        .child(quiet("select", "check-circle", "Select").on_click(cx.listener(|this, _, _, cx| {
-            close_popout(this);
-            close_menus(this);
-            this.select_mode = true;
-            this.picked.clear();
-            this.confirm_bulk_delete = false;
-            cx.notify();
-        })))
+        .child(quiet("select", "check-circle", "Select").on_click(cx.listener(|this, _, _, cx| start_select(this, cx))))
         .child(quiet("open-folder", "folder", "Open folder").on_click(cx.listener(|this, _, _, _| {
             let _ = std::fs::create_dir_all(this.settings.clips_dir());
             crate::win::shell_open(this.settings.clips_dir());
         })))
         .into_any_element()
+}
+
+/// Starts picking clips (Select).
+fn start_select(this: &mut AppView, cx: &mut Context<AppView>) {
+    close_popout(this);
+    close_menus(this);
+    this.view_open = false;
+    this.games_open = false;
+    this.select_mode = true;
+    this.picked.clear();
+    this.confirm_bulk_delete = false;
+    cx.notify();
+}
+
+/// Hides or shows the "Recent" list beside the big clip (remembered).
+fn set_recent_hidden(this: &mut AppView, hidden: bool, cx: &mut Context<AppView>) {
+    this.settings.clips.hide_recent = hidden;
+    this.hero_pick = None;
+    crate::settings::save(&this.settings);
+    cx.notify();
+}
+
+/// The View dropdown's height, to open it above its button when there's no room below.
+const VIEW_PANEL_H: f32 = 250.;
+
+/// The View button: the sort order and grid size, in one dropdown.
+fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> AnyElement {
+    let open = this.view_open;
+    let sort = Sort::of(this);
+    let btn = div()
+        .id("view-filter")
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .when(open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
+        .when(!open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
+        .child(icon("sort", 15., if open { rgb(BG) } else { rgb(MUTED) }))
+        .child(sort.label())
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if open { rgb(BG) } else { rgb(MUTED) }))
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !this.view_open && this.just_closed_menu() {
+                return;
+            }
+            this.view_open = !this.view_open;
+            this.games_open = false;
+            cx.notify();
+        }));
+    let bounds = this.view_btn.clone();
+    let mut holder = div().relative().child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full()).child(btn);
+    if open {
+        let option = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BORDER)))
+                .child(div().w(px(16.)).flex_none().children(on.then(|| icon("check", 16., rgb(ACCENT)))))
+                .child(label)
+        };
+        let mut panel = div().id("view-panel").w(px(220.)).p(px(6.)).rounded(px(12.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER_2)).shadow_lg().flex().flex_col();
+        panel = panel.child(div().px(px(10.)).pt(px(4.)).pb(px(4.)).child(caps("Sort by")));
+        for s in Sort::ALL {
+            let id = match s {
+                Sort::Newest => "view-newest",
+                Sort::Oldest => "view-oldest",
+                Sort::Largest => "view-largest",
+            };
+            panel = panel.child(option(id, s.label(), sort == s).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.clips.sort = s.key().into();
+                crate::settings::save(&this.settings);
+                this.view_open = false;
+                cx.notify();
+            })));
+        }
+        let large = this.settings.clips.large_grid;
+        panel = panel.child(div().h(px(1.)).mx(px(6.)).my(px(6.)).bg(rgb(BORDER))).child(div().px(px(10.)).pb(px(4.)).child(caps("Grid size")));
+        for (id, label, big) in [("view-grid-normal", "Normal", false), ("view-grid-large", "Large", true)] {
+            panel = panel.child(option(id, label, large == big).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.clips.large_grid = big;
+                crate::settings::save(&this.settings);
+                this.view_open = false;
+                cx.notify();
+            })));
+        }
+        let panel = panel.occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.view_open = false;
+            this.closed_menu();
+            cx.notify();
+        }));
+        let room_below = this.view_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
+        let place = div().absolute().left_0();
+        let place = if room_below < VIEW_PANEL_H + 16.0 { place.bottom(px(44.)) } else { place.top(px(44.)) };
+        holder = holder.child(place.child(deferred(panel).with_priority(1)));
+    }
+    holder.into_any_element()
+}
+
+/// A Select button near the bottom of the window once the filters row (and
+/// its Select) is scrolled out of sight; while picking, the select bar there.
+pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    if this.popout.is_some() || this.library.clips.is_empty() {
+        return None;
+    }
+    let top = this.filters_top.get()?;
+    let view_top = f32::from(this.scroll.handle.bounds().origin.y);
+    // The row's bottom on screen, against the top of the scrolling area.
+    if top + f32::from(this.scroll.handle.offset().y) + 36. >= view_top {
+        return None;
+    }
+    let vw = f32::from(window.viewport_size().width);
+    let inner: AnyElement = if this.select_mode {
+        div()
+            .id("float-select-bar")
+            .w(px((vw - 2. * PAGE_PAD - 40.).min(820.).max(360.)))
+            .px(px(16.))
+            .py(px(10.))
+            .rounded(px(14.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .shadow_lg()
+            .occlude()
+            .child(select_bar(this, cx))
+            .into_any_element()
+    } else {
+        div()
+            .id("float-select")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(42.))
+            .px(px(18.))
+            .rounded(px(99.))
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .shadow_lg()
+            .text_size(px(14.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child(icon("check-circle", 16., rgb(TEXT)))
+            .child("Select")
+            .on_click(cx.listener(|this, _, _, cx| start_select(this, cx)))
+            .into_any_element()
+    };
+    Some(div().absolute().left_0().right_0().bottom(px(24.)).flex().justify_center().child(inner).into_any_element())
 }
 
 /// The Games dropdown's tallest height (search box + a list that scrolls past this).
@@ -984,6 +1270,7 @@ const GAMES_PANEL_H: f32 = 330.;
 fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let query = this.games_search.read(cx).text().trim().to_lowercase();
     let total = this.library.clips.len();
+    let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     let current = this.filter_game.clone();
     let pick = |id: SharedString, label: String, n: usize, on: bool| {
         div()
@@ -1040,7 +1327,18 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         .flex()
         .flex_col()
         .gap(px(12.))
-        .child(field(this.games_search.clone()))
+        // The search box, with the Favourites filter beside it.
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(field(this.games_search.clone()).flex_1().min_w(px(0.)))
+                .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).flex_none().h(px(38.)).on_click(cx.listener(|this, _, _, cx| {
+                    this.favorites_only = !this.favorites_only;
+                    cx.notify();
+                }))),
+        )
         .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
 }
 
@@ -1051,9 +1349,11 @@ const GRID_GAP: f32 = 14.;
 /// A grid tile's narrowest width. Wider windows get more columns, not
 /// bigger tiles, so more clips show at once.
 const TILE_MIN_W: f32 = 180.;
+/// The same for the "Large" grid size.
+const TILE_MIN_W_LARGE: f32 = 260.;
 
 /// The clip grid for a page `width` wide: as many 16:9 tiles per row as fit
-/// at TILE_MIN_W or wider (at least 3), stretched to fill the row.
+/// at TILE_MIN_W (or TILE_MIN_W_LARGE) or wider, stretched to fill the row.
 #[derive(Clone, Copy)]
 struct GridShape {
     cols: usize,
@@ -1061,22 +1361,19 @@ struct GridShape {
 }
 
 impl GridShape {
-    fn fit(width: f32) -> Self {
-        let cols = (((width + GRID_GAP) / (TILE_MIN_W + GRID_GAP)).floor() as usize).max(3);
+    fn fit(width: f32, large: bool) -> Self {
+        let (min_w, min_cols) = if large { (TILE_MIN_W_LARGE, 2) } else { (TILE_MIN_W, 3) };
+        let cols = (((width + GRID_GAP) / (min_w + GRID_GAP)).floor() as usize).max(min_cols);
         let tile_w = (width - (cols - 1) as f32 * GRID_GAP) / cols as f32;
         GridShape { cols, row_h: tile_w * 9. / 16. }
     }
 }
 
 /// Every clip as a 16:9 picture, `shape.cols` to a row, under a heading for
-/// the month it was clipped in (like Medal); click an older one to open it in
-/// the popout.
-fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+/// the month it was clipped in (like Medal) when sorted by date; click an
+/// older one to open it in the popout.
+fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
-        // Every clip is already above (the big one and "Recent"): nothing to repeat.
-        if !none_match {
-            return div().into_any_element();
-        }
         let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
         return muted(msg).into_any_element();
     }
@@ -1084,19 +1381,24 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool,
     const HEAD_H: f32 = 34.;
     const GAP: f32 = GRID_GAP;
     enum Item {
-        Month(String, usize),
+        Month(String, usize, (i32, u32)),
         Row(std::ops::Range<usize>),
     }
-    // Clips are newest first: a heading each time the month changes, then its rows.
+    // Sorted by date: a heading each time the month changes, then its rows.
+    // Sorted by size: just rows.
+    let by_date = Sort::of(this).by_date();
+    let shown_all = shown;
     let mut items: Vec<Item> = Vec::new();
     let mut i = 0;
     while i < shown.len() {
         let (y, m, _) = local_date(shown[i].created);
         let mut j = i;
-        while j < shown.len() && { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) } {
+        while j < shown.len() && (!by_date || { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) }) {
             j += 1;
         }
-        items.push(Item::Month(month_label(y, m), j - i));
+        if by_date {
+            items.push(Item::Month(month_label(y, m), j - i, (y, m)));
+        }
         let mut k = i;
         while k < j {
             let end = (k + cols).min(j);
@@ -1115,29 +1417,69 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool,
         let h: f32 = heights[r].iter().sum::<f32>() + n.saturating_sub(1) as f32 * GAP;
         div().flex_none().h(px(h))
     };
+    // While a box may be drawn: where every tile is (on screen or not), in
+    // page coordinates, so the box picks tiles scrolled out of view too.
+    if this.clips_ui.drag_start.is_some() {
+        if let (Some(top), Some((gx, gw))) = (this.scroll.grid_top.get(), this.clips_ui.grid_x.get()) {
+            let tile_w = (gw - (cols - 1) as f32 * GAP) / cols as f32;
+            let mut cells = Vec::with_capacity(shown.len());
+            let mut y = top;
+            for (it, h) in items.iter().zip(&heights) {
+                if let Item::Row(r) = it {
+                    for (k, c) in shown[r.clone()].iter().enumerate() {
+                        cells.push((c.path.clone(), [gx + k as f32 * (tile_w + GAP), y, tile_w, row_h]));
+                    }
+                }
+                y += h + GAP;
+            }
+            this.clips_ui.cells = cells;
+        }
+    }
     // Remember where the grid sits on the page (in page coordinates, so scrolling doesn't change it).
     let (top_cell, handle) = (this.scroll.grid_top.clone(), this.scroll.handle.clone());
+    let x_cell = this.clips_ui.grid_x.clone();
     let mut col = div()
+        .id("clip-grid")
         .relative()
         .flex()
         .flex_col()
         .gap(px(GAP))
-        .child(canvas(move |b, _, _| top_cell.set(Some(f32::from(b.origin.y) - f32::from(handle.offset().y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)));
+        .child(canvas(move |b, _, _| top_cell.set(Some(f32::from(b.origin.y) - f32::from(handle.offset().y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)))
+        .child(canvas(move |b, _, _| x_cell.set(Some((f32::from(b.origin.x), f32::from(b.size.width)))), |_, _, _, _| {}).absolute().top_0().left_0().right_0().h(px(1.)))
+        // Press and drag anywhere on the grid to draw a box that picks clips.
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+            drag_down(this, e);
+            cx.notify();
+        }))
+        // The month's "Select" hides again once the mouse leaves the grid.
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !*hovered && this.clips_ui.hover_month.take().is_some() {
+                cx.notify();
+            }
+        }));
     if visible.start > 0 {
         col = col.child(space(0..visible.start));
     }
     for item in items.iter().skip(visible.start).take(visible.end - visible.start) {
         let range = match item {
-            Item::Month(label, n) => {
+            Item::Month(label, n, month) => {
+                let month = *month;
                 col = col.child(
                     div()
+                        .id(SharedString::from(format!("month-{}-{}", month.0, month.1)))
                         .flex_none()
                         .h(px(HEAD_H))
                         .flex()
                         .items_end()
-                        .gap(px(10.))
+                        .children(month_select(this, month, *n, shown_all, cx))
                         .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
-                        .child(div().pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") })),
+                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && this.clips_ui.hover_month != Some(month) {
+                                this.clips_ui.hover_month = Some(month);
+                                cx.notify();
+                            }
+                        })),
                 );
                 continue;
             }
@@ -1190,14 +1532,25 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool,
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                            .child(div().flex_1().min_w(px(0.)).flex().child(rename_label(this, c, RenameSpot::Tile, 12., cx)))
                             .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
                     )
                     .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.play_length())))))
                     // Picked: dimmed a little, so the tick and the outline stand out.
                     .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).bg(rgba(0xff5a3c22))))
                     .child(if selecting { pick_mark(picked) } else { star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx).into_any_element() })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+                        // The click that ends a drawn box isn't also a click on this clip.
+                        if std::mem::take(&mut this.clips_ui.swallow_click) {
+                            return;
+                        }
+                        // Ctrl-click picks clips one by one, like File Explorer.
+                        if e.modifiers().control && !this.select_mode {
+                            close_popout(this);
+                            close_menus(this);
+                            this.select_mode = true;
+                            this.picked.clear();
+                        }
                         if this.select_mode {
                             if !this.picked.remove(&path) {
                                 this.picked.insert(path.clone());
@@ -1212,8 +1565,17 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, none_match: bool,
                     .on_hover(cx.listener({
                         let path = c.path.clone();
                         let video = !c.screenshot;
+                        let month = by_date.then(|| { let (y, m, _) = local_date(c.created); (y, m) });
                         move |this, hovered: &bool, window, cx| {
-                            if *hovered && video {
+                            if *hovered && month.is_some() && this.clips_ui.hover_month != month {
+                                this.clips_ui.hover_month = month;
+                                cx.notify();
+                            }
+                            // No previews start while a box is being drawn over the tiles.
+                            if this.clips_ui.dragging {
+                                return;
+                            }
+                            if *hovered && video && this.settings.clips.autoplay_hover {
                                 hover_start(this, path.clone(), cx);
                             } else if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
                                 hover_stop(this, window);
@@ -1244,16 +1606,19 @@ enum Quick {
 /// The quick picker's lines: the Clips page's clips (same filter and order),
 /// under the same month headings. Screenshots are left out.
 fn quick_items(this: &AppView, cx: &gpui::App) -> (Vec<Clip>, Vec<Quick>) {
-    let shown: Vec<Clip> = shown_clips(this, cx).filter(|c| !c.screenshot).cloned().collect();
+    let shown: Vec<Clip> = shown_clips(this, cx).into_iter().filter(|c| !c.screenshot).cloned().collect();
+    let by_date = Sort::of(this).by_date();
     let mut items = Vec::new();
     let mut i = 0;
     while i < shown.len() {
         let (y, m, _) = local_date(shown[i].created);
         let mut j = i;
-        while j < shown.len() && { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) } {
+        while j < shown.len() && (!by_date || { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) }) {
             j += 1;
         }
-        items.push(Quick::Month(month_label(y, m), j - i));
+        if by_date {
+            items.push(Quick::Month(month_label(y, m), j - i));
+        }
         items.extend((i..j).map(Quick::Clip));
         i = j;
     }
@@ -1290,6 +1655,9 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
     let btn = button("quick-clips", "")
         .child(div().flex().items_center().gap(px(6.)).child("Clips").child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(SOFT))))
         .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.quick_open && this.just_closed_menu() {
+                return;
+            }
             this.quick_open = !this.quick_open;
             if this.quick_open {
                 // Open with the clip being edited in view.
@@ -1447,6 +1815,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.quick_open = false;
+                this.closed_menu();
                 cx.notify();
             }));
         holder = holder.child(div().absolute().right_0().top(px(44.)).child(deferred(panel).with_priority(1)));
@@ -1482,7 +1851,7 @@ pub fn end_select(this: &mut AppView) {
 /// picked, and what to do with them.
 fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let n = this.picked.len();
-    let shown: Vec<std::path::PathBuf> = shown_clips(this, cx).map(|c| c.path.clone()).collect();
+    let shown: Vec<std::path::PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
     let all_picked = !shown.is_empty() && shown.iter().all(|p| this.picked.contains(p));
     let all_fav = n > 0 && this.library.clips.iter().filter(|c| this.picked.contains(&c.path)).all(|c| c.favorite);
     let confirming = this.confirm_bulk_delete;
@@ -1571,6 +1940,364 @@ fn delete_picked(this: &mut AppView, window: &mut Window, cx: &mut Context<AppVi
     cx.notify();
 }
 
+/// Where a clip's rename box shows.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum RenameSpot {
+    /// Under the big clip, or in the popout (with Save and Cancel).
+    #[default]
+    Big,
+    /// In place of the title on a grid tile.
+    Tile,
+    /// In place of the title in the "Recent" list.
+    Recent,
+}
+
+/// The Clips grid's quick-management state.
+#[derive(Default)]
+pub struct ClipsUi {
+    /// Drag-to-select: where the left button went down on the grid, in page
+    /// coordinates (window y + scroll), so the box's start stays put as the
+    /// page scrolls under it.
+    drag_start: Option<(f32, f32)>,
+    /// The mouse now, in window coordinates.
+    drag_now: (f32, f32),
+    /// Moved far enough to be a box, not a click.
+    dragging: bool,
+    /// Ctrl or Shift held: the box adds to these clips instead of replacing them.
+    drag_base: std::collections::HashSet<PathBuf>,
+    /// The grid's tiles while a box may be drawn: path and (x, y, w, h), y in page coordinates.
+    cells: Vec<(PathBuf, [f32; 4])>,
+    /// The grid's left edge and width on screen.
+    grid_x: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    /// A box just ended: the click that ends it doesn't also open or pick a clip.
+    swallow_click: bool,
+    /// The month (year, month) the mouse is on in the grid: its "Select" shows.
+    hover_month: Option<(i32, u32)>,
+    /// Each month heading's select circle: shown or not, since when, and a
+    /// count of the changes (so its animation starts over each time).
+    month_pick: std::cell::RefCell<std::collections::HashMap<(i32, u32), (bool, std::time::Instant, u32)>>,
+    pub rename_spot: RenameSpot,
+}
+
+/// How far the mouse moves before a press on the grid becomes a box.
+const DRAG_START: f32 = 6.;
+/// Within this many px of the page's top or bottom edge, a box scrolls the page.
+const DRAG_EDGE: f32 = 48.;
+
+/// The left button went down on the grid: maybe the start of a box.
+fn drag_down(this: &mut AppView, e: &MouseDownEvent) {
+    let pos = this.scroll.pos();
+    let ui = &mut this.clips_ui;
+    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+    ui.drag_start = Some((x, y + pos));
+    ui.drag_now = (x, y);
+    ui.dragging = false;
+    ui.swallow_click = false;
+    let adding = e.modifiers.control || e.modifiers.shift;
+    ui.drag_base = if adding && this.select_mode { this.picked.clone() } else { Default::default() };
+}
+
+/// The mouse moved with the box being drawn: pick every tile it touches.
+fn drag_move(this: &mut AppView, at: Point<Pixels>, cx: &mut Context<AppView>) {
+    let Some((sx, sy)) = this.clips_ui.drag_start else { return };
+    let (x, y) = (f32::from(at.x), f32::from(at.y));
+    this.clips_ui.drag_now = (x, y);
+    if !this.clips_ui.dragging {
+        let pos = this.scroll.pos();
+        if (x - sx).abs().max((y + pos - sy).abs()) < DRAG_START {
+            return;
+        }
+        this.clips_ui.dragging = true;
+        // A box starts picking clips, like File Explorer.
+        if !this.select_mode {
+            close_popout(this);
+            close_menus(this);
+            this.select_mode = true;
+            this.picked.clear();
+        }
+        this.rename = None;
+        if let Some(h) = this.hover_preview.take() {
+            drop(h);
+        }
+    }
+    drag_pick(this);
+    cx.notify();
+}
+
+/// Picks the tiles under the box (plus the ones held with Ctrl/Shift).
+fn drag_pick(this: &mut AppView) {
+    let ui = &this.clips_ui;
+    let Some((sx, sy)) = ui.drag_start else { return };
+    if !ui.dragging {
+        return;
+    }
+    let pos = this.scroll.pos();
+    let (nx, ny) = (ui.drag_now.0, ui.drag_now.1 + pos);
+    let (l, r, t, b) = (sx.min(nx), sx.max(nx), sy.min(ny), sy.max(ny));
+    let mut picked = ui.drag_base.clone();
+    for (p, [x, y, w, h]) in &ui.cells {
+        if x + w >= l && *x <= r && y + h >= t && *y <= b {
+            picked.insert(p.clone());
+        }
+    }
+    this.picked = picked;
+    this.confirm_bulk_delete = false;
+}
+
+/// The button came up: the box (if any) is done.
+fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
+    if this.clips_ui.drag_start.take().is_none() {
+        return;
+    }
+    if std::mem::take(&mut this.clips_ui.dragging) {
+        this.clips_ui.swallow_click = true;
+        this.clips_ui.cells.clear();
+        cx.notify();
+    }
+}
+
+/// While a box is drawn: the box itself, mouse tracking anywhere in the
+/// window (the grid's own events stop at its edges), and scrolling when the
+/// mouse is near the top or bottom of the page.
+fn drag_overlay(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    this.clips_ui.drag_start?;
+    let view = this.scroll.handle.bounds();
+    let (vt, vb) = (f32::from(view.origin.y), f32::from(view.origin.y + view.size.height));
+    let entity = cx.entity();
+    let watcher = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
+                if phase != gpui::DispatchPhase::Capture {
+                    return;
+                }
+                e.update(cx, |this, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        drag_move(this, ev.position, cx);
+                    } else {
+                        drag_up(this, cx);
+                    }
+                });
+            });
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    e.update(cx, |this, cx| drag_up(this, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full();
+    let ui = &this.clips_ui;
+    if !ui.dragging {
+        return Some(watcher.into_any_element());
+    }
+    // Near an edge: scroll that way, faster the closer the mouse is to it.
+    let y = ui.drag_now.1;
+    let step = if y < vt + DRAG_EDGE { -(vt + DRAG_EDGE - y).min(DRAG_EDGE * 2.) * 0.4 } else if y > vb - DRAG_EDGE { (y - (vb - DRAG_EDGE)).min(DRAG_EDGE * 2.) * 0.4 } else { 0. };
+    if step != 0. {
+        let before = this.scroll.pos();
+        this.scroll.set_pos(before + step);
+        if this.scroll.pos() != before {
+            drag_pick(this);
+        }
+        window.request_animation_frame();
+    }
+    let ui = &this.clips_ui;
+    let (sx, sy) = ui.drag_start?;
+    let pos = this.scroll.pos();
+    let (nx, ny) = ui.drag_now;
+    let sy = sy - pos;
+    // The box, kept inside the page's visible part.
+    let (l, r) = (sx.min(nx), sx.max(nx));
+    let (t, b) = (sy.min(ny).max(vt), sy.max(ny).min(vb));
+    let rect = div()
+        .w(px(r - l))
+        .h(px((b - t).max(0.)))
+        .rounded(px(4.))
+        .bg(rgba(0xff5a3c24))
+        .border_1()
+        .border_color(rgba(0xff5a3cc0));
+    Some(
+        div()
+            .child(watcher)
+            .child(deferred(anchored().position(gpui::point(px(l), px(t))).child(rect)).with_priority(2))
+            .into_any_element(),
+    )
+}
+
+/// Picks every clip in a month (or unpicks them when they're all picked).
+fn toggle_month(this: &mut AppView, month: (i32, u32), cx: &mut Context<AppView>) {
+    let paths: Vec<PathBuf> = shown_clips(this, cx).into_iter().filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).map(|c| c.path.clone()).collect();
+    if !this.select_mode {
+        close_popout(this);
+        close_menus(this);
+        this.select_mode = true;
+        this.picked.clear();
+    }
+    if paths.iter().all(|p| this.picked.contains(p)) {
+        for p in &paths {
+            this.picked.remove(p);
+        }
+    } else {
+        this.picked.extend(paths);
+    }
+    this.confirm_bulk_delete = false;
+    cx.notify();
+}
+
+/// The month heading's select circle: its size, and the room it takes left
+/// of the month's name (circle and space).
+const MONTH_PICK: f32 = 22.;
+const MONTH_PICK_ROOM: f32 = 32.;
+
+/// A month heading's select circle, left of the month's name: it pops in
+/// while the mouse is on that month (or while picking clips), pushing the
+/// name to the right, and picks the whole month. It shrinks away the same
+/// way, the name sliding back.
+fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
+    use gpui::{Animation, AnimationExt};
+    let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
+    let time = std::time::Duration::from_millis(if visible { 280 } else { 200 });
+    // When it last appeared or went away (nothing yet: it has never shown).
+    let turn = {
+        let mut seen = this.clips_ui.month_pick.borrow_mut();
+        if visible || seen.contains_key(&month) {
+            let now = std::time::Instant::now();
+            let s = seen.entry(month).or_insert((visible, now, 0));
+            if s.0 != visible {
+                *s = (visible, now, s.2 + 1);
+            }
+            Some((s.1, s.2))
+        } else {
+            None
+        }
+    };
+    let (since, turn) = turn?;
+    if !visible && since.elapsed() >= time {
+        return None;
+    }
+    let all = n > 0 && shown.iter().filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).all(|c| this.picked.contains(&c.path));
+    let circle = div()
+        .id(SharedString::from(format!("month-sel-{}-{}", month.0, month.1)))
+        .size_full()
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_2()
+        .cursor_pointer()
+        .when(all, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 13., rgb(ON_ACCENT))))
+        .when(!all, |d| d.bg(rgba(0x0a0a0b99)).border_color(rgba(0xf4f1ecb0)).hover(|s| s.border_color(rgb(TEXT)).bg(rgb(SURFACE))))
+        .tooltip(move |_, cx| cx.new(|_| Tip(if all { "Unpick this month".into() } else { "Pick this whole month".into() })).into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| toggle_month(this, month, cx)));
+    // The circle grows past its size and settles back (ease-out-back: a
+    // little pop) while its slot opens, sliding the month's name right.
+    // Hiding runs the other way: the circle shrinks as the slot closes.
+    let anim = || Animation::new(time);
+    let key = format!("{}-{}-{turn}", month.0, month.1);
+    let pop = div().flex_none().flex().items_center().justify_center().child(circle).with_animation(SharedString::from(format!("month-pop-{key}")), anim(), move |d, t| {
+        let (c1, c3) = (1.70158_f32, 2.70158_f32);
+        let s = if visible { (1. + c3 * (t - 1.).powi(3) + c1 * (t - 1.).powi(2)).max(0.) } else { 1. - t * t };
+        d.size(px(MONTH_PICK * s))
+    });
+    let slot = div().flex_none().h(px(26.)).w(px(MONTH_PICK_ROOM)).flex().items_center().child(div().size(px(MONTH_PICK)).flex_none().flex().items_center().justify_center().child(pop));
+    Some(
+        slot.with_animation(SharedString::from(format!("month-open-{key}")), anim(), move |d, t| {
+            let open = if visible { 1. - (1. - t).powi(3) } else { (1. - t).powi(3) };
+            d.w(px(MONTH_PICK_ROOM * open)).opacity(open)
+        })
+        .into_any_element(),
+    )
+}
+
+/// Opens a box to type a clip's new name, at `spot`, with the old name
+/// selected so typing replaces it. Enter or clicking elsewhere keeps it; Esc doesn't.
+pub fn begin_rename(this: &mut AppView, path: PathBuf, spot: RenameSpot, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some(name) = this.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title().to_string()) else { return };
+    let input = cx.new(|cx| {
+        let mut t = TextInput::new(cx, "Clip title", &name);
+        t.select_everything(cx);
+        t
+    });
+    input.read(cx).focus_handle(cx).focus(window);
+    cx.subscribe_in(&input, window, |this, _, _: &crate::text_input::Submitted, window, cx| commit_rename(this, window, cx)).detach();
+    this.rename = Some((path, input));
+    this.clips_ui.rename_spot = spot;
+    cx.notify();
+}
+
+/// Keeps the typed name (empty = back to the automatic one) and closes the box.
+fn commit_rename(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some((path, input)) = this.rename.take() else { return };
+    let text = input.read(cx).text().trim().to_string();
+    let old = this.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title().to_string());
+    if old.as_deref() != Some(text.as_str()) {
+        this.rename_clip(path, text, cx);
+    }
+    this.focus.focus(window);
+    cx.notify();
+}
+
+/// A clip's name in the grid or the "Recent" list: hovering shows a pencil,
+/// clicking turns it into a box to type the new name. While renaming there,
+/// the box itself.
+fn rename_label(this: &AppView, c: &Clip, spot: RenameSpot, text_size: f32, cx: &mut Context<AppView>) -> AnyElement {
+    let key = c.path.display().to_string();
+    let prefix = if spot == RenameSpot::Tile { "t" } else { "r" };
+    if let Some((_, input)) = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == spot) {
+        return div()
+            .id(SharedString::from(format!("ren-{prefix}-{key}")))
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .text_size(px(text_size))
+            .child(input.clone())
+            // Typing and selecting text here doesn't open the clip or draw a box.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| commit_rename(this, window, cx)))
+            .into_any_element();
+    }
+    let path = c.path.clone();
+    let group = SharedString::from(format!("name-{prefix}"));
+    div()
+        .id(SharedString::from(format!("name-{prefix}-{key}")))
+        .group(group.clone())
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w(px(0.))
+        .max_w_full()
+        .px(px(3.))
+        .mx(px(-3.))
+        .rounded(px(4.))
+        .cursor_text()
+        .hover(|s| s.bg(rgba(0xf4f1ec1f)))
+        .child(div().min_w(px(0.)).text_size(px(text_size)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+        .child(div().flex_none().invisible().group_hover(group, |s| s.visible()).child(icon("pencil", text_size, rgb(SOFT))))
+        .tooltip(|_, cx| cx.new(|_| Tip("Click to rename".into())).into())
+        .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+            // While picking clips (or Ctrl-clicking), the click picks the clip instead.
+            if this.select_mode || e.modifiers().control || this.clips_ui.swallow_click {
+                return;
+            }
+            cx.stop_propagation();
+            begin_rename(this, path.clone(), spot, window, cx);
+        }))
+        .into_any_element()
+}
+
 /// A muted preview of a clip, playing in its tile while the mouse is on it.
 pub struct HoverPreview {
     pub path: PathBuf,
@@ -1636,7 +2363,7 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
 /// the focused one and nothing is open over the page; it stops otherwise.
 fn hero_autoplay(this: &mut AppView, hero: Option<&Clip>, window: &mut Window, cx: &mut Context<AppView>) {
     let want = hero
-        .filter(|c| !c.screenshot && window.is_window_active() && this.popout.is_none() && this.rename.is_none())
+        .filter(|c| this.settings.clips.autoplay_big && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
         .map(|c| c.path.clone());
     if this.hero_preview.as_ref().map(|h| &h.path) == want.as_ref() {
         return;

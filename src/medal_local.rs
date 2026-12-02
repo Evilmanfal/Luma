@@ -8,7 +8,11 @@
 //! - Writing: Luma adds a row for each of its own clips, shaped like the
 //!   rows Medal's own "Import" makes (`isImport: true`), pointing at Luma's
 //!   file — nothing is copied. Rows Luma adds carry `reelClip: true` so they
-//!   can be told apart and removed. Medal's own rows are never changed.
+//!   can be told apart and removed.
+//! - Medal's own rows are only changed to follow what the user did in Luma:
+//!   a rename sets the title, and an upload (or taking it off Medal) links
+//!   the clip's row to the upload (or unlinks it), so Medal doesn't show the
+//!   uploaded clip twice.
 //!   Medal's database is backed up once before Luma writes to it.
 
 use std::path::{Path, PathBuf};
@@ -343,6 +347,114 @@ fn medal_codec(codec: &str) -> &'static str {
         "HEVC" => "hevc",
         _ => "h264",
     }
+}
+
+/// Links a clip Luma uploaded to the clip's row in Medal's library, the way
+/// Medal links its own uploads (`remote_content_id` on the row with the file).
+///
+/// Otherwise Medal shows the clip twice: once for the file, and once as a
+/// cloud-only row (no file) it adds when it syncs the upload down. That
+/// cloud-only row is removed; its details (`remoteContent`) move to the row
+/// with the file. If Medal hasn't synced it yet, the id is set anyway, so its
+/// sync finds the clip it already has. Returns true if a row was changed.
+pub fn link_upload(path: &Path, remote_id: &str) -> Result<bool> {
+    let p = path.to_string_lossy().to_string();
+    let c = open(true)?;
+    let local: Option<Option<String>> = c
+        .query_row("SELECT remote_content_id FROM contents WHERE video_path = ?1 OR image_path = ?1 LIMIT 1", params![p], |r| r.get(0))
+        .optional()?;
+    // No row for the file, or it's already linked (to this upload or another).
+    let Some(None) = local else { return Ok(false) };
+    drop(c);
+    backup_once()?;
+    let mut c = open(false)?;
+    let tx = c.transaction()?;
+    let cloud: Option<(Option<Vec<u8>>, Option<i64>)> = tx
+        .query_row(
+            "SELECT jsonb_extract(metadata, '$.remoteContent'), json_extract(metadata, '$.remoteSyncedAt')
+             FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL",
+            params![remote_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    tx.execute("DELETE FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL", params![remote_id])?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    tx.execute(
+        "UPDATE contents SET remote_content_id = ?2 WHERE (video_path = ?1 OR image_path = ?1) AND remote_content_id IS NULL",
+        params![p, remote_id],
+    )?;
+    if let Some((Some(remote), synced)) = cloud {
+        tx.execute(
+            "UPDATE contents SET metadata = jsonb_set(metadata, '$.remoteContent', ?2, '$.remoteSyncedAt', ?3) WHERE remote_content_id = ?1",
+            params![remote_id, remote, synced.unwrap_or(now_ms)],
+        )?;
+    }
+    tx.execute(
+        "UPDATE contents SET metadata = jsonb_set(metadata, '$.uploadedAt', ?2) WHERE remote_content_id = ?1 AND coalesce(json_extract(metadata, '$.uploadedAt'), 0) = 0",
+        params![remote_id, now_ms],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Links every uploaded clip that isn't linked yet (see `link_upload`).
+/// Returns how many were linked.
+pub fn link_uploads(clips: &[(PathBuf, String)]) -> Result<usize> {
+    let mut n = 0;
+    for (path, id) in clips {
+        if link_upload(path, id)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// A clip was taken off Medal: its row keeps the file but no longer points
+/// at the upload, and a cloud-only row for it (no file) goes.
+pub fn unlink_upload(remote_id: &str) -> Result<()> {
+    let c = open(true)?;
+    let any: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE remote_content_id = ?1)", params![remote_id], |r| r.get(0))?;
+    drop(c);
+    if !any {
+        return Ok(());
+    }
+    backup_once()?;
+    let mut c = open(false)?;
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL", params![remote_id])?;
+    tx.execute(
+        "UPDATE contents SET remote_content_id = NULL, metadata = jsonb_remove(metadata, '$.remoteContent', '$.remoteSyncedAt', '$.uploadedAt') WHERE remote_content_id = ?1",
+        params![remote_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Renames a clip in Medal's library: the row for its file and, once
+/// uploaded, the row for the upload. Returns how many rows changed.
+pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<usize> {
+    let p = path.to_string_lossy().to_string();
+    let c = open(true)?;
+    let any: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2)",
+        params![p, remote_id],
+        |r| r.get(0),
+    )?;
+    drop(c);
+    if !any {
+        return Ok(0);
+    }
+    backup_once()?;
+    let c = open(false)?;
+    let n = c.execute(
+        "UPDATE contents SET metadata = CASE
+                WHEN json_extract(metadata, '$.remoteContent') IS NOT NULL
+                THEN jsonb_set(metadata, '$.title', ?3, '$.remoteContent.contentTitle', ?3)
+                ELSE jsonb_set(metadata, '$.title', ?3) END
+         WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
+        params![p, remote_id, title],
+    )?;
+    Ok(n)
 }
 
 /// Takes back every clip Luma added to Medal's library.
