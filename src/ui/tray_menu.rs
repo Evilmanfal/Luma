@@ -59,7 +59,7 @@ fn height(rows: usize) -> f32 {
     let session = if rows > 0 { 8. + 26. + ROW_H * rows as f32 + 12. } else { 0. };
     // Padding, status, gap, buttons, gap, session, footer, padding, plus 1px
     // top and bottom that Windows' border covers.
-    1. + 14. + 36. + 12. + 40. + 12. + session + 43. + 8. + 1.
+    1. + 14. + 36. + 12. + 40. + 12. + session + 43. + 14. + 1.
 }
 
 /// Opens the popover by the tray icon.
@@ -262,7 +262,7 @@ impl Render for TrayMenu {
             .gap(px(12.))
             .pt(px(14.))
             .px(px(14.))
-            .pb(px(8.))
+            .pb(px(14.))
             // Square and borderless: Windows rounds the window and draws its
             // border (see `tray::place_popover`).
             .bg(rgb(PANEL))
