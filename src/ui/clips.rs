@@ -1949,6 +1949,9 @@ pub struct ClipsUi {
     swallow_click: bool,
     /// The month (year, month) the mouse is on in the grid: its "Select" shows.
     hover_month: Option<(i32, u32)>,
+    /// Each month heading's select circle: shown or not, since when, and a
+    /// count of the changes (so its animation starts over each time).
+    month_pick: std::cell::RefCell<std::collections::HashMap<(i32, u32), (bool, std::time::Instant, u32)>>,
     pub rename_spot: RenameSpot,
 }
 
@@ -2128,11 +2131,28 @@ const MONTH_PICK_ROOM: f32 = 32.;
 
 /// A month heading's select circle, left of the month's name: it pops in
 /// while the mouse is on that month (or while picking clips), pushing the
-/// name to the right, and picks the whole month.
+/// name to the right, and picks the whole month. It shrinks away the same
+/// way, the name sliding back.
 fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
     use gpui::{Animation, AnimationExt};
     let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
-    if !visible {
+    let time = std::time::Duration::from_millis(if visible { 280 } else { 200 });
+    // When it last appeared or went away (nothing yet: it has never shown).
+    let turn = {
+        let mut seen = this.clips_ui.month_pick.borrow_mut();
+        if visible || seen.contains_key(&month) {
+            let now = std::time::Instant::now();
+            let s = seen.entry(month).or_insert((visible, now, 0));
+            if s.0 != visible {
+                *s = (visible, now, s.2 + 1);
+            }
+            Some((s.1, s.2))
+        } else {
+            None
+        }
+    };
+    let (since, turn) = turn?;
+    if !visible && since.elapsed() >= time {
         return None;
     }
     let all = n > 0 && shown.iter().filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).all(|c| this.picked.contains(&c.path));
@@ -2152,17 +2172,18 @@ fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx:
         .on_click(cx.listener(move |this, _, _, cx| toggle_month(this, month, cx)));
     // The circle grows past its size and settles back (ease-out-back: a
     // little pop) while its slot opens, sliding the month's name right.
-    let anim = || Animation::new(std::time::Duration::from_millis(280));
-    let key = format!("{}-{}", month.0, month.1);
-    let pop = div().flex_none().flex().items_center().justify_center().child(circle).with_animation(SharedString::from(format!("month-pop-{key}")), anim(), |d, t| {
+    // Hiding runs the other way: the circle shrinks as the slot closes.
+    let anim = || Animation::new(time);
+    let key = format!("{}-{}-{turn}", month.0, month.1);
+    let pop = div().flex_none().flex().items_center().justify_center().child(circle).with_animation(SharedString::from(format!("month-pop-{key}")), anim(), move |d, t| {
         let (c1, c3) = (1.70158_f32, 2.70158_f32);
-        let s = (1. + c3 * (t - 1.).powi(3) + c1 * (t - 1.).powi(2)).max(0.);
+        let s = if visible { (1. + c3 * (t - 1.).powi(3) + c1 * (t - 1.).powi(2)).max(0.) } else { 1. - t * t };
         d.size(px(MONTH_PICK * s))
     });
     let slot = div().flex_none().h(px(26.)).w(px(MONTH_PICK_ROOM)).flex().items_center().child(div().size(px(MONTH_PICK)).flex_none().flex().items_center().justify_center().child(pop));
     Some(
-        slot.with_animation(SharedString::from(format!("month-open-{key}")), anim(), |d, t| {
-            let open = 1. - (1. - t).powi(3);
+        slot.with_animation(SharedString::from(format!("month-open-{key}")), anim(), move |d, t| {
+            let open = if visible { 1. - (1. - t).powi(3) } else { (1. - t).powi(3) };
             d.w(px(MONTH_PICK_ROOM * open)).opacity(open)
         })
         .into_any_element(),

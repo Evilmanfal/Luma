@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
@@ -228,7 +228,8 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
     let r = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions { title: Some("Luma".into()), ..Default::default() }),
+            // No Windows title bar: the top bar with the tabs is the title bar.
+            titlebar: Some(TitlebarOptions { title: Some("Luma".into()), appears_transparent: true, ..Default::default() }),
             window_min_size: Some(size(px(1000.), px(620.))),
             show: !start_hidden,
             focus: !start_hidden,
@@ -1646,6 +1647,8 @@ impl AppView {
             .items_center()
             .gap(px(8.))
             .w(px(260.))
+            .min_w(px(120.))
+            .flex_shrink()
             .h(px(36.))
             .px(px(12.))
             .rounded(px(10.))
@@ -1683,10 +1686,19 @@ impl AppView {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(28.))
-            .px(px(28.))
+            .relative()
+            .gap(px(20.))
+            .pl(px(28.))
+            // Room for the window buttons.
+            .pr(px(3. * WINDOW_BUTTON_W + 12.))
             .border_b_1()
             .border_color(rgb(LINE))
+            // Empty parts of the bar drag the window (and double-click maximizes).
+            // It starts below the top edge so the window can still be resized there;
+            // everything clickable on the bar blocks it (occlude). The drag layer itself
+            // occludes too: otherwise the root view takes the click for keyboard focus,
+            // and Windows never gets it to start the drag.
+            .child(div().absolute().top(px(4.)).left_0().right_0().bottom_0().occlude().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
                     .flex()
@@ -1699,6 +1711,7 @@ impl AppView {
             )
             .child(
                 div()
+                    .occlude()
                     .relative()
                     .flex()
                     .gap(px(4.))
@@ -1721,6 +1734,7 @@ impl AppView {
                 d.child(
                     div()
                         .id("update-ready")
+                        .occlude()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1740,12 +1754,13 @@ impl AppView {
                         .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),
                 )
             })
-            .child(search)
+            .child(search.occlude())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .occlude()
                     .child(pill)
                     .child(session_btn)
                     .child(
@@ -1988,7 +2003,41 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(toast)
+            // Last, so they stay usable over a clip popout.
+            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
+}
+
+/// A window button's width; they are as tall as the top bar.
+const WINDOW_BUTTON_W: f32 = 56.;
+
+/// Minimize, maximize / restore and close, in the window's top right corner.
+/// Windows itself acts on the clicks (so Snap layouts work on maximize), and
+/// close behaves like the old title bar's: to the tray unless "Quit on close".
+fn window_buttons(window: &Window) -> gpui::Div {
+    let button = |id: &'static str, glyph: &'static str, area: WindowControlArea, hover: u32| {
+        div()
+            .id(id)
+            .w(px(WINDOW_BUTTON_W))
+            // The bar, less its bottom line.
+            .h(px(HEADER_H - 1.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .window_control_area(area)
+            .hover(move |s| s.bg(rgb(hover)))
+            .child(icons::icon(glyph, 16., rgb(TEXT)))
+    };
+    let max = if window.is_maximized() { "window-restore" } else { "window-max" };
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .flex()
+        .child(button("window-min", "window-min", WindowControlArea::Min, PANEL_2))
+        .child(button("window-max", max, WindowControlArea::Max, PANEL_2))
+        .child(button("window-close", "window-close", WindowControlArea::Close, 0xc42b1c))
 }
 
 /// The height of the bar with the tabs at the top of the window.
