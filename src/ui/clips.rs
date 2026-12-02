@@ -90,14 +90,11 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
     let grid = GridShape::fit(page_w);
 
-    // The big clip is 16:9. Its height leaves room for the filters, a month
-    // heading and two rows of the grid below it (300 to 560 px), and its
-    // width leaves "Recent" at least RECENT_MIN_W beside it. "Recent" takes
-    // the rest of the row.
+    // The big clip leaves room for the filters, a month heading and two rows
+    // of the grid below it, between 300 px (small windows) and 470 px. It
+    // fills the row beside "Recent", cropped to fit.
     let below = 20. + 36. + 20. + 34. + 2. * grid.row_h + GRID_GAP + 28.;
-    let budget_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., HERO_MAX_H);
-    let hero_w = (budget_h * 16. / 9.).min(page_w - HERO_GAP - RECENT_MIN_W);
-    let hero_h = hero_w * 9. / 16.;
+    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
     this.hero_h = hero_h;
 
     // "Recent" (the last three days) includes the big clip. The big clip is
@@ -142,10 +139,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(
             div()
                 .flex()
-                .gap(px(HERO_GAP))
+                .gap(px(24.))
                 .h(px(hero_h))
                 .flex_none()
-                .child(featured(this, newest.as_ref(), hero_w, cx))
+                .child(featured(this, newest.as_ref(), cx))
                 .child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)),
         )
         .child(filters(this, viewport_h, cx))
@@ -369,8 +366,8 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
 }
 
 /// The big clip view: the newest clip at the top of the page.
-fn featured(this: &mut AppView, clip: Option<&Clip>, w: f32, cx: &mut Context<AppView>) -> AnyElement {
-    let base = div().w(px(w)).flex_none().h_full().relative().rounded(px(14.)).overflow_hidden().bg(rgb(if clip.is_some() { 0x000000 } else { PANEL_2 }));
+fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
+    let base = div().flex_1().min_w(px(0.)).h_full().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
     let Some(c) = clip else {
         let hint = format!(
             "Press {} in a game to save the last {} seconds. Clips go to {}.",
@@ -402,14 +399,14 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, w: f32, cx: &mut Context<Ap
         None => images::clip_hero(&c.path, c.screenshot, cx),
     };
     let hero = match hero_pic {
-        Some(p) => img(p).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+        Some(p) => img(p).size_full().object_fit(ObjectFit::Cover).into_any_element(),
         None => cover(c, 14., cx),
     };
     // Playing by itself (muted) over the still picture, once its first frame is in.
     let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
     base.id(SharedString::from(format!("featured-{key}")))
         .child(hero)
-        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().object_fit(ObjectFit::Contain))))
+        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
         .child(
@@ -793,7 +790,7 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 /// many as fit beside the big clip.
 fn recent_clips(this: &AppView) -> Vec<Clip> {
     // Each row is 80 px (67.5 px picture, 12 px gap) under a ~30 px heading.
-    let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 6);
+    let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 4);
     let now = crate::paths::unix_now();
     let days = [local_date(now), local_date(now - 86_400), local_date(now - 2 * 86_400)];
     this.library.clips.iter().filter(|c| days.contains(&local_date(c.created))).take(fits).cloned().collect()
@@ -801,7 +798,7 @@ fn recent_clips(this: &AppView) -> Vec<Clip> {
 
 /// The "Recent" list beside the big clip; hovering a clip makes it the big one.
 fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let mut col = div().flex_1().min_w(px(RECENT_MIN_W)).flex().flex_col().gap(px(12.)).child(section("Recent"));
+    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(section("Recent"));
     if list.is_empty() {
         col = col.child(muted("Clips from today, yesterday and the day before show up here."));
     }
@@ -1028,11 +1025,6 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
 
 /// Side padding of the Clips page.
 const PAGE_PAD: f32 = 28.;
-/// The big clip's tallest size, and the space between it and "Recent".
-const HERO_MAX_H: f32 = 560.;
-const HERO_GAP: f32 = 24.;
-/// The "Recent" list's narrowest width beside the big clip.
-const RECENT_MIN_W: f32 = 300.;
 /// Space between grid tiles and rows.
 const GRID_GAP: f32 = 14.;
 /// A grid tile's narrowest width. Wider windows get more columns, not
