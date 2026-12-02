@@ -1847,6 +1847,9 @@ impl Render for AppView {
                 Some(bar) => div().flex_1().min_h(px(0.)).flex().flex_col().child(bar).child(scroll_body).into_any_element(),
                 None => scroll_body.into_any_element(),
             }
+        } else if self.page == Page::Settings {
+            // Settings scrolls its own columns, so the section list stays put.
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(scroll_body.overflow_hidden().flex().flex_col()).into_any_element()
         } else {
             scroll_body.into_any_element()
         };

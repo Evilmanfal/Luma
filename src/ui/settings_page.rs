@@ -13,28 +13,29 @@ use crate::text_input::{Submitted, TextInput};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Recorder,
-    Hotkeys,
     Audio,
+    Hotkeys,
     AutoClip,
     Games,
     Storage,
-    Overlay,
+    ClipsPage,
+    Alerts,
     Medal,
-    Windows,
-    Application,
+    App,
 }
 
-const SECTIONS: &[(Section, &str)] = &[
-    (Section::Recorder, "Recorder"),
-    (Section::Hotkeys, "Hotkeys"),
-    (Section::Audio, "Audio"),
-    (Section::AutoClip, "Auto-clip"),
-    (Section::Games, "Games"),
-    (Section::Storage, "Storage"),
-    (Section::Application, "Application"),
-    (Section::Overlay, "Overlay"),
-    (Section::Medal, "Medal"),
-    (Section::Windows, "Windows"),
+/// The sidebar: each section, and the small label above the first of each group.
+const SECTIONS: &[(Section, &str, &str)] = &[
+    (Section::Recorder, "Recording", "Capture"),
+    (Section::Audio, "Audio", ""),
+    (Section::Hotkeys, "Hotkeys", ""),
+    (Section::AutoClip, "Auto-clip", "Clipping"),
+    (Section::Games, "Games", ""),
+    (Section::Storage, "Storage", "Library"),
+    (Section::ClipsPage, "Clips page", ""),
+    (Section::Alerts, "Alerts and overlay", "Feedback"),
+    (Section::Medal, "Medal", "Online"),
+    (Section::App, "App", ""),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -219,10 +220,15 @@ fn level_bar(v: u32) -> Div {
 
 pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let current = this.settings_section;
-    let mut nav = div().w(px(220.)).flex_none().flex().flex_col().gap(px(2.)).pr(px(14.)).border_r_1().border_color(rgb(LINE));
-    for (sec, label) in SECTIONS {
+    // The section list stays put; it only scrolls by itself in a window too short for it.
+    let mut nav = div().id("settings-nav").w(px(220.)).flex_none().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).py(px(24.)).pr(px(14.)).border_r_1().border_color(rgb(LINE));
+    for (sec, label, group_label) in SECTIONS {
         let sec = *sec;
         let active = current == sec;
+        if !group_label.is_empty() {
+            let first = SECTIONS.first().map(|s| s.0) == Some(sec);
+            nav = nav.child(div().px(px(12.)).pt(px(if first { 0. } else { 14. })).pb(px(4.)).child(caps(group_label.to_uppercase())));
+        }
         nav = nav.child(
             div()
                 .id(SharedString::from(format!("sec-{sec:?}")))
@@ -247,7 +253,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 })),
         );
     }
-    let title_text = SECTIONS.iter().find(|(s, _)| *s == current).map(|(_, l)| *l).unwrap_or("");
+    let title_text = SECTIONS.iter().find(|(s, _, _)| *s == current).map(|(_, l, _)| *l).unwrap_or("");
     let parts = |first: AnyElement, rest: Vec<(&str, AnyElement)>| {
         let mut d = div().max_w(px(760.)).child(first);
         for (name, el) in rest {
@@ -258,44 +264,48 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let body: AnyElement = match current {
         Section::Recorder => recorder(this, cx),
         Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
-        Section::Audio => {
-            let a = audio(this, cx);
-            parts(a, vec![("Sound alerts", sound_alerts(this, cx))])
-        }
+        Section::Audio => parts(audio(this, cx), vec![]),
         Section::AutoClip => {
             let a = auto_clipping(this, cx);
             parts(a, vec![("Voice clipping", voice(this, cx))])
         }
         Section::Games => parts(game_settings(this, cx), vec![]),
         Section::Storage => parts(storage(this, cx), vec![]),
-        Section::Application => {
-            let c = clips_page(this, cx);
-            parts(page("How Luma itself looks and behaves.").into_any_element(), vec![("Clips", c)])
+        Section::ClipsPage => parts(clips_page(this, cx), vec![]),
+        Section::Alerts => {
+            let o = overlay(this, cx);
+            parts(o, vec![("Sound alerts", sound_alerts(this, cx))])
         }
-        Section::Overlay => parts(overlay(this, cx), vec![]),
         Section::Medal => {
-            let u = uploads(this, cx);
             let a = account(this, cx);
-            parts(u, vec![("Account", a), ("Notifications", notifications(this, cx))])
+            let u = uploads(this, cx);
+            let m = page("").child(medal_app_group(this, cx)).into_any_element();
+            parts(a, vec![("Sharing", u), ("Medal app on this PC", m), ("Notifications", notifications(this, cx))])
         }
-        Section::Windows => {
+        Section::App => {
             let w = windows_settings(this, cx);
-            parts(w, vec![("Advanced", advanced(this, cx))])
+            parts(w, vec![("Troubleshooting", advanced(this, cx))])
         }
     };
     div()
+        .flex_1()
+        .min_h(px(0.))
         .flex()
         .px(px(28.))
-        .py(px(24.))
         .child(nav)
         .child(
+            // An id per section, so each one opens at its top.
             div()
+                .id(SharedString::from(format!("settings-body-{current:?}")))
                 .flex_1()
                 .min_w(px(0.))
+                .min_h(px(0.))
+                .overflow_y_scroll()
                 .pl(px(40.))
-                .pb(px(24.))
+                .py(px(24.))
                 .child(div().pb(px(24.)).text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).child(title_text.to_string()))
-                .child(body),
+                .child(body)
+                .child(div().flex_none().h(px(24.))),
         )
         .into_any_element()
 }
@@ -681,7 +691,7 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     gpus.extend(crate::capture::d3d::adapters().into_iter().map(|g| (g.clone(), g)));
     let block = |name: &str, el: Div| div().flex().flex_col().gap(px(12.)).child(section(name.to_string())).child(el);
     let hevc_missing = r.codec == Codec::Hevc && !crate::media::hevc_supported();
-    let lines = div()
+    let encoder = div()
         .flex()
         .flex_col()
         .child(line_switch("rec-on", "Recording enabled", r.enabled, cx, |t| t.settings.recording.enabled = !t.settings.recording.enabled))
@@ -702,10 +712,6 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             )
         })
         .child(line(
-            "Capture",
-            segmented("capture", r.capture, &[("Game window", CaptureMode::GameWindow), ("Whole monitor", CaptureMode::Monitor)], cx, |t, v| t.settings.recording.capture = v).w(px(260.)),
-        ))
-        .child(line(
             "Aspect ratio",
             segmented(
                 "aspect",
@@ -721,11 +727,18 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             )
             .w(px(300.)),
         ))
+        .child(line_switch("vfr", "Variable frame rate", r.vfr, cx, |t| t.settings.recording.vfr = !t.settings.recording.vfr));
+    // What gets recorded: the game's window or its monitor, the cursor, and the desktop when no game is open.
+    let capture = div()
+        .flex()
+        .flex_col()
+        .child(line(
+            "Record",
+            segmented("capture", r.capture, &[("Game window", CaptureMode::GameWindow), ("Whole monitor", CaptureMode::Monitor)], cx, |t, v| t.settings.recording.capture = v).w(px(260.)),
+        ))
         .child(line_switch("cursor", "Show cursor", r.record_cursor, cx, |t| t.settings.recording.record_cursor = !t.settings.recording.record_cursor))
-        .child(line_switch("vfr", "Variable frame rate", r.vfr, cx, |t| t.settings.recording.vfr = !t.settings.recording.vfr))
-        .child(line_switch("rec-unknown", "Record games Luma doesn't know", r.record_unknown_games, cx, |t| {
-            t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
-        }));
+        .child(line_switch("desktop", "Record the desktop when no game is open", r.record_desktop, cx, |t| t.settings.recording.record_desktop = !t.settings.recording.record_desktop))
+        .child(line("Monitor", monitor_choices(this, cx)));
     let main = div()
         .flex()
         .flex_col()
@@ -737,14 +750,17 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .max_w(px(760.))
         .child(block("Clip length", clip_length(this, cx)))
         .child(block("Quality", quality(this, cx)))
-        .child(lines)
-        .child(hotkeys_card(this, cx))
-        .child(div().child(section("Screen recording")).child(div().pt(px(12.)).child(screen_recording(this, cx))));
-    div().flex().flex_wrap().items_start().gap(px(40.)).child(main).child(summary(this)).into_any_element()
+        .child(block("Encoder", encoder))
+        .child(block("Capture", capture))
+        .child(block("Full-length recording", full_recording(this, cx)));
+    // The summary, with the hotkeys under it.
+    let side = div().flex_none().flex().flex_col().gap(px(20.)).w(px(300.)).child(summary(this)).child(hotkeys_card(this, cx));
+    div().flex().flex_wrap().items_start().gap(px(40.)).child(main).child(side).into_any_element()
 }
 
-fn screen_recording(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let r = this.settings.recording.clone();
+/// Which monitor to record when no game is open.
+fn monitor_choices(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let r = &this.settings.recording;
     let mons = crate::capture::d3d::monitors();
     let mut mon_row = div().flex().flex_wrap().justify_end().gap(px(6.));
     mon_row = mon_row.child(chip("mon-main", "Main monitor", r.monitor.is_empty()).on_click(cx.listener(|this, _, _, cx| {
@@ -758,30 +774,27 @@ fn screen_recording(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
             this.save_settings(cx);
         })));
     }
+    mon_row
+}
+
+/// A recording with no time limit, beside the replay buffer: what it is, and start / stop.
+fn full_recording(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let running = this.recorder.session_running();
-    page("")
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .child(div().flex_1().min_w(px(0.)).child(muted(format!(
+            "Records everything until you stop it, alongside the replay buffer. Start or stop it with {} or the button at the top.",
+            this.settings.hotkeys.toggle_session.label()
+        ))))
         .child(
-            group("")
-                .child(switch("desktop", "Record the desktop", "Keep the replay buffer running even when no game is open", r.record_desktop, cx, |t| t.settings.recording.record_desktop = !t.settings.recording.record_desktop))
-                .child(setting_row("Monitor", "Which screen to record when no game is open").child(mon_row)),
+            button("sess-btn", match running {
+                Some(d) => format!("Stop recording ({})", duration(d.as_secs_f64())),
+                None => "Start full recording".to_string(),
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
         )
-        .child(
-            group("Full-length recording")
-                .child(muted(format!(
-                    "Records everything until you stop it, alongside the replay buffer. Start/stop with {} or the button at the top.",
-                    this.settings.hotkeys.toggle_session.label()
-                )))
-                .child(
-                    div().pt(px(8.)).child(
-                        primary("sess-btn", match running {
-                            Some(d) => format!("Stop recording ({})", duration(d.as_secs_f64())),
-                            None => "Start full recording".to_string(),
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_session(cx))),
-                    ),
-                ),
-        )
-        .into_any_element()
 }
 
 fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -1021,7 +1034,11 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
     names.sort();
     names.dedup();
-    let mut list = group("");
+    let unknown = this.settings.recording.record_unknown_games;
+    let others = group("").child(switch("rec-unknown", "Record games Luma doesn't know", "Also record any full-screen program that isn't a browser, video player or the like", unknown, cx, |t| {
+        t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
+    }));
+    let mut list = group("Your games");
     for name in names {
         let gs = this.settings.game(&name);
         let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
@@ -1096,7 +1113,7 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     this.custom_game_input.update(cx, |i, cx| i.clear(cx));
                 }))),
         );
-    page("").child(add).child(list).into_any_element()
+    page("").child(others).child(add).child(list).into_any_element()
 }
 
 fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -1212,7 +1229,6 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 }))
                 .child(switch("onlylong", "Only remove full-length recordings", "", st.only_delete_long, cx, |t| t.settings.storage.only_delete_long = !t.settings.storage.only_delete_long)),
         )
-        .child(medal_app_group(this, cx))
         .child(
             group("File names").child(muted("Use {game}, {date}, {time} and {event}. Example: {game} {event} {date}")).child(
                 div().flex().gap(px(6.)).pt(px(6.)).child(field(this.file_name_input.clone()).flex_1()).child(button("fname", "Save").on_click(cx.listener(|this, _, _, cx| {
@@ -1307,7 +1323,6 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             cx.notify();
         }))));
     }
-    g = g.child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", streamer, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode));
     let mut conns = group("Connected accounts").child(muted("Accounts linked to your Medal profile (Discord, Steam, Riot, Xbox…). Linking a new one is done on medal.tv."));
     match this.medal.connections() {
         Some(list) if !list.is_empty() => {
@@ -1330,8 +1345,7 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             group("")
                 .child(switch("popups", "Notification pop-ups", "Show a Windows notification for new Medal likes, comments, follows and messages", a.notification_popups, cx, |t| {
                     t.settings.app.notification_popups = !t.settings.app.notification_popups
-                }))
-                .child(switch("notesound", "Notification sound", "", this.settings.sounds.notifications, cx, |t| t.settings.sounds.notifications = !t.settings.sounds.notifications)),
+                })),
         )
         .child(
             group("Email & push").child(muted("Which emails and phone notifications Medal sends you is set on medal.tv.")).child(
@@ -1361,11 +1375,15 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
     let elevated = crate::system::is_elevated();
     page("")
         .child(
-            group("")
+            group("Startup and window")
                 .child(switch("autolaunch", "Launch automatically", "Start Luma when Windows starts", a.launch_automatically, cx, |t| t.settings.app.launch_automatically = !t.settings.app.launch_automatically))
                 .child(switch("startmin", "Start minimized", "Start in the tray instead of opening the window", a.start_minimized, cx, |t| t.settings.app.start_minimized = !t.settings.app.start_minimized))
                 .child(switch("quitclose", "Quit on close", "Off: closing the window keeps Luma recording in the tray", a.quit_on_close, cx, |t| t.settings.app.quit_on_close = !t.settings.app.quit_on_close))
-                .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus))
+                .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
+        )
+        .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
+        .child(
+            group("Performance")
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
                     t.settings.app.disable_game_mode = !t.settings.app.disable_game_mode;
                     if !t.settings.app.disable_game_mode {
