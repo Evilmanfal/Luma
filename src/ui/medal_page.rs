@@ -916,6 +916,9 @@ fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .hover(|s| s.bg(rgb(BORDER_2)))
         .child(icon("bell", 18., rgb(TEXT)))
         .on_click(cx.listener(|this, _, _, cx| {
+            if !this.medal.notes_open && this.just_closed_menu() {
+                return;
+            }
             this.medal.notes_open = !this.medal.notes_open;
             if this.medal.notes_open && !matches!(this.medal.notes, Load::Ready(_)) {
                 load_tab(&mut this.medal, Tab::Notifications, cx);
@@ -948,6 +951,7 @@ fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     if open {
         let panel = notes_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.medal.notes_open = false;
+            this.closed_menu();
             cx.notify();
         }));
         // Hangs from the bell's right edge.
@@ -1647,6 +1651,9 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .child(images::avatar(&avatar, 34., cx))
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(|this, _, _, cx| {
+            if !this.medal.menu_open && this.just_closed_menu() {
+                return;
+            }
             this.medal.menu_open = !this.medal.menu_open;
             this.medal.notes_open = false;
             cx.notify();
@@ -1716,6 +1723,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.medal.menu_open = false;
+                this.closed_menu();
                 cx.notify();
             }));
         holder = holder.child(div().absolute().right_0().top(px(50.)).child(gpui::deferred(menu).with_priority(1)));

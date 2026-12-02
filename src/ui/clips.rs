@@ -1013,10 +1013,14 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     if this.select_mode {
         return select_bar(this, cx);
     }
-    let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
-    let label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    let mut label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    // The Favourites filter lives in this dropdown: the button says when it's on.
+    if this.favorites_only {
+        label.push_str(" · Favourites");
+    }
+    let filtering = this.filter_game.is_some() || this.favorites_only;
     let games_btn = div()
         .id("games-filter")
         .flex()
@@ -1029,11 +1033,14 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .border_1()
-        .when(this.filter_game.is_some() || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
-        .when(this.filter_game.is_none() && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
+        .when(filtering || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
+        .when(!filtering && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
         .child(label)
-        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if this.filter_game.is_some() || open { rgb(BG) } else { rgb(MUTED) }))
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if filtering || open { rgb(BG) } else { rgb(MUTED) }))
         .on_click(cx.listener(|this, _, window, cx| {
+            if !this.games_open && this.just_closed_menu() {
+                return;
+            }
             this.games_open = !this.games_open;
             if this.games_open {
                 this.games_search.update(cx, |i, cx| i.clear(cx));
@@ -1049,6 +1056,7 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     if open {
         let panel = games_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.games_open = false;
+            this.closed_menu();
             cx.notify();
         }));
         // Below the button, like Medal; above it when there's no room below.
@@ -1062,10 +1070,6 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .items_center()
         .gap(px(8.))
         .child(games)
-        .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).on_click(cx.listener(|this, _, _, cx| {
-            this.favorites_only = !this.favorites_only;
-            cx.notify();
-        })))
         .child(view_dropdown(this, viewport_h, cx));
     let quiet = |id: &'static str, ic: &'static str, label: &'static str| {
         div()
@@ -1142,6 +1146,9 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         .child(sort.label())
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if open { rgb(BG) } else { rgb(MUTED) }))
         .on_click(cx.listener(|this, _, _, cx| {
+            if !this.view_open && this.just_closed_menu() {
+                return;
+            }
             this.view_open = !this.view_open;
             this.games_open = false;
             cx.notify();
@@ -1192,6 +1199,7 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         }
         let panel = panel.occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.view_open = false;
+            this.closed_menu();
             cx.notify();
         }));
         let room_below = this.view_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
@@ -1262,6 +1270,7 @@ const GAMES_PANEL_H: f32 = 330.;
 fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let query = this.games_search.read(cx).text().trim().to_lowercase();
     let total = this.library.clips.len();
+    let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     let current = this.filter_game.clone();
     let pick = |id: SharedString, label: String, n: usize, on: bool| {
         div()
@@ -1318,7 +1327,18 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         .flex()
         .flex_col()
         .gap(px(12.))
-        .child(field(this.games_search.clone()))
+        // The search box, with the Favourites filter beside it.
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(field(this.games_search.clone()).flex_1().min_w(px(0.)))
+                .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).flex_none().h(px(38.)).on_click(cx.listener(|this, _, _, cx| {
+                    this.favorites_only = !this.favorites_only;
+                    cx.notify();
+                }))),
+        )
         .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
 }
 
@@ -1635,6 +1655,9 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
     let btn = button("quick-clips", "")
         .child(div().flex().items_center().gap(px(6.)).child("Clips").child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(SOFT))))
         .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.quick_open && this.just_closed_menu() {
+                return;
+            }
             this.quick_open = !this.quick_open;
             if this.quick_open {
                 // Open with the clip being edited in view.
@@ -1792,6 +1815,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.quick_open = false;
+                this.closed_menu();
                 cx.notify();
             }));
         holder = holder.child(div().absolute().right_0().top(px(44.)).child(deferred(panel).with_priority(1)));

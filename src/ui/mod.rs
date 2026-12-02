@@ -90,6 +90,13 @@ pub struct AppView {
     pub search: Entity<TextInput>,
     /// The Clips page's Games filter dropdown: open or not, and its search box.
     pub games_open: bool,
+    /// The status pill's dropdown (pause clipping, quality, sound): open or not,
+    /// and where the pill is.
+    pub rec_menu: bool,
+    /// When a dropdown last closed from a click outside it. A click on its
+    /// own button closes it that way first; the button then doesn't reopen it.
+    menu_closed_at: Option<Instant>,
+    rec_pill: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub games_search: Entity<TextInput>,
     /// The editor's quick clip picker (beside Close): open or not, and its list's scroll.
     pub quick_open: bool,
@@ -339,6 +346,9 @@ impl AppView {
             favorites_only: false,
             search,
             games_open: false,
+            rec_menu: false,
+            menu_closed_at: None,
+            rec_pill: Default::default(),
             games_search,
             quick_open: false,
             quick_scroll: Default::default(),
@@ -660,6 +670,7 @@ impl AppView {
         self.context_menu = None;
         self.more_open = false;
         self.games_open = false;
+        self.rec_menu = false;
         self.view_open = false;
         self.quick_open = false;
         // Decoded pictures (thumbnails, Medal images) are kept by GPUI until told
@@ -911,6 +922,33 @@ impl AppView {
 
     fn play(&self, a: Alert) {
         sounds::play(a, &self.settings.sounds);
+    }
+
+    /// A dropdown closed because of a click outside it.
+    pub fn closed_menu(&mut self) {
+        self.menu_closed_at = Some(Instant::now());
+    }
+
+    /// A dropdown just closed from this same click: its button shouldn't reopen it.
+    pub fn just_closed_menu(&mut self) -> bool {
+        self.menu_closed_at.take().is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+    }
+
+    /// Clipping was stopped by hand.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Stops clipping (the replay buffer too) until resumed or a game opens.
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.paused = paused;
+        if paused {
+            self.manual = false;
+            self.recorder.stop();
+        } else {
+            self.tick(cx);
+        }
+        cx.notify();
     }
 
     /// Settings that change the encoder need a restart of the recording.
@@ -1616,6 +1654,21 @@ impl AppView {
         let mem = self.recorder.ring.lock().memory_bytes();
         let pill = div()
             .id("rec-pill")
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child({
+                let cell = self.rec_pill.clone();
+                gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.rec_menu && this.just_closed_menu() {
+                    return;
+                }
+                this.rec_menu = !this.rec_menu;
+                this.settings_menu = None;
+                cx.notify();
+            }))
+            .relative()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -1761,7 +1814,24 @@ impl AppView {
                     .items_center()
                     .gap(px(8.))
                     .occlude()
-                    .child(pill)
+                    .child({
+                        // Under the pill, lined up with its right edge.
+                        // The sound levels in it move, so it redraws while open.
+                        if self.rec_menu {
+                            window.request_animation_frame();
+                        }
+                        let menu = self.rec_menu.then(|| {
+                            let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                                let _ = e;
+                                this.rec_menu = false;
+                                this.closed_menu();
+                                this.settings_menu = None;
+                                cx.notify();
+                            }));
+                            div().absolute().right_0().top(px(40.)).child(gpui::deferred(panel).with_priority(1))
+                        });
+                        div().relative().child(pill).children(menu)
+                    })
                     .child(session_btn)
                     .child(
                         primary("save-now", "Save clip")
