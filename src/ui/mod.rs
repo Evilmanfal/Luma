@@ -165,6 +165,9 @@ pub struct AppView {
     medal_db_seen: Option<std::time::SystemTime>,
 
     pub editor: Option<editor::Editor>,
+    /// The clip in `editor` was opened just to play in the Clips popout: it's
+    /// closed (freeing its decoder and pictures) once the popout has closed.
+    pub popout_player: Option<PathBuf>,
     pub medal: medal_page::MedalState,
     pub uploads: Vec<Upload>,
 
@@ -388,6 +391,7 @@ impl AppView {
             hero_preview: None,
             medal_db_seen: None,
             editor: None,
+            popout_player: None,
             medal: medal_page::MedalState::new(cx),
             uploads: Vec::new(),
             rebinding: None,
@@ -705,6 +709,7 @@ impl AppView {
                 self.editor = Some(ed);
                 self.page = r.page;
                 if r.popout {
+                    self.popout_player = Some(r.path.clone());
                     self.popout = Some(r.path);
                 }
             } else if self.page == Page::Editor {
@@ -1550,6 +1555,12 @@ impl AppView {
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Already open (say, playing in the popout): carry on from there.
         if self.editor.as_ref().map(|e| e.watch.is_none() && e.clip.path == path).unwrap_or(false) {
+            // The editor keeps it now (and wants its whole sound).
+            if self.popout_player.take().is_some() {
+                if let Some(ed) = self.editor.as_ref() {
+                    ed.load_full_audio();
+                }
+            }
             self.popout = None;
             self.page = Page::Editor;
             cx.notify();
@@ -1562,6 +1573,7 @@ impl AppView {
                 return;
             }
             self.editor = Some(editor::Editor::open(clip, cx));
+            self.popout_player = None;
             self.popout = None;
             self.page = Page::Editor;
             cx.notify();
@@ -1833,6 +1845,21 @@ impl AppView {
                     })
                     .child(
                         primary("save-now", "Save clip")
+                            // Its hotkey, as a small key cap after the label.
+                            .when(self.settings.hotkeys.save_clip.vk != 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(20.))
+                                        .px(px(6.))
+                                        .rounded(px(5.))
+                                        .bg(rgba(0x0a0a0b2e))
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(self.settings.hotkeys.save_clip.label()),
+                                )
+                            })
                             // Dimmed while nothing is recording (it would only say so).
                             .when(!rec, |d| d.opacity(0.45))
                             .tooltip({
@@ -1873,6 +1900,8 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        settings_page::set_animate(self.settings.app.animate());
+        clips::release_popout_player(self, window);
         self.update_level_meters(cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.

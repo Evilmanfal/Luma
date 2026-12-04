@@ -490,6 +490,15 @@ pub struct App {
     /// Lighter UI: no smooth scrolling, animations, clip autoplay or live
     /// sound meters.
     pub performance_mode: bool,
+    /// Buttons, switches and menus move when they're used.
+    pub animations: bool,
+}
+
+impl App {
+    /// Whether to animate anything: Animations is on and Performance mode is off.
+    pub fn animate(&self) -> bool {
+        self.animations && !self.performance_mode
+    }
 }
 
 impl Default for App {
@@ -506,6 +515,7 @@ impl Default for App {
             auto_update: true,
             smooth_scrolling: true,
             performance_mode: false,
+            animations: true,
         }
     }
 }

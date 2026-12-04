@@ -4,11 +4,13 @@
 
 use std::path::PathBuf;
 
+use gpui::AnimationExt;
 use gpui::{anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window};
 
 use super::icons::icon;
 use super::images;
 use super::theme::*;
+use super::settings_page::mix;
 use super::{AppView, Tip};
 use crate::library::Clip;
 use crate::text_input::TextInput;
@@ -154,7 +156,18 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // Both can be turned off in Settings, leaving just the filters and the grid.
     let show_top = !this.settings.clips.hide_top;
     let show_recent = show_top && !this.settings.clips.hide_recent;
-    let recent = if show_recent { recent_clips(this) } else { Vec::new() };
+    // Hidden or shown a moment ago: "Recent" slides out (or in) while the big
+    // clip grows (or shrinks) into its room.
+    let slide = RECENT_SLIDE.get().filter(|(_, _, at)| at.elapsed() < RECENT_SLIDE_TIME && this.settings.app.animate()).map(|(h, n, _)| (h, n));
+    let leaving = show_top && slide.is_some_and(|(hidden, _)| hidden);
+    let recent = if show_recent || leaving { recent_clips(this) } else { Vec::new() };
+    let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animate())
+        | menu_fx_note("view", this.view_open, this.settings.app.animate())
+        | menu_fx_note("more", this.more_open, this.settings.app.animate());
+    if slide.is_some() || menus_moving {
+        // Keep drawing until the slide ends (and then once more, to drop the list).
+        window.request_animation_frame();
+    }
     if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
         this.hero_pick = None;
     }
@@ -187,7 +200,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let hero_path = this.hero_path.clone();
 
     // With "Recent" hidden, a button on the big clip's corner brings it back.
-    let show_recent_btn = (show_top && !show_recent).then(|| {
+    let show_recent_btn = (show_top && !show_recent && !leaving).then(|| {
         div().absolute().top(px(14.)).right(px(14.)).child(
             icon_button("recent-show", "sidebar", 36.)
                 .bg(rgba(0x0a0a0bb0))
@@ -215,11 +228,24 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 div()
                     .relative()
                     .flex()
-                    .gap(px(24.))
                     .h(px(hero_h))
                     .flex_none()
                     .child(featured(this, newest.as_ref(), cx))
-                    .when(show_recent, |d| d.child(tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx)))
+                    .when(show_recent || leaving, |d| {
+                        // "Recent" with the gap before it, in a box that narrows (or
+                        // widens) while the list slides out to the right (or in).
+                        let list = tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx);
+                        let w = RECENT_W + 24.;
+                        let holder = div().flex_none().h_full().overflow_hidden().flex().justify_end().child(div().relative().w(px(w)).h_full().pl(px(24.)).child(list));
+                        match slide {
+                            Some((hidden, n)) => d.child(holder.with_animation(SharedString::from(format!("recent-slide-{n}-{hidden}")), gpui::Animation::new(RECENT_SLIDE_TIME), move |h, t| {
+                                let e = 1. - (1. - t).powi(3);
+                                let open = if hidden { 1. - e } else { e };
+                                h.w(px(w * open)).opacity(open)
+                            })),
+                            None => d.child(holder.w(px(w))),
+                        }
+                    })
                     .children(show_recent_btn),
             )
         })
@@ -234,7 +260,17 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 /// controls, details and buttons under it. Click outside it, the X or Esc
 /// to close it.
 pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
-    let path = this.popout.clone()?;
+    let animate = this.settings.app.animate();
+    if menu_fx_note("more", this.more_open, animate) {
+        window.request_animation_frame();
+    }
+    let fx = popout_fx(this, cx);
+    if fx.moving {
+        window.request_animation_frame();
+    }
+    // Open, or just closed and fading away (drawn, but not clickable).
+    let closing = this.popout.is_none();
+    let path = this.popout.clone().or(fx.leaving)?;
     let Some(clip) = this.library.clips.iter().find(|c| c.path == path).cloned() else {
         this.popout = None;
         return None;
@@ -289,7 +325,9 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     };
     let controls = super::editor::popout_controls(this, &path, cx);
     let (info, actions) = clip_details(this, &clip, cx);
-    let more = this.more_open.then(|| div().absolute().right(px(20.)).bottom(px(80.)).child(clip_menu(this, &clip, cx)));
+    let (_, mt) = menu_fx("more");
+    let more_shown = if this.more_open { mt } else { 1. - mt };
+    let more = (!closing && more_shown > 0.).then(|| more_holder(clip_menu(this, &clip, cx), this.more_open, more_shown, 20.));
 
     let card = div()
         .id("popout")
@@ -303,6 +341,10 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .border_1()
         .border_color(rgb(BORDER))
         .shadow_lg()
+        // Rising into place as it opens; sliding in from the side of the arrow pressed.
+        .top(px(18. * (1. - fx.shown)))
+        .left(px(fx.slide_x))
+        .opacity(fx.card_opacity)
         .child(div().relative().w_full().h(px(video_h)).flex_none().rounded_t(px(r)).bg(rgb(0x000000)).child(video))
         .child(
             div()
@@ -326,16 +368,21 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // card and its arrows closes the popout.
     let (prev, next) = popout_neighbours(this, &path, cx);
     let row = div()
+        .relative()
         .flex()
         .items_start()
         .gap(px(POPOUT_ARROW_SPACE - POPOUT_ARROW))
         .child(popout_arrow("popout-prev", "chevron-left", prev, video_h, cx))
         .child(card)
-        .child(popout_arrow("popout-next", "chevron-right", next, video_h, cx))
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        .child(popout_arrow("popout-next", "chevron-right", next, video_h, cx));
+    let row = if closing {
+        row.child(div().absolute().top_0().left_0().size_full().occlude())
+    } else {
+        row.on_mouse_down_out(cx.listener(|this, _, _, cx| {
             close_popout(this);
             cx.notify();
-        }));
+        }))
+    };
     Some(
         div()
             .id("popout-backdrop")
@@ -348,10 +395,113 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .items_center()
             .justify_center()
             .bg(rgba(0x000000b8))
+            .opacity(fx.shown)
             .occlude()
             .child(row)
             .into_any_element(),
     )
+}
+
+/// Closes the player the popout opened, once the popout has closed (and
+/// finished fading): its decoder, frames and sound otherwise stay in memory
+/// until another clip is played.
+pub fn release_popout_player(this: &mut AppView, window: &mut Window) {
+    let Some(p) = this.popout_player.clone() else { return };
+    if this.popout.as_ref() == Some(&p) {
+        return;
+    }
+    let fading = POPOUT_FX.with(|f| f.borrow().closed.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() < POPOUT_CLOSE_TIME));
+    if this.popout.is_none() && fading {
+        return;
+    }
+    this.popout_player = None;
+    if this.page == super::Page::Editor || !this.editor.as_ref().is_some_and(|e| e.clip.path == p && e.watch.is_none() && e.export.is_none()) {
+        return;
+    }
+    if let Some(mut ed) = this.editor.take() {
+        ed.pause();
+        if let Some(img) = ed.take_image() {
+            let _ = window.drop_image(img);
+        }
+    }
+}
+
+/// How long the popout takes to open, close, and slide to another clip.
+const POPOUT_OPEN_TIME: f32 = 0.2;
+const POPOUT_CLOSE_TIME: f32 = 0.16;
+const POPOUT_SLIDE_TIME: f32 = 0.24;
+
+#[derive(Default)]
+struct PopoutFx {
+    /// The clip shown last frame.
+    last: Option<PathBuf>,
+    opened: Option<std::time::Instant>,
+    /// The clip that was closed, and when.
+    closed: Option<(PathBuf, std::time::Instant)>,
+    /// When the arrows moved to another clip, and which way (1 next, -1 previous).
+    slid: Option<(std::time::Instant, f32)>,
+}
+
+thread_local! {
+    static POPOUT_FX: std::cell::RefCell<PopoutFx> = std::cell::RefCell::new(PopoutFx::default());
+}
+
+/// Where the popout is in its animations this frame.
+struct PopoutLook {
+    /// 0 (gone) to 1 (fully open).
+    shown: f32,
+    /// The card's sideways offset while sliding to another clip.
+    slide_x: f32,
+    card_opacity: f32,
+    /// The clip still fading out after closing.
+    leaving: Option<PathBuf>,
+    /// Still animating: keep drawing.
+    moving: bool,
+}
+
+fn popout_fx(this: &AppView, cx: &gpui::App) -> PopoutLook {
+    let animate = this.settings.app.animate();
+    let now = std::time::Instant::now();
+    let current = this.popout.clone();
+    let progress = |at: std::time::Instant, time: f32| (at.elapsed().as_secs_f32() / time).min(1.);
+    let ease = |t: f32| 1. - (1. - t).powi(3);
+    POPOUT_FX.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.last != current {
+            match (f.last.clone(), &current) {
+                (None, Some(_)) => {
+                    f.opened = Some(now);
+                    f.closed = None;
+                    f.slid = None;
+                }
+                (Some(old), None) => f.closed = Some((old, now)),
+                (Some(old), Some(new)) => {
+                    let (prev, next) = popout_neighbours(this, &old, cx);
+                    let dir = if next.as_ref() == Some(new) { 1. } else if prev.as_ref() == Some(new) { -1. } else { 0. };
+                    f.slid = Some((now, dir));
+                }
+                (None, None) => {}
+            }
+            f.last = current.clone();
+        }
+        if !animate {
+            *f = PopoutFx { last: current.clone(), ..Default::default() };
+        }
+        let open_t = f.opened.map(|at| progress(at, POPOUT_OPEN_TIME)).unwrap_or(1.);
+        let close_t = f.closed.as_ref().map(|(_, at)| progress(*at, POPOUT_CLOSE_TIME)).unwrap_or(1.);
+        let slide_t = f.slid.map(|(at, _)| progress(at, POPOUT_SLIDE_TIME)).unwrap_or(1.);
+        let dir = f.slid.map(|(_, d)| d).unwrap_or(0.);
+        let leaving = if current.is_none() && close_t < 1. { f.closed.as_ref().map(|(p, _)| p.clone()) } else { None };
+        let shown = if current.is_some() { ease(open_t) } else if leaving.is_some() { 1. - ease(close_t) } else { 0. };
+        let s = ease(slide_t);
+        PopoutLook {
+            shown,
+            slide_x: 48. * dir * (1. - s),
+            card_opacity: 0.35 + 0.65 * s,
+            leaving,
+            moving: (current.is_some() && (open_t < 1. || slide_t < 1.)) || (current.is_none() && f.closed.is_some() && close_t < 1.),
+        }
+    })
 }
 
 /// Space kept around the popout, its widest size, and about how tall the
@@ -470,7 +620,9 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).child(info).child(actions);
 
     // The "…" menu shows on the popout while it's open, else on the big clip.
-    let more_menu = (this.more_open && this.popout.is_none()).then(|| more_menu(this, c, &key, cx));
+    let (_, mt) = menu_fx("more");
+    let more_shown = if this.more_open { mt } else { 1. - mt };
+    let more_menu = (this.popout.is_none() && more_shown > 0.).then(|| more_menu(this, c, &key, more_shown, cx));
 
     // A sharp large picture (Medal's own for Medal clips); the small one shows until it's ready.
     let hero_pic = match &c.thumb {
@@ -714,7 +866,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
             }
         })))
         .when(!c.screenshot, |d| d.child(upload_btn))
-        .child(icon_button("f-more", "more", 44.).when(this.more_open, |d| d.bg(rgba(0xf4f1ec3a))).on_click(cx.listener(|this, _, _, cx| {
+        .child(icon_button("f-more", "more", 44.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
             this.more_open = !this.more_open;
             this.context_menu = None;
             this.confirm_delete = None;
@@ -735,8 +887,21 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
 }
 
 /// The "…" menu under the big clip.
-fn more_menu(this: &AppView, c: &Clip, _key: &str, cx: &mut Context<AppView>) -> AnyElement {
-    div().absolute().right(px(28.)).bottom(px(80.)).child(clip_menu(this, c, cx)).into_any_element()
+fn more_menu(this: &AppView, c: &Clip, _key: &str, shown: f32, cx: &mut Context<AppView>) -> AnyElement {
+    more_holder(clip_menu(this, c, cx), this.more_open, shown, 28.).into_any_element()
+}
+
+/// How lit the "…" button is (0 closed, 1 with its menu open), fading between.
+fn more_lit(this: &AppView) -> f32 {
+    let (_, t) = menu_fx("more");
+    if this.more_open { t } else { 1. - t }
+}
+
+/// The "…" menu above its button, `shown` of the way in: faded, and a little
+/// lower than its place. While fading out it can't be clicked.
+fn more_holder(menu: Stateful<Div>, open: bool, shown: f32, right: f32) -> Div {
+    let menu = if open { menu } else { menu.relative().child(div().absolute().top_0().left_0().size_full().occlude()) };
+    div().absolute().right(px(right)).bottom(px(80. - 8. * (1. - shown))).opacity(shown).child(menu)
 }
 
 /// The clip menu (rename, favourite, show in folder, delete), shared by the
@@ -946,7 +1111,7 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
         .tooltip(|_, cx| cx.new(|_| Tip("Hide recent clips".into())).into())
         .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx)));
     let head = div().flex().items_center().justify_between().child(section("Recent")).child(hide);
-    let mut col = div().w(px(300.)).flex_none().flex().flex_col().gap(px(12.)).child(head);
+    let mut col = div().w(px(RECENT_W)).flex_none().flex().flex_col().gap(px(12.)).child(head);
     if list.is_empty() {
         col = col.child(muted("Clips from today, yesterday and the day before show up here."));
     }
@@ -1021,6 +1186,9 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         label.push_str(" · Favourites");
     }
     let filtering = this.filter_game.is_some() || this.favorites_only;
+    let (_, gt) = menu_fx("games");
+    // How lit the button is: fully when filtering, else with the menu.
+    let lit = if filtering { 1. } else if open { gt } else { 1. - gt };
     let games_btn = div()
         .id("games-filter")
         .flex()
@@ -1033,10 +1201,12 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .border_1()
-        .when(filtering || open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
-        .when(!filtering && !open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
+        .bg(rgb(mix(SURFACE, TEXT, lit)))
+        .border_color(rgb(mix(BORDER, TEXT, lit)))
+        .text_color(rgb(mix(TEXT, BG, lit)))
+        .when(lit == 0., |d| d.hover(|s| s.bg(rgb(PANEL_2))))
         .child(label)
-        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if filtering || open { rgb(BG) } else { rgb(MUTED) }))
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
         .on_click(cx.listener(|this, _, window, cx| {
             if !this.games_open && this.just_closed_menu() {
                 return;
@@ -1053,17 +1223,24 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .relative()
         .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
         .child(games_btn);
-    if open {
-        let panel = games_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.games_open = false;
-            this.closed_menu();
-            cx.notify();
-        }));
+    let shown = if open { gt } else { 1. - gt };
+    if open || shown > 0. {
+        let panel = games_panel(this, cx).occlude();
+        let panel = if open {
+            panel.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.games_open = false;
+                this.closed_menu();
+                cx.notify();
+            }))
+        } else {
+            // Fading out: it can't be clicked any more.
+            panel.child(div().absolute().top_0().left_0().size_full().occlude())
+        };
         // Below the button, like Medal; above it when there's no room below.
         let room_below = this.games_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
         let holder = div().absolute().left_0();
         let holder = if room_below < GAMES_PANEL_H + 16.0 { holder.bottom(px(44.)) } else { holder.top(px(44.)) };
-        games = games.child(holder.child(deferred(panel).with_priority(1)));
+        games = games.child(holder.child(deferred(menu_drop(panel, shown)).with_priority(1)));
     }
     let row = div()
         .flex()
@@ -1072,7 +1249,7 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .child(games)
         .child(view_dropdown(this, viewport_h, cx));
     let quiet = |id: &'static str, ic: &'static str, label: &'static str| {
-        div()
+        super::settings_page::press(div()
             .id(id)
             .flex()
             .items_center()
@@ -1086,7 +1263,7 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
             .cursor_pointer()
             .hover(|s| s.text_color(rgb(TEXT)).bg(rgb(SURFACE)))
             .child(icon(ic, 15., rgb(MUTED)))
-            .child(label)
+            .child(label), id, 8.)
     };
     div()
         .flex()
@@ -1115,10 +1292,62 @@ fn start_select(this: &mut AppView, cx: &mut Context<AppView>) {
 
 /// Hides or shows the "Recent" list beside the big clip (remembered).
 fn set_recent_hidden(this: &mut AppView, hidden: bool, cx: &mut Context<AppView>) {
+    let n = RECENT_SLIDE.get().map(|s| s.1 + 1).unwrap_or(0);
+    RECENT_SLIDE.set(Some((hidden, n, std::time::Instant::now())));
     this.settings.clips.hide_recent = hidden;
     this.hero_pick = None;
     crate::settings::save(&this.settings);
     cx.notify();
+}
+
+// --- The filter buttons' menus fading open and shut ---
+//
+// Each render notes whether a menu is open; when that changes, the button's
+// fill fades between dark and white and the menu fades in (sliding down a
+// little) or out, all from one clock, so the two stay in step.
+
+/// How long a filter menu takes to open or close.
+const MENU_FX_TIME: std::time::Duration = std::time::Duration::from_millis(160);
+
+thread_local! {
+    /// Per menu: whether it's open, and when that last changed (None: not animated).
+    static MENU_FX: std::cell::RefCell<std::collections::HashMap<&'static str, (bool, Option<std::time::Instant>)>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Notes whether a menu is open; true while it's still fading.
+fn menu_fx_note(key: &'static str, open: bool, animate: bool) -> bool {
+    MENU_FX.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry(key).or_insert((open, None));
+        if e.0 != open {
+            *e = (open, animate.then(std::time::Instant::now));
+        }
+        e.1.is_some_and(|at| at.elapsed() < MENU_FX_TIME)
+    })
+}
+
+/// Whether a menu is open, and how far its last change has got (0 to 1, eased).
+fn menu_fx(key: &'static str) -> (bool, f32) {
+    MENU_FX.with(|m| {
+        let (open, at) = m.borrow().get(key).copied().unwrap_or((false, None));
+        let t = at.map(|at| (at.elapsed().as_secs_f32() / MENU_FX_TIME.as_secs_f32()).min(1.)).unwrap_or(1.);
+        (open, 1. - (1. - t).powi(3))
+    })
+}
+
+/// A menu `shown` of the way in: faded, and a little above its place.
+fn menu_drop(panel: Stateful<Div>, shown: f32) -> Stateful<Div> {
+    panel.opacity(shown).mt(px(-8. * (1. - shown)))
+}
+
+/// The "Recent" list's width.
+const RECENT_W: f32 = 300.;
+/// How long "Recent" takes to slide out or in.
+const RECENT_SLIDE_TIME: std::time::Duration = std::time::Duration::from_millis(320);
+
+thread_local! {
+    /// The last time "Recent" was hidden or shown: (hidden, its number, when).
+    static RECENT_SLIDE: std::cell::Cell<Option<(bool, u32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The View dropdown's height, to open it above its button when there's no room below.
@@ -1128,6 +1357,8 @@ const VIEW_PANEL_H: f32 = 250.;
 fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> AnyElement {
     let open = this.view_open;
     let sort = Sort::of(this);
+    let (_, vt) = menu_fx("view");
+    let lit = if open { vt } else { 1. - vt };
     let btn = div()
         .id("view-filter")
         .flex()
@@ -1140,11 +1371,13 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .border_1()
-        .when(open, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).border_color(rgb(TEXT)))
-        .when(!open, |d| d.bg(rgb(SURFACE)).border_color(rgb(BORDER)).hover(|s| s.bg(rgb(PANEL_2))))
-        .child(icon("sort", 15., if open { rgb(BG) } else { rgb(MUTED) }))
+        .bg(rgb(mix(SURFACE, TEXT, lit)))
+        .border_color(rgb(mix(BORDER, TEXT, lit)))
+        .text_color(rgb(mix(TEXT, BG, lit)))
+        .when(lit == 0., |d| d.hover(|s| s.bg(rgb(PANEL_2))))
+        .child(icon("sort", 15., rgb(mix(MUTED, BG, lit))))
         .child(sort.label())
-        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., if open { rgb(BG) } else { rgb(MUTED) }))
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
         .on_click(cx.listener(|this, _, _, cx| {
             if !this.view_open && this.just_closed_menu() {
                 return;
@@ -1155,7 +1388,7 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         }));
     let bounds = this.view_btn.clone();
     let mut holder = div().relative().child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full()).child(btn);
-    if open {
+    if open || lit > 0. {
         let option = |id: &'static str, label: &'static str, on: bool| {
             div()
                 .id(id)
@@ -1197,15 +1430,20 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
                 cx.notify();
             })));
         }
-        let panel = panel.occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.view_open = false;
-            this.closed_menu();
-            cx.notify();
-        }));
+        let panel = panel.occlude();
+        let panel = if open {
+            panel.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.view_open = false;
+                this.closed_menu();
+                cx.notify();
+            }))
+        } else {
+            panel.child(div().absolute().top_0().left_0().size_full().occlude())
+        };
         let room_below = this.view_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
         let place = div().absolute().left_0();
         let place = if room_below < VIEW_PANEL_H + 16.0 { place.bottom(px(44.)) } else { place.top(px(44.)) };
-        holder = holder.child(place.child(deferred(panel).with_priority(1)));
+        holder = holder.child(place.child(deferred(menu_drop(panel, lit)).with_priority(1)));
     }
     holder.into_any_element()
 }
