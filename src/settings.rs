@@ -485,6 +485,8 @@ pub struct App {
     pub notification_popups: bool,
     /// Download new versions of Luma from GitHub and install them on restart.
     pub auto_update: bool,
+    /// Buttons, switches and menus in Settings move when they're used.
+    pub animations: bool,
 }
 
 impl Default for App {
@@ -499,6 +501,7 @@ impl Default for App {
             streamer_mode: false,
             notification_popups: true,
             auto_update: true,
+            animations: true,
         }
     }
 }

@@ -9,6 +9,122 @@ use super::theme::*;
 use super::AppView;
 use crate::settings::{AutoUpload, CaptureMode, Codec, Hotkey, PRESETS};
 use crate::text_input::{Submitted, TextInput};
+use gpui::{relative, Animation, AnimationExt};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+// --- Animations (Settings → App → Animations) ---
+//
+// GPUI has no CSS transitions, so a control "pulses" when it's pressed: its
+// key is noted with the time, and while that's recent the next frames draw
+// it animated (a switch's knob slides, a picked option grows in, a button
+// flashes). Each press gets a new animation id, so pressing again restarts it.
+
+thread_local! {
+    static PULSES: RefCell<HashMap<String, (u32, Instant)>> = RefCell::new(HashMap::new());
+    static ANIMATE: Cell<bool> = const { Cell::new(true) };
+}
+
+fn pulse(key: &str) {
+    if !ANIMATE.get() {
+        return;
+    }
+    PULSES.with(|p| {
+        let mut p = p.borrow_mut();
+        let n = p.get(key).map(|e| e.0 + 1).unwrap_or(0);
+        p.insert(key.to_string(), (n, Instant::now()));
+    });
+}
+
+/// The press number while `key` was pressed in the last moment (so it's drawn animated).
+fn pulsing(key: &str) -> Option<u32> {
+    if !ANIMATE.get() {
+        return None;
+    }
+    PULSES.with(|p| p.borrow().get(key).filter(|e| e.1.elapsed() < Duration::from_millis(700)).map(|e| e.0))
+}
+
+/// Turns the animations on or off everywhere (Settings → App → Animations).
+pub(super) fn set_animate(on: bool) {
+    ANIMATE.set(on);
+}
+
+/// A button that flashes when clicked and dims while held.
+pub(super) fn press(el: gpui::Stateful<Div>, key: &str, radius: f32) -> gpui::Stateful<Div> {
+    let k = key.to_string();
+    el.relative().active(|s| s.opacity(0.85)).children(flash(key, radius, TEXT)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&k))
+}
+
+/// A menu or list that drops into place (fades in, sliding down a little).
+pub(super) fn drop_in<E: IntoElement + Styled + 'static>(el: E, key: &str) -> AnyElement {
+    if !ANIMATE.get() {
+        return el.into_any_element();
+    }
+    el.with_animation(SharedString::from(format!("drop-{key}")), anim(170), |d, t| {
+        let e = ease_out(t);
+        d.opacity(e).mt(px(-8. * (1. - e)))
+    })
+    .into_any_element()
+}
+
+fn anim(ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(ms))
+}
+
+fn ease_out(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
+/// A colour between `a` and `b`.
+pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = ((a >> s) & 0xff, (b >> s) & 0xff);
+        ((x as f32 + (y as f32 - x as f32) * t).round() as u32).min(255) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// A quick light flash over a pressed control.
+fn flash(key: &str, radius: f32, color: u32) -> Option<AnyElement> {
+    pulsing(key).map(|n| {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .rounded(px(radius))
+            .bg(rgb(color))
+            .with_animation(SharedString::from(format!("flash-{key}-{n}")), anim(340), |d, t| d.opacity(0.3 * (1. - ease_out(t))))
+            .into_any_element()
+    })
+}
+
+/// Settings' buttons: the theme's, with a press flash (and a darker look while held).
+fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    super::theme::button(id, label).relative().active(|s| s.opacity(0.8)).children(flash(&key, 10., TEXT)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
+}
+
+fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    super::theme::primary(id, label).relative().active(|s| s.opacity(0.85)).children(flash(&key, 10., TEXT)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
+}
+
+fn danger(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    super::theme::danger(id, label).relative().active(|s| s.opacity(0.8)).children(flash(&key, 10., RED)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
+}
+
+fn chip(id: impl Into<SharedString>, label: impl Into<SharedString>, on: bool) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    super::theme::chip(id, label, on).relative().active(|s| s.opacity(0.8)).children(flash(&key, 999., if on { ACCENT } else { TEXT })).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -60,16 +176,87 @@ fn subhead(text: &str) -> Div {
 }
 
 fn group(name: &str) -> Div {
-    card().flex().flex_col().gap(px(2.)).mb(px(12.)).when(!name.is_empty(), |d| d.child(div().pb(px(6.)).child(caps(name.to_uppercase()))))
+    div().flex().flex_col().mb(px(28.)).when(!name.is_empty(), |d| d.child(div().pb(px(12.)).child(section(name.to_string()))))
+}
+
+/// A settings line like the Recording tab's: label (and a short note under
+/// it) on the left, the control on the right, a rule above. Shadows the
+/// theme's card-style row.
+fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(16.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(200.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).child(label.into()))
+                .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(hint.to_string()))),
+        )
+}
+
+/// A note inside a group, on its own line like the others.
+fn note(text: impl Into<SharedString>) -> Div {
+    div().py(px(12.)).border_t_1().border_color(rgb(LINE)).text_size(px(13.)).text_color(rgb(MUTED)).child(text.into())
+}
+
+/// A summary card for the right-hand column, like Recording's "What this means".
+fn side_card(label: &str, big: impl Into<SharedString>, sub: impl Into<SharedString>, rows: Vec<(String, String)>) -> Div {
+    let mut list = div().flex().flex_col().gap(px(10.));
+    for (k, v) in rows {
+        list = list.child(
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .child(div().text_color(rgb(MUTED)).child(k))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_right().child(v)),
+        );
+    }
+    let sub: SharedString = sub.into();
+    div()
+        .flex_none()
+        .w(px(300.))
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .p(px(20.))
+        .rounded(px(16.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+        .child(caps(label.to_uppercase()))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(32.)).font_weight(FontWeight::EXTRA_BOLD).child(big.into()))
+                .when(!sub.is_empty(), |d| d.child(muted(sub))),
+        )
+        .child(list)
+}
+
+fn on_off(b: bool) -> String {
+    if b { "On".into() } else { "Off".into() }
 }
 
 /// A row of chips; `pick` gets the chosen value.
 fn choices<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&str, T)], cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
-    let mut row = div().flex().flex_wrap().justify_end().gap(px(6.));
+    let mut row = slide_box(id, &picked_key(id, current, options));
     for (label, value) in options {
         let v = *value;
         let pick = pick.clone();
-        row = row.child(chip(SharedString::from(format!("{id}-{label}")), label.to_string(), current == v).on_click(cx.listener(move |this, _, _, cx| {
+        row = row.child(seg(SharedString::from(format!("{id}-{label}")), label.to_string(), current == v).on_click(cx.listener(move |this, _, _, cx| {
             pick(this, v);
             this.save_settings(cx);
         })));
@@ -95,10 +282,10 @@ fn choices_custom(this: &AppView, id: &'static str, current: u32, options: &[(&s
     let is_custom = !options.iter().any(|(_, v)| *v == current);
     let editing = this.custom_edit.as_ref().filter(|(k, _)| k == id).map(|(_, i)| i.clone());
     match editing {
-        Some(input) => row = row.child(custom_box(id, input, range, cx, pick.clone())),
+        Some(input) => row = row.child(custom_seg(id, input, range, cx, pick.clone())),
         None => {
             let label = if is_custom { format!("Custom · {}", (range.show)(current)) } else { "Custom".to_string() };
-            row = row.child(chip(SharedString::from(format!("{id}-custom")), label, is_custom).on_click(cx.listener(move |this, _, window, cx| start_custom(this, id, range, pick.clone(), window, cx))));
+            row = row.child(seg(SharedString::from(format!("{id}-custom")), label, is_custom).on_click(cx.listener(move |this, _, window, cx| start_custom(this, id, range, pick.clone(), window, cx))));
         }
     }
     row
@@ -106,19 +293,44 @@ fn choices_custom(this: &AppView, id: &'static str, current: u32, options: &[(&s
 
 /// Opens the box for typing a custom value.
 fn start_custom(this: &mut AppView, id: &'static str, range: CustomRange, pick: impl Fn(&mut AppView, u32) + Clone + 'static, window: &mut Window, cx: &mut Context<AppView>) {
-    let start = this_value(this, id).to_string();
-    let input = cx.new(|cx| {
-        let mut t = TextInput::new(cx, "", &start);
-        t.select_everything(cx);
-        t
-    });
+    // Empty, with the current value as the faint placeholder: what you type
+    // replaces it, even after clicking into the box.
+    let now = (range.show)(this_value(this, id));
+    let input = cx.new(|cx| TextInput::new(cx, &now, ""));
     input.read(cx).focus_handle(cx).focus(window);
     cx.subscribe_in(&input, window, move |this, _, _: &Submitted, window, cx| commit_custom(this, id, range, &pick, window, cx)).detach();
     this.custom_edit = Some((id.to_string(), input));
     cx.notify();
 }
 
+/// The Custom option while its value is being typed: a box in its place in
+/// the segmented control, outlined in orange. Enter or a click elsewhere keeps it.
+fn custom_seg(id: &'static str, input: gpui::Entity<TextInput>, range: CustomRange, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, u32) + 'static) -> AnyElement {
+    let el = div()
+        .id(SharedString::from(format!("{id}-custom-edit")))
+        .flex_1()
+        .flex()
+        .items_center()
+        .h(px(36.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(rgb(PANEL_2))
+        .border_1()
+        .border_color(rgb(ACCENT))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_text()
+        .child(div().flex_1().min_w(px(50.)).child(input))
+        .on_mouse_down_out(cx.listener(move |this, _, window, cx| commit_custom(this, id, range, &pick, window, cx)));
+    if ANIMATE.get() {
+        el.with_animation(SharedString::from(format!("{id}-custom-in")), anim(200), |d, t| d.opacity(0.3 + 0.7 * ease_out(t))).into_any_element()
+    } else {
+        el.into_any_element()
+    }
+}
+
 /// The box for a custom value while it's being typed.
+#[allow(dead_code)]
 fn custom_box(id: &'static str, input: gpui::Entity<TextInput>, range: CustomRange, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, u32) + 'static) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("{id}-custom-edit")))
@@ -166,7 +378,9 @@ fn commit_custom(this: &mut AppView, id: &str, range: CustomRange, pick: &impl F
 
 /// A switch bound to a setting.
 fn switch(id: &str, label: &str, hint: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
-    toggle_row(SharedString::from(id.to_string()), label.to_string(), hint, on).on_click(cx.listener(move |this, _, _, cx| {
+    let key = id.to_string();
+    setting_row(label.to_string(), hint).child(knob_for(id, on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        pulse(&key);
         flip(this);
         this.save_settings(cx);
     }))
@@ -207,10 +421,19 @@ impl AppView {
 fn hotkey_row(this: &AppView, label: &str, hint: &str, field: HotkeyField, key: Hotkey, cx: &mut Context<AppView>) -> Div {
     let waiting = this.rebinding == Some(field);
     setting_row(label.to_string(), hint).child(
-        button(SharedString::from(format!("hk-{field:?}")), if waiting { "Press a key… (Esc clears)".to_string() } else { key.label() })
-            .min_w(px(170.))
-            .when(waiting, |d| d.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
-            .on_click(cx.listener(move |this, _, _, cx| this.start_rebind(field, cx))),
+        div().flex().items_center().gap(px(12.)).child(if waiting {
+            let prompt = div().text_size(px(13.)).text_color(rgb(ACCENT)).child("Press a key… (Esc clears)");
+            if ANIMATE.get() {
+                prompt.with_animation(SharedString::from(format!("hk-wait-{field:?}")), Animation::new(Duration::from_millis(1200)).repeat(), |d, t| d.opacity(0.55 + 0.45 * (t * std::f32::consts::TAU).cos().abs())).into_any_element()
+            } else {
+                prompt.into_any_element()
+            }
+        } else {
+            keycaps(key).into_any_element()
+        }).child(
+            button(SharedString::from(format!("hk-{field:?}")), if waiting { "Cancel" } else { "Change" })
+                .on_click(cx.listener(move |this, _, _, cx| this.start_rebind(field, cx))),
+        ),
     )
 }
 
@@ -219,6 +442,8 @@ fn level_bar(v: u32) -> Div {
 }
 
 pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    ANIMATE.set(this.settings.app.animations);
+    SLID.with(|s| s.borrow_mut().clear());
     let current = this.settings_section;
     // The section list stays put; it only scrolls by itself in a window too short for it.
     let mut nav = div().id("settings-nav").w(px(220.)).flex_none().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).py(px(24.)).pr(px(14.)).border_r_1().border_color(rgb(LINE));
@@ -229,7 +454,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             let first = SECTIONS.first().map(|s| s.0) == Some(sec);
             nav = nav.child(div().px(px(12.)).pt(px(if first { 0. } else { 14. })).pb(px(4.)).child(caps(group_label.to_uppercase())));
         }
-        nav = nav.child(
+        let item =
             div()
                 .id(SharedString::from(format!("sec-{sec:?}")))
                 .flex()
@@ -243,6 +468,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(SURFACE))))
                 .child(label.to_string())
+                .active(|s| s.bg(rgb(BORDER)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_section = sec;
                     this.settings_menu = None;
@@ -250,8 +476,12 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         this.medal.load_connections(cx);
                     }
                     cx.notify();
-                })),
-        );
+                }));
+        nav = nav.child(if active && ANIMATE.get() {
+            item.with_animation(SharedString::from(format!("sec-on-{sec:?}")), anim(240), |d, t| d.bg(rgb(mix(BG, PANEL_2, ease_out(t))))).into_any_element()
+        } else {
+            item.into_any_element()
+        });
     }
     let title_text = SECTIONS.iter().find(|(s, _, _)| *s == current).map(|(_, l, _)| *l).unwrap_or("");
     let parts = |first: AnyElement, rest: Vec<(&str, AnyElement)>| {
@@ -261,6 +491,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         }
         d.into_any_element()
     };
+    let side = side_for(this, current);
     let body: AnyElement = match current {
         Section::Recorder => recorder(this, cx),
         Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
@@ -304,16 +535,148 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .pl(px(40.))
                 .py(px(24.))
                 .child(div().pb(px(24.)).text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).child(title_text.to_string()))
-                .child(body)
+                .child({
+                    let content = match side {
+                        Some(side) => div().flex().items_start().gap(px(40.)).child(div().flex_1().min_w(px(0.)).max_w(px(760.)).child(body)).child(side),
+                        None => div().child(body),
+                    };
+                    if ANIMATE.get() {
+                        content
+                            .with_animation(SharedString::from(format!("sec-in-{current:?}")), anim(260), |d, t| {
+                                let e = ease_out(t);
+                                d.opacity(e).mt(px(12. * (1. - e)))
+                            })
+                            .into_any_element()
+                    } else {
+                        content.into_any_element()
+                    }
+                })
                 .child(div().flex_none().h(px(24.))),
         )
         .into_any_element()
 }
 
+/// The summary card beside a tab (Recording draws its own).
+fn side_for(this: &AppView, sec: Section) -> Option<Div> {
+    let s = &this.settings;
+    Some(match sec {
+        Section::Recorder => return None,
+        Section::Audio => {
+            let a = &s.audio;
+            let tracks = if a.separate_tracks && a.microphone && a.system_audio { 2 } else if a.system_audio || a.microphone { 1 } else { 0 };
+            side_card(
+                "What gets recorded",
+                match tracks { 0 => "No sound".to_string(), 1 => "1 track".to_string(), n => format!("{n} tracks") },
+                if tracks == 2 { "game and mic, each on its own" } else if tracks == 1 { "everything mixed together" } else { "clips will be silent" },
+                vec![
+                    ("Game & system".into(), if !a.system_audio { "Off".into() } else if a.game_audio_only { "Game only".into() } else { "On".into() }),
+                    ("Microphone".into(), if !a.microphone { "Off".into() } else if a.push_to_talk { "Push to talk".into() } else { "On".into() }),
+                    ("Noise suppression".into(), on_off(a.noise_suppression)),
+                    ("Noise gate".into(), if a.noise_gate { format!("{} dB", a.noise_gate_db as i32) } else { "Off".into() }),
+                ],
+            )
+        }
+        Section::Hotkeys => {
+            let h = &s.hotkeys;
+            let set = [h.save_clip, h.bookmark, h.screenshot, h.toggle_session, h.toggle_recording, h.teach].iter().filter(|k| k.vk != 0).count();
+            side_card("Your keys", format!("{set} of 6"), "hotkeys set", vec![("Save clip".into(), h.save_clip.label()), ("Saves the last".into(), clip_len_label(this.clip_len())), ("Push to talk".into(), if s.audio.push_to_talk { "On".into() } else { "Off".into() })])
+        }
+        Section::AutoClip => {
+            let ac = &s.autoclip;
+            let mut what: Vec<&str> = Vec::new();
+            for (on, n) in [(ac.kills, "kills"), (ac.deaths, "deaths"), (ac.assists, "assists"), (ac.round_wins, "round wins"), (ac.objectives, "objectives")] {
+                if on {
+                    what.push(n);
+                }
+            }
+            let game = this.game.as_ref().map(|g| g.name.clone());
+            side_card(
+                "What gets clipped",
+                if ac.enabled { format!("{}s", ac.before_secs + ac.after_secs) } else { "Off".into() },
+                if ac.enabled { format!("{}s before, {}s after each moment", ac.before_secs, ac.after_secs) } else { "auto-clipping is turned off".into() },
+                vec![
+                    ("Moments".into(), if what.is_empty() { "None".into() } else { what.join(", ") }),
+                    ("Read from the screen".into(), on_off(ac.screen_detection)),
+                    ("Voice clipping".into(), on_off(s.voice.enabled)),
+                    (game.clone().unwrap_or_else(|| "Current game".into()), match &game {
+                        Some(g) => format!("{} examples", crate::events::vision::template_count(g)),
+                        None => "No game open".into(),
+                    }),
+                ],
+            )
+        }
+        Section::Games => {
+            let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
+            names.extend(s.custom_games.iter().map(|(_, n)| n.clone()));
+            names.sort();
+            names.dedup();
+            let rec = names.iter().filter(|n| s.game(n).record).count();
+            let ac = names.iter().filter(|n| s.game(n).autoclip).count();
+            side_card("Your games", names.len().to_string(), "games Luma knows", vec![
+                ("Recorded".into(), rec.to_string()),
+                ("Auto-clipped".into(), ac.to_string()),
+                ("Added by you".into(), s.custom_games.len().to_string()),
+                ("Unknown games".into(), if s.recording.record_unknown_games { "Recorded".into() } else { "Skipped".into() }),
+            ])
+        }
+        Section::Storage => {
+            let st = &s.storage;
+            let free = crate::system::free_space(&st.clips_dir).map(crate::library::human_size).unwrap_or_else(|| "?".into());
+            side_card("Your clips", crate::library::human_size(this.library.total_bytes()), format!("{} clips", this.library.clips.len()), vec![
+                ("Free on this drive".into(), free),
+                ("Limit".into(), if st.limit_gb == 0 { "None".into() } else { format!("{} GB", st.limit_gb) }),
+                ("Free up space".into(), if st.auto_delete { "Automatically".into() } else { "Off".into() }),
+            ])
+        }
+        Section::ClipsPage => {
+            let c = &s.clips;
+            side_card("Clips page", if c.hide_top { "Grid only".to_string() } else { "Big clip".to_string() }, "at the top of the page", vec![
+                ("Big clip plays".into(), on_off(c.autoplay_big)),
+                ("Play on hover".into(), on_off(c.autoplay_hover)),
+                ("Sort".into(), match c.sort.as_str() { "oldest" => "Oldest first".into(), "largest" => "Largest first".into(), _ => "Newest first".into() }),
+            ])
+        }
+        Section::Alerts => {
+            let ov = &s.overlay;
+            side_card("Notices", if ov.window_overlay { ov.corner.replace('-', " ") } else { "Off".into() }, "where clip notices show", vec![
+                ("Sounds".into(), if s.sounds.enabled { format!("{}%", s.sounds.volume) } else { "Off".into() }),
+                ("Keys in clips".into(), on_off(ov.input_overlay)),
+                ("In-game overlay".into(), on_off(ov.injected_overlay)),
+            ])
+        }
+        Section::Medal => {
+            let u = &s.upload;
+            let name = this.medal.user.as_ref().map(|u| if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() });
+            let shown = if s.app.streamer_mode && name.is_some() { "Signed in".to_string() } else { name.unwrap_or_else(|| "Not signed in".into()) };
+            side_card("Medal", shown, if this.medal.signed_in() { "your Medal account" } else { "sign in on the Medal page" }, vec![
+                ("Share links".into(), match u.auto_upload { AutoUpload::Off => "When I ask".into(), AutoUpload::All => "Every clip".into(), AutoUpload::AutoClipsOnly => "Auto-clips".into() }),
+                ("New links are".into(), match u.privacy.as_str() { "public" => "On profile".into(), "private" => "Private".into(), _ => "Link only".into() }),
+                ("Clips shared with Medal app".into(), on_off(s.storage.add_to_medal)),
+            ])
+        }
+        Section::App => {
+            let a = &s.app;
+            side_card("This copy", format!("v{}", env!("CARGO_PKG_VERSION")), "Luma", vec![
+                ("Updates".into(), if a.auto_update { "Automatic".into() } else { "Manual".into() }),
+                ("Starts with Windows".into(), on_off(a.launch_automatically)),
+                ("Streamer mode".into(), on_off(a.streamer_mode)),
+                ("Administrator".into(), if crate::system::is_elevated() { "Yes".into() } else { "No".into() }),
+            ])
+        }
+    })
+}
+
 /// One option in a segmented control.
-fn seg(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> gpui::Stateful<Div> {
+fn seg(id: impl Into<SharedString>, label: impl Into<SharedString>, on: bool) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    let slid = on && SLID.with(|s| s.borrow().contains(&key));
+    let k2 = key.clone();
     div()
         .id(id)
+        .relative()
+        // Its place, for the sliding highlight.
+        .child(canvas(move |b, _, _| SEG_RECTS.with(|r| { r.borrow_mut().insert(k2, (f32::from(b.origin.x), f32::from(b.size.width))); }), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .flex_1()
         .flex()
         .items_center()
@@ -325,18 +688,86 @@ fn seg(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool)
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .cursor_pointer()
-        .when(on, |d| d.bg(rgb(TEXT)).text_color(rgb(ON_ACCENT)))
-        .when(!on, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(PANEL_2))))
-        .child(label.into())
+        .when(on && !slid, |d| d.bg(rgb(TEXT)))
+        .when(on, |d| d.text_color(rgb(ON_ACCENT)))
+        .when(!on, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(PANEL_2))).active(|s| s.bg(rgb(BORDER))))
+        .child(div().relative().child(label.into()))
 }
 
+#[allow(dead_code)]
 fn seg_box() -> Div {
     div().flex().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER))
 }
 
+// --- The sliding highlight of segmented controls ---
+//
+// Each option notes where it was drawn (SEG_RECTS) and each control where it
+// is (BOX_X). The control draws one white box behind its options at the
+// picked one; when the pick changes, that box slides from the old option to
+// the new one. Until the places are known (the first frame), the picked
+// option paints its own white background instead.
+
+thread_local! {
+    static SEG_RECTS: RefCell<HashMap<String, (f32, f32)>> = RefCell::new(HashMap::new());
+    static BOX_X: RefCell<HashMap<String, f32>> = RefCell::new(HashMap::new());
+    /// Per control: the picked option, its slide number, where the slide started and where it ends.
+    static SLIDES: RefCell<HashMap<String, (String, u32, (f32, f32), (f32, f32))>> = RefCell::new(HashMap::new());
+    /// Options whose highlight a control is drawing this frame.
+    static SLID: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
+}
+
+/// The key of the picked option ("{id}-{label}"), or the control's Custom option.
+fn picked_key<T: PartialEq>(id: &str, current: T, options: &[(&str, T)]) -> String {
+    options.iter().find(|(_, v)| *v == current).map(|(l, _)| format!("{id}-{l}")).unwrap_or_else(|| format!("{id}-custom"))
+}
+
+/// A segmented control's box with the sliding white highlight behind `picked`.
+fn slide_box(id: &str, picked: &str) -> Div {
+    let box_key = id.to_string();
+    let bk = box_key.clone();
+    let mut d = div()
+        .relative()
+        .flex()
+        .gap(px(4.))
+        .p(px(4.))
+        .rounded(px(12.))
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(canvas(move |b, _, _| BOX_X.with(|r| { r.borrow_mut().insert(bk, f32::from(b.origin.x)); }), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+    let bx = BOX_X.with(|r| r.borrow().get(&box_key).copied());
+    let seg = SEG_RECTS.with(|r| r.borrow().get(picked).copied());
+    let (Some(bx), Some((sx, sw))) = (bx, seg) else { return d };
+    // The box's own 1 px border: positions inside are from its padding edge.
+    let target = (sx - bx - 1., sw);
+    let (n, from) = SLIDES.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.entry(box_key.clone()).or_insert_with(|| (picked.to_string(), 0, target, target));
+        if e.0 != picked {
+            // Picked another option: slide from where the highlight was.
+            *e = (picked.to_string(), e.1 + 1, e.3, target);
+        } else {
+            e.3 = target;
+        }
+        (e.1, e.2)
+    });
+    SLID.with(|s| s.borrow_mut().insert(picked.to_string()));
+    let hl = div().absolute().top(px(4.)).bottom(px(4.)).rounded(px(8.)).bg(rgb(TEXT));
+    let moving = n > 0 && ANIMATE.get() && from != target;
+    d = if moving {
+        d.child(hl.with_animation(SharedString::from(format!("slide-{box_key}-{n}")), anim(260), move |h, t| {
+            let e = ease_out(t);
+            h.left(px(from.0 + (target.0 - from.0) * e)).w(px(from.1 + (target.1 - from.1) * e))
+        }))
+    } else {
+        d.child(hl.left(px(target.0)).w(px(target.1)))
+    };
+    d
+}
+
 /// A segmented control; `pick` gets the chosen value.
 fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&str, T)], cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
-    let mut row = seg_box();
+    let mut row = slide_box(id, &picked_key(id, current, options));
     for (label, value) in options {
         let v = *value;
         let pick = pick.clone();
@@ -350,17 +781,25 @@ fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&s
 
 /// An on/off switch.
 fn knob(on: bool) -> Div {
-    div()
-        .w(px(38.))
-        .h(px(22.))
-        .flex_none()
-        .rounded(px(999.))
-        .bg(rgb(if on { ACCENT } else { BORDER_2 }))
-        .flex()
-        .items_center()
-        .px(px(3.))
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(16.)).rounded(px(999.)).bg(rgb(if on { ON_ACCENT } else { MUTED })))
+    knob_for("", on)
+}
+
+/// An on/off switch whose knob slides across when `key` was just pressed.
+fn knob_for(key: &str, on: bool) -> Div {
+    let (track, dot) = if on { (ACCENT, ON_ACCENT) } else { (BORDER_2, MUTED) };
+    let (was_track, was_dot) = if on { (BORDER_2, MUTED) } else { (ACCENT, ON_ACCENT) };
+    let (from, to) = if on { (3., 19.) } else { (19., 3.) };
+    let base = div().relative().w(px(38.)).h(px(22.)).flex_none().rounded(px(999.)).bg(rgb(track));
+    let thumb = div().absolute().top(px(3.)).size(px(16.)).rounded(px(999.));
+    match if key.is_empty() { None } else { pulsing(key) } {
+        Some(n) => base
+            .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(999.)).with_animation(SharedString::from(format!("knob-bg-{key}-{n}-{on}")), anim(220), move |d, t| d.bg(rgb(mix(was_track, track, ease_out(t))))))
+            .child(thumb.with_animation(SharedString::from(format!("knob-{key}-{n}-{on}")), anim(220), move |d, t| {
+                let e = ease_out(t);
+                d.left(px(from + (to - from) * e)).bg(rgb(mix(was_dot, dot, e)))
+            })),
+        None => base.child(thumb.left(px(to)).bg(rgb(dot))),
+    }
 }
 
 /// A settings line: label on the left, control on the right, a rule above.
@@ -379,7 +818,9 @@ fn line(label: &str, control: impl IntoElement) -> Div {
 
 /// A line with an on/off switch; clicking anywhere on it flips the setting.
 fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
-    line(label, knob(on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+    let key = id.to_string();
+    line(label, knob_for(id, on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        pulse(&key);
         flip(this);
         this.save_settings(cx);
     }))
@@ -404,6 +845,9 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.border_color(rgb(MUTED)))
+        .relative()
+        .children(flash(&format!("{id}-btn"), 10., TEXT))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&format!("{id}-btn")))
         .child(label)
         .child(super::icons::icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -457,6 +901,15 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
                     })),
             );
         }
+        let list: AnyElement = if ANIMATE.get() {
+            list.with_animation(SharedString::from(format!("{id}-list-in")), anim(170), |d, t| {
+                let e = ease_out(t);
+                d.opacity(e).mt(px(-8. * (1. - e)))
+            })
+            .into_any_element()
+        } else {
+            list.into_any_element()
+        };
         holder = holder.child(div().absolute().top(px(40.)).right_0().child(deferred(list).with_priority(1)));
     }
     holder
@@ -482,18 +935,24 @@ fn clip_length(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let is_custom = !LENGTHS.iter().any(|(_, v)| *v == current);
     let editing = this.custom_edit.as_ref().filter(|(k, _)| k == "len").map(|(_, i)| i.clone());
     let label = if is_custom { format!("Custom · {}", clip_len_label(current)) } else { "Custom".into() };
-    row = row.child(seg("len-custom", label, is_custom || editing.is_some()).on_click(cx.listener(move |this, _, window, cx| start_custom(this, "len", LEN_RANGE, pick, window, cx))));
-    let mut out = div().flex().flex_wrap().items_center().gap(px(12.)).child(row.max_w(px(560.)).flex_1());
-    if let Some(input) = editing {
-        out = out.child(custom_box("len", input, LEN_RANGE, cx, pick));
-    }
-    out
+    row = match editing {
+        Some(input) => row.child(custom_seg("len", input, LEN_RANGE, cx, pick)),
+        None => row.child(seg("len-custom", label, is_custom).on_click(cx.listener(move |this, _, window, cx| start_custom(this, "len", LEN_RANGE, pick, window, cx)))),
+    };
+    div().flex().flex_col().gap(px(8.)).child(row.max_w(px(560.)))
+        .when(this.custom_edit.as_ref().map(|(k, _)| k == "len").unwrap_or(false), |d| d.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("Type a length like 90, 1:30 or 3m, then press Enter")))
 }
 
 /// A quality preset as a card.
-fn preset_card(id: impl Into<gpui::ElementId>, name: String, spec: String, on: bool) -> gpui::Stateful<Div> {
+fn preset_card(id: impl Into<SharedString>, name: String, spec: String, on: bool) -> gpui::Stateful<Div> {
+    let id: SharedString = id.into();
+    let key = id.to_string();
+    let k2 = key.clone();
     div()
         .id(id)
+        .relative()
+        .children(flash(&key, 14., if on { ACCENT } else { TEXT }))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&k2))
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -511,7 +970,10 @@ fn preset_card(id: impl Into<gpui::ElementId>, name: String, spec: String, on: b
 
 fn quality(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let r = this.settings.recording.clone();
-    let mut grid = div().flex().flex_wrap().gap(px(12.));
+    // Two fixed rows (the presets, then Custom): a wrapping row was measured
+    // as one line, so the page came out shorter than drawn and its last
+    // section couldn't be scrolled to in a big window.
+    let mut grid = div().flex().gap(px(12.));
     for (name, h, fps, br) in PRESETS {
         let title = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
         let spec = format!("{} · {fps} fps · {br} Mbps", res_label(*h));
@@ -526,11 +988,11 @@ fn quality(this: &AppView, cx: &mut Context<AppView>) -> Div {
     }
     let custom_on = r.preset == "custom";
     let custom_spec = if custom_on { format!("{} · {} fps · {} Mbps", res_label(r.height), r.fps, r.bitrate_mbps) } else { "Your own".into() };
-    grid = grid.child(preset_card("preset-custom", "Custom".into(), custom_spec, custom_on).on_click(cx.listener(|this, _, _, cx| {
+    let custom_card = preset_card("preset-custom", "Custom".into(), custom_spec, custom_on).on_click(cx.listener(|this, _, _, cx| {
         this.settings.recording.preset = "custom".into();
         this.save_settings(cx);
-    })));
-    let mut out = div().flex().flex_col().gap(px(12.)).child(grid);
+    }));
+    let mut out = div().flex().flex_col().gap(px(12.)).child(grid).child(div().flex().child(custom_card));
     if custom_on {
         out = out.child(
             group("")
@@ -693,7 +1155,7 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let r = this.settings.recording.clone();
     let mut gpus: Vec<(String, String)> = vec![("Automatic".into(), String::new())];
     gpus.extend(crate::capture::d3d::adapters().into_iter().map(|g| (g.clone(), g)));
-    let block = |name: &str, el: Div| div().flex().flex_col().gap(px(12.)).child(section(name.to_string())).child(el);
+let block = |name: &str, el: Div| div().flex().flex_col().gap(px(12.)).child(section(name.to_string())).child(el);
     let hevc_missing = r.codec == Codec::Hevc && !crate::media::hevc_supported();
     let encoder = div()
         .flex()
@@ -742,27 +1204,33 @@ fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         ))
         .child(line_switch("cursor", "Show cursor", r.record_cursor, cx, |t| t.settings.recording.record_cursor = !t.settings.recording.record_cursor))
         .child(line_switch("desktop", "Record the desktop when no game is open", r.record_desktop, cx, |t| t.settings.recording.record_desktop = !t.settings.recording.record_desktop))
-        .child(line("Monitor", monitor_choices(this, cx)));
+        .child(line("Monitor", monitor_dropdown(this, cx)));
     let main = div()
         .flex()
         .flex_col()
         .gap(px(28.))
-        .flex_grow()
-        .flex_shrink()
-        .flex_basis(px(520.))
+        .flex_1()
         .min_w(px(0.))
         .max_w(px(760.))
         .child(block("Clip length", clip_length(this, cx)))
         .child(block("Quality", quality(this, cx)))
         .child(block("Encoder", encoder))
-        .child(block("Capture", capture))
-        .child(block("Full-length recording", full_recording(this, cx)));
+        .child(block("Capture", capture));
     // The summary, with the hotkeys under it.
     let side = div().flex_none().flex().flex_col().gap(px(20.)).w(px(300.)).child(summary(this)).child(hotkeys_card(this, cx));
-    div().flex().flex_wrap().items_start().gap(px(40.)).child(main).child(side).into_any_element()
+    div().flex().items_start().gap(px(40.)).child(main).child(side).into_any_element()
 }
 
-/// Which monitor to record when no game is open.
+/// Which monitor to record when no game is open, as a dropdown.
+fn monitor_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let mut opts: Vec<(String, String)> = vec![("Main monitor".into(), String::new())];
+    for (i, (_, name, desc)) in crate::capture::d3d::monitors().into_iter().enumerate() {
+        opts.push((format!("Monitor {} · {desc}", i + 1), name));
+    }
+    dropdown(this, "monitor", &this.settings.recording.monitor.clone(), opts, cx, |t, v| t.settings.recording.monitor = v)
+}
+
+#[allow(dead_code)]
 fn monitor_choices(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let r = &this.settings.recording;
     let mons = crate::capture::d3d::monitors();
@@ -782,6 +1250,7 @@ fn monitor_choices(this: &AppView, cx: &mut Context<AppView>) -> Div {
 }
 
 /// A recording with no time limit, beside the replay buffer: what it is, and start / stop.
+#[allow(dead_code)]
 fn full_recording(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let running = this.recorder.session_running();
     div()
@@ -816,6 +1285,14 @@ fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
+/// A device picker as a dropdown, "Windows default" first.
+fn device_dropdown(this: &AppView, id: &'static str, current: &str, devices: Vec<(String, String)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, String) + Clone + 'static) -> Div {
+    let mut opts: Vec<(String, String)> = vec![("Windows default".into(), String::new())];
+    opts.extend(devices.into_iter().map(|(id, name)| (name, id)));
+    dropdown(this, id, &current.to_string(), opts, cx, pick)
+}
+
+#[allow(dead_code)]
 fn device_choices(id: &str, current: &str, devices: Vec<(String, String)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, String) + Clone + 'static) -> Div {
     let mut row = div().flex().flex_col().items_end().gap(px(4.));
     let p = pick.clone();
@@ -862,13 +1339,13 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("gameonly", "Game audio only", "Record only the game's sound — no Discord, music or browser. Uses the game's own audio stream (Windows 10 2004 or newer)", a.game_audio_only, cx, |t| {
                     t.settings.audio.game_audio_only = !t.settings.audio.game_audio_only
                 }))
-                .child(setting_row("Output device", "Which speakers/headphones to record").child(device_choices("out", &a.output_device, devices(AudioSource::System), cx, |t, v| t.settings.audio.output_device = v)))
+                .child(setting_row("Output device", "Which speakers/headphones to record").child(device_dropdown(this, "out", &a.output_device, devices(AudioSource::System), cx, |t, v| t.settings.audio.output_device = v)))
                 .child(setting_row("Volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(sys_level)).child(volume_slider(this, 0, a.system_volume, cx)))),
         )
         .child(
             group("Microphone")
                 .child(switch("mic", "Record microphone", "", a.microphone, cx, |t| t.settings.audio.microphone = !t.settings.audio.microphone))
-                .child(setting_row("Microphone device", "").child(device_choices("micdev", &a.mic_device, devices(AudioSource::Mic), cx, |t, v| t.settings.audio.mic_device = v)))
+                .child(setting_row("Microphone device", "").child(device_dropdown(this, "micdev", &a.mic_device, devices(AudioSource::Mic), cx, |t, v| t.settings.audio.mic_device = v)))
                 .child(setting_row("Mic volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(mic_level)).child(volume_slider(this, 1, a.mic_volume, cx))))
                 .child(switch("mono", "Mono microphone", "Fixes a mic that's only heard on one side", a.mono_mic, cx, |t| t.settings.audio.mono_mic = !t.settings.audio.mono_mic))
                 .child(switch("ns", "Noise suppression", "Removes background noise like fans and keyboards (RNNoise)", a.noise_suppression, cx, |t| t.settings.audio.noise_suppression = !t.settings.audio.noise_suppression))
@@ -909,7 +1386,7 @@ fn sound_alerts(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             .child(switch("snd-disk", "Disk almost full", "", s.disk_full, cx, |t| t.settings.sounds.disk_full = !t.settings.sounds.disk_full))
             .child(switch("snd-notes", "Messages & notifications", "", s.notifications, cx, |t| t.settings.sounds.notifications = !t.settings.sounds.notifications));
     }
-    let custom = group("Custom clip sound").child(muted("A .wav file to play instead of the built-in \"clip saved\" sound. Leave empty for the built-in one.")).child(
+    let custom = group("Custom clip sound").child(note("A .wav file to play instead of the built-in \"clip saved\" sound. Leave empty for the built-in one.")).child(
         div()
             .flex()
             .gap(px(6.))
@@ -955,7 +1432,7 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("ac-screen", "Read kills from the screen", "Only looks at what Luma already records; nothing touches the game", ac.screen_detection, cx, |t| {
                     t.settings.autoclip.screen_detection = !t.settings.autoclip.screen_detection
                 }))
-                .child(muted(format!(
+                .child(note(format!(
                     "Teach it once per game: in a match, press {} right when a kill notice is on screen; 3–5 examples work well. {}",
                     this.settings.hotkeys.teach.label(),
                     match &game {
@@ -1053,7 +1530,9 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .py(px(4.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(LINE))
                 .child(
                     div()
                         .flex_1()
@@ -1098,7 +1577,7 @@ fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         );
     }
     let add = group("Add a game")
-        .child(muted("For games Luma doesn't find by itself: pick the game's .exe (or type its name from Task Manager → Details). It's added to the list below, where recording and auto-clipping can be turned on or off."))
+        .child(note("For games Luma doesn't find by itself: pick the game's .exe (or type its name from Task Manager → Details). It's added to the list below, where recording and auto-clipping can be turned on or off."))
         .child(
             div()
                 .flex()
@@ -1193,7 +1672,7 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("")
         .child(
             group("Clip folder")
-                .child(muted(format!("{} clips using {} · {} free on this drive", this.library.clips.len(), crate::library::human_size(this.library.total_bytes()), free)))
+                .child(note(format!("{} clips using {} · {} free on this drive", this.library.clips.len(), crate::library::human_size(this.library.total_bytes()), free)))
                 .child(
                     div()
                         .flex()
@@ -1234,7 +1713,7 @@ fn storage(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("onlylong", "Only remove full-length recordings", "", st.only_delete_long, cx, |t| t.settings.storage.only_delete_long = !t.settings.storage.only_delete_long)),
         )
         .child(
-            group("File names").child(muted("Use {game}, {date}, {time} and {event}. Example: {game} {event} {date}")).child(
+            group("File names").child(note("Use {game}, {date}, {time} and {event}. Example: {game} {event} {date}")).child(
                 div().flex().gap(px(6.)).pt(px(6.)).child(field(this.file_name_input.clone()).flex_1()).child(button("fname", "Save").on_click(cx.listener(|this, _, _, cx| {
                     this.settings.storage.file_name = this.file_name_input.read(cx).text().trim().to_string();
                     this.save_settings(cx);
@@ -1284,7 +1763,7 @@ fn uploads(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("copylink", "Copy the share link when it's ready", "", u.auto_copy_links, cx, |t| t.settings.upload.auto_copy_links = !t.settings.upload.auto_copy_links)),
         )
         .child(
-            group("Account privacy").child(muted("Profile privacy, blocked users and sessions are managed on medal.tv.")).child(
+            group("Account privacy").child(note("Profile privacy, blocked users and sessions are managed on medal.tv.")).child(
                 div().pt(px(6.)).child(button("privacy-web", "Open privacy settings on medal.tv").on_click(cx.listener(|_, _, _, _| crate::win::shell_open("https://medal.tv/settings/privacy-and-security")))),
             ),
         )
@@ -1327,7 +1806,7 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             cx.notify();
         }))));
     }
-    let mut conns = group("Connected accounts").child(muted("Accounts linked to your Medal profile (Discord, Steam, Riot, Xbox…). Linking a new one is done on medal.tv."));
+    let mut conns = group("Connected accounts").child(note("Accounts linked to your Medal profile (Discord, Steam, Riot, Xbox…). Linking a new one is done on medal.tv."));
     match this.medal.connections() {
         Some(list) if !list.is_empty() => {
             for c in list {
@@ -1352,7 +1831,7 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 })),
         )
         .child(
-            group("Email & push").child(muted("Which emails and phone notifications Medal sends you is set on medal.tv.")).child(
+            group("Email & push").child(note("Which emails and phone notifications Medal sends you is set on medal.tv.")).child(
                 div().pt(px(6.)).child(button("notes-web", "Open notification settings on medal.tv").on_click(cx.listener(|_, _, _, _| crate::win::shell_open("https://medal.tv/settings/notification-preferences")))),
             ),
         )
@@ -1386,6 +1865,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
         )
         .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
+        .child(group("Look").child(switch("animations", "Animations", "Switches slide, picked options grow in, buttons flash and menus drop open in Settings", a.animations, cx, |t| t.settings.app.animations = !t.settings.app.animations)))
         .child(
             group("Performance")
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
@@ -1439,7 +1919,7 @@ fn voice(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let v = this.settings.voice.clone();
     let mut g = group("")
         .child(switch("voice-on", "Voice clipping", "Say the phrase out loud to save a clip. Uses Windows' offline speech recognition; nothing leaves your PC", v.enabled, cx, |t| t.settings.voice.enabled = !t.settings.voice.enabled))
-        .child(muted(format!("Phrase: \"{}\" (\"clip that\" also works)", v.phrase)))
+        .child(note(format!("Phrase: \"{}\" (\"clip that\" also works)", v.phrase)))
         .child(div().flex().gap(px(6.)).pt(px(6.)).child(field(this.phrase_input.clone()).flex_1()).child(button("phrase-save", "Save phrase").on_click(cx.listener(|this, _, _, cx| {
             let p = this.phrase_input.read(cx).text().trim().to_string();
             if p.split_whitespace().count() < 2 {
@@ -1616,6 +2096,10 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
             .hover(|s| s.bg(rgb(PANEL_2)).border_color(rgb(MUTED)))
             .child(super::icons::icon(glyph, 15., rgb(TEXT)))
             .child(div().flex_1().child(label))
+            .relative()
+            .active(|s| s.opacity(0.85))
+            .children(flash(id, 10., TEXT))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| pulse(id))
     };
 
     let pause = menu_button("rec-pause", if paused { "play" } else { "pause" }, (if paused { "Resume buffer" } else { "Pause buffer" }).into())
@@ -1664,8 +2148,9 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
                 .child(div().flex_1().child(label))
                 .child(div().text_color(rgb(MUTED)).font_weight(FontWeight::MEDIUM).child(detail))
         };
+        let mut list = div().flex().flex_col().gap(px(4.));
         for (p, h, fps, br) in PRESETS {
-            quality = quality.child(option(SharedString::from(format!("rec-q-{p}")), name(p), format!("{} · {fps} fps · {br} Mbps", res_label(*h)), r.preset == *p).on_click(cx.listener(move |this, _, _, cx| {
+            list = list.child(option(SharedString::from(format!("rec-q-{p}")), name(p), format!("{} · {fps} fps · {br} Mbps", res_label(*h)), r.preset == *p).on_click(cx.listener(move |this, _, _, cx| {
                 let r = &mut this.settings.recording;
                 r.preset = p.to_string();
                 r.height = *h;
@@ -1675,10 +2160,11 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
                 this.save_settings(cx);
             })));
         }
-        quality = quality.child(option("rec-q-custom".into(), "Custom".into(), "In settings".into(), r.preset == "custom").on_click(cx.listener(|this, _, _, cx| {
+        list = list.child(option("rec-q-custom".into(), "Custom".into(), "In settings".into(), r.preset == "custom").on_click(cx.listener(|this, _, _, cx| {
             open_settings(this, Section::Recorder);
             cx.notify();
         })));
+        quality = quality.child(drop_in(list, "rec-quality"));
     }
 
     let mic_level = this.recorder.mic.level.load(std::sync::atomic::Ordering::Relaxed);

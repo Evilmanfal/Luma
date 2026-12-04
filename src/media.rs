@@ -563,6 +563,15 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
     if streams.is_empty() {
         return Ok(tracks);
     }
+    // Room for the whole clip up front: growing by doubling briefly needs up
+    // to three times the audio's size (old copy, new copy, unused half).
+    let secs = duration_of(&r);
+    if secs > 0.0 && secs < 3.0 * 3600.0 {
+        let room = (secs * 48_000.0) as usize + 4_800;
+        for t in &mut tracks {
+            t.reserve_exact(room);
+        }
+    }
     unsafe {
         r.SetStreamSelection(ANY_STREAM, false)?;
         for &s in &streams {
