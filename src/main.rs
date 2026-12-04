@@ -334,6 +334,21 @@ fn main() {
         println!("luma clips in medal: {}", medal_local::luma_clip_count());
         return;
     }
+    // `luma --medal-prune-test`: takes rows for Luma clips whose file is gone
+    // out of Medal's library (use LUMA_MEDAL_DB=<copy> to try it on a copy).
+    if args.get(1).map(|s| s.as_str()) == Some("--medal-prune-test") {
+        println!("db: {:?}", medal_local::db_path());
+        for p in medal_local::luma_clip_paths().unwrap_or_default() {
+            println!("  {} {}", if p.exists() { "ok     " } else { "MISSING" }, p.display());
+        }
+        println!("luma clips in medal before: {}", medal_local::luma_clip_count());
+        match medal_local::prune_missing() {
+            Ok(n) => println!("removed: {n}"),
+            Err(e) => println!("prune failed: {e:#}"),
+        }
+        println!("luma clips in medal after: {}", medal_local::luma_clip_count());
+        return;
+    }
     // Lists the games Luma can find through Steam / Epic install folders.
     if args.get(1).map(|s| s.as_str()) == Some("--installed-games") {
         for g in launchers::installed().iter() {

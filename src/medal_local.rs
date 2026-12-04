@@ -457,6 +457,67 @@ pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<us
     Ok(n)
 }
 
+/// Clips deleted in Luma: takes their rows out of Medal's library, so Medal
+/// doesn't keep showing a card with no file. Any row for the file goes (Luma's
+/// or Medal's own), but only once the file is really gone. An upload stays
+/// on Medal: Medal shows it as a cloud-only clip, as when a file is deleted
+/// in Explorer. Returns how many rows were removed.
+pub fn remove_files(paths: &[PathBuf]) -> Result<usize> {
+    let gone: Vec<String> = paths.iter().filter(|p| !p.exists()).map(|p| p.to_string_lossy().to_string()).collect();
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    let c = open(true)?;
+    let mut any = false;
+    for p in &gone {
+        any |= c.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![p], |r| r.get::<_, bool>(0))?;
+    }
+    drop(c);
+    if !any {
+        return Ok(0);
+    }
+    backup_once()?;
+    let mut c = open(false)?;
+    let tx = c.transaction()?;
+    let mut n = 0;
+    for p in &gone {
+        n += tx.execute("DELETE FROM contents WHERE video_path = ?1 OR image_path = ?1", params![p])?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Rows Luma added whose file is gone (deleted before Luma took them out of
+/// Medal too). Two kinds:
+/// - the row still names the file, which no longer exists. A file on a drive
+///   that isn't plugged in is left alone: its folder is missing as well.
+/// - Medal noticed first and cleared the row's file path. If it was never
+///   uploaded, nothing is left to show; an uploaded one stays, as Medal's
+///   cloud-only card for the upload.
+/// Returns how many rows were removed.
+pub fn prune_missing() -> Result<usize> {
+    let gone: Vec<PathBuf> = luma_clip_paths()?.into_iter().filter(|p| !p.exists() && p.parent().map(|d| d.is_dir()).unwrap_or(false)).collect();
+    let mut n = remove_files(&gone)?;
+    const EMPTY: &str = "json_extract(metadata, '$.reelClip') = 1 AND video_path IS NULL AND image_path IS NULL AND remote_content_id IS NULL";
+    let c = open(true)?;
+    let empty: i64 = c.query_row(&format!("SELECT count(*) FROM contents WHERE {EMPTY}"), [], |r| r.get(0))?;
+    drop(c);
+    if empty > 0 {
+        backup_once()?;
+        n += open(false)?.execute(&format!("DELETE FROM contents WHERE {EMPTY}"), [])?;
+    }
+    Ok(n)
+}
+
+
+/// The files of the clips Luma added to Medal's library.
+pub fn luma_clip_paths() -> Result<Vec<PathBuf>> {
+    let c = open(true)?;
+    let mut st = c.prepare("SELECT coalesce(video_path, image_path) FROM contents WHERE json_extract(metadata, '$.reelClip') = 1")?;
+    let paths = st.query_map([], |r| r.get::<_, Option<String>>(0))?.flatten().flatten().map(PathBuf::from).collect();
+    Ok(paths)
+}
+
 /// Takes back every clip Luma added to Medal's library.
 pub fn remove_luma_clips() -> Result<usize> {
     let c = open(false)?;

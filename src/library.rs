@@ -65,6 +65,10 @@ impl Clip {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Library {
     pub clips: Vec<Clip>,
+    /// Files deleted since the last `take_deleted`, so the app can take them
+    /// out of the Medal app's library too.
+    #[serde(skip)]
+    pub deleted: Vec<PathBuf>,
 }
 
 fn index_path() -> PathBuf {
@@ -147,9 +151,15 @@ impl Library {
         if ok {
             self.clips.retain(|c| c.path != path);
             let _ = std::fs::remove_file(crate::media::thumb_path(path));
+            self.deleted.push(path.to_path_buf());
             self.save();
         }
         ok
+    }
+
+    /// The files deleted since the last call.
+    pub fn take_deleted(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.deleted)
     }
 
     pub fn games(&self) -> Vec<(String, usize)> {

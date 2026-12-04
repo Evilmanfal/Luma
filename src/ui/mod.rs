@@ -850,13 +850,16 @@ impl AppView {
             return;
         }
         let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal").cloned().collect();
-        if clips.is_empty() {
-            return;
-        }
         spawn_job(
             cx,
             move || {
                 crate::capture::mf::init_thread();
+                // Clips deleted before Luma took them out of Medal too.
+                match crate::medal_local::prune_missing() {
+                    Ok(0) => {}
+                    Ok(n) => crate::paths::log(format!("removed {n} deleted clip(s) from Medal's library")),
+                    Err(e) => crate::paths::log(format!("removing deleted clips from Medal: {e:#}")),
+                }
                 crate::medal_local::add_clips(&clips)
             },
             |this, r, cx| match r {
@@ -868,6 +871,20 @@ impl AppView {
                 Err(e) => crate::paths::log(format!("adding clips to Medal: {e:#}")),
             },
         );
+    }
+
+    /// Takes clips just deleted in Luma out of the Medal app's library too.
+    pub fn forget_deleted_in_medal(&mut self, cx: &mut Context<Self>) {
+        let gone = self.library.take_deleted();
+        if gone.is_empty() || !crate::medal_local::installed() {
+            return;
+        }
+        // Medal may have noticed first and cleared the row's file path: the prune catches those.
+        spawn_job(cx, move || Ok(crate::medal_local::remove_files(&gone)? + crate::medal_local::prune_missing()?), |_, r: anyhow::Result<usize>, _| match r {
+            Ok(0) => {}
+            Ok(n) => crate::paths::log(format!("removed {n} deleted clip(s) from Medal's library")),
+            Err(e) => crate::paths::log(format!("removing deleted clips from Medal: {e:#}")),
+        });
     }
 
     /// One line for luma.log: memory, and what could be using it.
@@ -926,6 +943,7 @@ impl AppView {
                 return;
             }
             let n = this.library.enforce_limit(st.limit_gb, st.only_delete_long);
+            this.forget_deleted_in_medal(cx);
             if n > 0 {
                 this.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
             }
