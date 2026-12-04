@@ -6,6 +6,7 @@
 //! shared, and uploaded to a Medal account.
 
 mod capture;
+mod discord;
 mod events;
 mod games;
 mod hotkeys;
@@ -408,6 +409,7 @@ fn main() {
         return;
     }
     installer::refresh_version();
+    discord::start();
     let hidden = args.iter().any(|a| a == "--minimized");
     Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
         text_input::bind_keys(cx);

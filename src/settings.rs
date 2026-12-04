@@ -492,6 +492,8 @@ pub struct App {
     pub performance_mode: bool,
     /// Buttons, switches and menus move when they're used.
     pub animations: bool,
+    /// Discord Rich Presence: your Discord status shows the game being clipped.
+    pub discord_presence: bool,
     /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own,
     /// "custom" the one below).
     #[serde(default = "default_theme")]
@@ -532,6 +534,7 @@ impl Default for App {
             smooth_scrolling: true,
             performance_mode: false,
             animations: true,
+            discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
         }

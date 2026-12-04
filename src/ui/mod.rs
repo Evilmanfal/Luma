@@ -74,6 +74,9 @@ pub struct AppView {
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
+    /// When the game started (unix time) and the clips saved since, for Discord.
+    game_since: i64,
+    game_clips: u32,
     /// Recording turned on by hand (Manual mode or the toggle hotkey).
     manual: bool,
     /// The user stopped recording; don't restart it until they turn it on again.
@@ -346,6 +349,8 @@ impl AppView {
             hwnd,
             page: Page::Clips,
             game: None,
+            game_since: 0,
+            game_clips: 0,
             manual: false,
             paused: false,
             toast: None,
@@ -762,6 +767,25 @@ impl AppView {
         cx.notify();
     }
 
+    /// What Discord shows: the game and its clips while one is open, "Browsing
+    /// clips" while Luma's window is up, otherwise nothing.
+    fn update_discord(&self) {
+        let p = match &self.game {
+            Some(g) => {
+                let doing = if self.recorder.is_recording() { "Clipping with Luma" } else { "Luma isn't recording" };
+                let state = match self.game_clips {
+                    0 => doing.to_string(),
+                    1 => format!("{doing} · 1 clip"),
+                    n => format!("{doing} · {n} clips"),
+                };
+                Some(crate::discord::Presence { details: format!("Playing {}", g.name), state, start: Some(self.game_since) })
+            }
+            None if !self.in_tray => Some(crate::discord::Presence { details: "Browsing clips".into(), state: "In Luma".into(), start: None }),
+            None => None,
+        };
+        crate::discord::set(p);
+    }
+
     fn apply_system_settings(&self) {
         // The keyboard & mouse overlay in recordings (picked up live by the video thread).
         self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
@@ -769,6 +793,7 @@ impl AppView {
         PERF_MODE.store(a.performance_mode, std::sync::atomic::Ordering::Relaxed);
         gpui::SMOOTH_SCROLL.store(a.smooth_scrolling && !a.performance_mode, std::sync::atomic::Ordering::Relaxed);
         crate::system::set_autostart(a.launch_automatically, a.start_minimized);
+        crate::discord::set_enabled(a.discord_presence);
         if a.disable_game_mode {
             crate::system::set_game_mode(false);
         }
@@ -1040,8 +1065,11 @@ impl AppView {
                 self.show_window(cx);
             }
             self.game = game.clone();
+            self.game_since = crate::paths::unix_now();
+            self.game_clips = 0;
             self.window_capture_failed = None;
         }
+        self.update_discord();
         // The game's window can change while it runs (a splash screen closes,
         // the game recreates its window when going full screen): follow it.
         if let Some(g) = self.game.as_mut() {
@@ -1315,6 +1343,10 @@ impl AppView {
                     ..Default::default()
                 };
                 let secs = clip.duration;
+                if self.game.as_ref().is_some_and(|g| g.name == clip.game) {
+                    self.game_clips += 1;
+                    self.update_discord();
+                }
                 self.library.add(clip);
                 let auto = !matches!(request.trigger.as_str(), "hotkey" | "bookmark" | "session" | "voice" | "test");
                 let what = match request.trigger.as_str() {

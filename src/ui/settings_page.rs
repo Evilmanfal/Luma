@@ -2229,7 +2229,18 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("quitclose", "Quit on close", "Off: closing the window keeps Luma recording in the tray", a.quit_on_close, cx, |t| t.settings.app.quit_on_close = !t.settings.app.quit_on_close))
                 .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
         )
-        .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
+        .child(
+            group("Privacy")
+                .child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode))
+                .child(switch(
+                    "discord",
+                    "Show on Discord",
+                    "Your Discord status shows the game you're clipping, how long you've played and how many clips you saved",
+                    a.discord_presence,
+                    cx,
+                    |t| t.settings.app.discord_presence = !t.settings.app.discord_presence,
+                )),
+        )
         .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(custom_theme(this, cx)).child(switch(
             "animations",
             "Animations",
