@@ -9,6 +9,7 @@ mod capture;
 mod events;
 mod games;
 mod hotkeys;
+mod installer;
 mod launchers;
 mod library;
 mod media;
@@ -242,6 +243,15 @@ fn main() {
         let _ = std::fs::write(key.with_extension("sign.txt"), format!("{r:?}"));
         return;
     }
+    // Luma-Setup.exe (or `--install`): install Luma for this user; `--uninstall` removes it.
+    if args.get(1).map(|s| s.as_str()) == Some("--uninstall") {
+        installer::uninstall();
+        return;
+    }
+    if installer::wanted(&args) {
+        installer::install();
+        return;
+    }
     // `luma --extract-hook <out.txt>`: writes the built-in overlay DLL out, as the in-game overlay would.
     if args.get(1).map(|s| s.as_str()) == Some("--extract-hook") {
         let r = overlay::hook_dll_path();
@@ -397,6 +407,7 @@ fn main() {
     if !single_instance() {
         return;
     }
+    installer::refresh_version();
     let hidden = args.iter().any(|a| a == "--minimized");
     Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
