@@ -280,12 +280,14 @@ fn backup_once() -> Result<()> {
 }
 
 /// Adds Luma clips to Medal's library (skipping ones already there).
-/// Returns how many were added.
-pub fn add_clips(clips: &[Clip]) -> Result<usize> {
+/// Returns how many were added, and the files now in the library (added or
+/// already there).
+pub fn add_clips(clips: &[Clip]) -> Result<(usize, Vec<PathBuf>)> {
     let mine: Vec<&Clip> = clips.iter().filter(|c| c.source != "medal" && c.path.exists()).collect();
     if mine.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
+    let mut present = Vec::new();
     backup_once()?;
     let mut c = open(false)?;
     let tx = c.transaction()?;
@@ -295,6 +297,7 @@ pub fn add_clips(clips: &[Clip]) -> Result<usize> {
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![p], |r| r.get(0))?;
         let info = if clip.screenshot { None } else { crate::media::info(&clip.path).ok() };
         let codec = info.as_ref().map(|i| medal_codec(&i.codec)).unwrap_or("h264");
+        present.push(clip.path.clone());
         if exists {
             // Rows from older Luma versions said every clip was H.264, so Medal
             // tried to play AV1/HEVC clips as H.264 and couldn't: correct them.
@@ -337,7 +340,7 @@ pub fn add_clips(clips: &[Clip]) -> Result<usize> {
         added += 1;
     }
     tx.commit()?;
-    Ok(added)
+    Ok((added, present))
 }
 
 /// Medal's name for a video codec (ffprobe's): "h264", "hevc" or "av1".
@@ -509,6 +512,26 @@ pub fn prune_missing() -> Result<usize> {
     Ok(n)
 }
 
+/// Of these files, the ones with no row in Medal's library any more (deleted
+/// in Medal).
+pub fn not_in_library(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let c = open(true)?;
+    let mut out = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        let there: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![s], |r| r.get(0))?;
+        if !there {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The file name of Medal's library ("medal-<user>.db"): which Medal
+/// account's library Luma is looking at.
+pub fn db_name() -> Option<String> {
+    db_path().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
 
 /// The files of the clips Luma added to Medal's library.
 pub fn luma_clip_paths() -> Result<Vec<PathBuf>> {

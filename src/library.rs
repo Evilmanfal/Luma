@@ -43,6 +43,10 @@ pub struct Clip {
     pub trim: Option<(f64, f64)>,
     /// Sections cut out in the editor; playback skips them.
     pub cuts: Vec<(f64, f64)>,
+    /// The Medal library (its file name, "medal-<user>.db") this clip was
+    /// added to. Its row leaving that library later means it was deleted in
+    /// Medal, and Luma deletes it too.
+    pub in_medal: Option<String>,
 }
 
 impl Clip {
@@ -155,6 +159,19 @@ impl Library {
             self.save();
         }
         ok
+    }
+
+    /// Clips deleted in the Medal app: sends their files to the Recycle Bin
+    /// too. A file that's already gone is left to the folder rescan.
+    /// Returns how many were deleted.
+    pub fn deleted_in_medal(&mut self, gone: &[PathBuf]) -> usize {
+        let mut n = 0;
+        for p in gone {
+            if self.clips.iter().any(|c| &c.path == p && c.in_medal.is_some()) && p.exists() && self.delete(p) {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// The files deleted since the last call.

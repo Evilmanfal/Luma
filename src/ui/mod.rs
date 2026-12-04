@@ -810,11 +810,12 @@ impl AppView {
                 }
             });
         }
-        if self.settings.storage.show_medal_clips {
+        if self.settings.storage.show_medal_clips || self.settings.storage.add_to_medal {
             let stamp = crate::medal_local::db_stamp();
             if stamp.is_some() && stamp != self.medal_db_seen {
                 self.medal_db_seen = stamp;
                 self.sync_medal_clips(cx);
+                self.check_medal_deletes(cx);
             }
         }
     }
@@ -849,7 +850,10 @@ impl AppView {
         if !self.settings.storage.add_to_medal || !crate::medal_local::installed() {
             return;
         }
-        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal").cloned().collect();
+        // Clips already added to this Medal library aren't added again: one
+        // that left it was deleted in Medal (see `check_medal_deletes`).
+        let db = crate::medal_local::db_name();
+        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal" && (db.is_none() || c.in_medal != db)).cloned().collect();
         spawn_job(
             cx,
             move || {
@@ -862,15 +866,68 @@ impl AppView {
                 }
                 crate::medal_local::add_clips(&clips)
             },
-            |this, r, cx| match r {
-                Ok(0) => {}
-                Ok(n) => {
-                    crate::paths::log(format!("added {n} clip(s) to Medal's library"));
-                    this.notify(format!("Added {n} clip{} to Medal's library", if n == 1 { "" } else { "s" }), true, cx);
+            move |this, r, cx| match r {
+                Ok((n, present)) => {
+                    let mut marked = false;
+                    for c in this.library.clips.iter_mut().filter(|c| present.contains(&c.path)) {
+                        c.in_medal = db.clone();
+                        marked = true;
+                    }
+                    if marked {
+                        this.library.save();
+                    }
+                    if n > 0 {
+                        crate::paths::log(format!("added {n} clip(s) to Medal's library"));
+                        this.notify(format!("Added {n} clip{} to Medal's library", if n == 1 { "" } else { "s" }), true, cx);
+                    }
                 }
                 Err(e) => crate::paths::log(format!("adding clips to Medal: {e:#}")),
             },
         );
+    }
+
+    /// Clips deleted in the Medal app: Luma's clips whose row left Medal's
+    /// library. Their files go to the Recycle Bin, as a delete in Luma does.
+    pub fn check_medal_deletes(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.add_to_medal {
+            return;
+        }
+        let Some(db) = crate::medal_local::db_name() else { return };
+        let mine: Vec<PathBuf> = self.library.clips.iter().filter(|c| c.source != "medal" && c.in_medal.as_deref() == Some(db.as_str()) && c.path.exists()).map(|c| c.path.clone()).collect();
+        if mine.is_empty() {
+            return;
+        }
+        spawn_job(cx, move || crate::medal_local::not_in_library(&mine).map(|gone| (gone, mine.len())), |this, r, cx| {
+            let (gone, checked) = match r {
+                Ok(v) => v,
+                Err(e) => return crate::paths::log(format!("checking Medal's library for deleted clips: {e:#}")),
+            };
+            if gone.is_empty() {
+                return;
+            }
+            // Every one gone at once is Medal's library being reset, not the
+            // user deleting them all: add them again instead.
+            if checked >= 3 && gone.len() == checked {
+                crate::paths::log(format!("all {checked} of Luma's clips left Medal's library at once: adding them again instead of deleting"));
+                for c in this.library.clips.iter_mut().filter(|c| gone.contains(&c.path)) {
+                    c.in_medal = None;
+                }
+                this.library.save();
+                this.push_to_medal(cx);
+                return;
+            }
+            let n = this.library.deleted_in_medal(&gone);
+            // Their rows are already gone: this only tidies up after them.
+            this.forget_deleted_in_medal(cx);
+            if n > 0 {
+                crate::paths::log(format!("deleted {n} clip(s) that were deleted in Medal"));
+                this.picked.retain(|p| p.exists());
+                if this.popout.as_ref().map(|p| !p.exists()).unwrap_or(false) {
+                    this.popout = None;
+                }
+                this.notify(format!("Deleted in Medal: moved {n} clip{} to the Recycle Bin", if n == 1 { "" } else { "s" }), true, cx);
+            }
+        });
     }
 
     /// Takes clips just deleted in Luma out of the Medal app's library too.

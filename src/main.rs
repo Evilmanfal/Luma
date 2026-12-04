@@ -324,11 +324,11 @@ fn main() {
         println!("clips folder: {} ({} clips in the library)", settings::load().clips_dir(), lib.clips.len());
         println!("luma clips: {}", mine.len());
         match medal_local::add_clips(&mine) {
-            Ok(n) => println!("added to medal: {n}"),
+            Ok((n, _)) => println!("added to medal: {n}"),
             Err(e) => println!("add failed: {e:#}"),
         }
         match medal_local::add_clips(&mine) {
-            Ok(n) => println!("added again (should be 0): {n}"),
+            Ok((n, _)) => println!("added again (should be 0): {n}"),
             Err(e) => println!("add again failed: {e:#}"),
         }
         println!("luma clips in medal: {}", medal_local::luma_clip_count());

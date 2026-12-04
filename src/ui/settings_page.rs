@@ -2383,7 +2383,14 @@ fn medal_app_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
                 this.settings.storage.add_to_medal = false;
                 this.save_settings(cx);
                 super::spawn_job(cx, crate::medal_local::remove_luma_clips, |this, r, cx| match r {
-                    Ok(n) => this.notify(format!("Removed {n} Luma clip(s) from Medal's library (the files are kept)"), true, cx),
+                    Ok(n) => {
+                        // Not deleted in Medal: they may be added again later.
+                        for c in this.library.clips.iter_mut() {
+                            c.in_medal = None;
+                        }
+                        this.library.save();
+                        this.notify(format!("Removed {n} Luma clip(s) from Medal's library (the files are kept)"), true, cx)
+                    }
                     Err(e) => this.notify(format!("Couldn't change Medal's library: {e:#}"), false, cx),
                 });
             }))),
