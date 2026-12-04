@@ -27,13 +27,6 @@ pub enum EventSource {
     ValorantBanner,
 }
 
-impl EventSource {
-    /// Reads frames Luma captures (follows the "Read kills from the screen" switch).
-    pub fn reads_screen(self) -> bool {
-        matches!(self, EventSource::Screen | EventSource::ValorantBanner)
-    }
-}
-
 pub const GAMES: &[KnownGame] = &[
     KnownGame { name: "VALORANT", exes: &["valorant-win64-shipping.exe"], anti_cheat: true, events: EventSource::ValorantBanner },
     KnownGame { name: "League of Legends", exes: &["league of legends.exe"], anti_cheat: true, events: EventSource::LolLive },

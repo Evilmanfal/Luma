@@ -1805,7 +1805,7 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("ac-multi", "Only multi-kills", "Skip single kills", ac.multi_kills_only, cx, |t| t.settings.autoclip.multi_kills_only = !t.settings.autoclip.multi_kills_only))
                 .child(switch("ac-assists", "Assists", "League of Legends", ac.assists, cx, |t| t.settings.autoclip.assists = !t.settings.autoclip.assists))
                 .child(switch("ac-deaths", "Deaths", "", ac.deaths, cx, |t| t.settings.autoclip.deaths = !t.settings.autoclip.deaths))
-                .child(switch("ac-rounds", "Round wins", "Counter-Strike 2", ac.round_wins, cx, |t| t.settings.autoclip.round_wins = !t.settings.autoclip.round_wins))
+                .child(switch("ac-rounds", "Round wins", "Counter-Strike 2, Valorant", ac.round_wins, cx, |t| t.settings.autoclip.round_wins = !t.settings.autoclip.round_wins))
                 .child(switch("ac-obj", "Objectives", "Dragons, Barons, turrets, inhibitors", ac.objectives, cx, |t| t.settings.autoclip.objectives = !t.settings.autoclip.objectives))
                 .child(switch("ac-title", "Title clips from events", "Name auto-clips after what happened, like \"Triple kill\"", ac.title_from_events, cx, |t| {
                     t.settings.autoclip.title_from_events = !t.settings.autoclip.title_from_events
@@ -1819,7 +1819,7 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     t.settings.autoclip.screen_detection = !t.settings.autoclip.screen_detection
                 }))
                 .child(note(format!(
-                    "Valorant works out of the box: Luma spots the kill banner with any skin. For the other games, teach it once: in a match, press {} right when a kill notice is on screen; 3–5 examples work well. {}",
+                    "Valorant works out of the box: Luma spots the kill banner with any skin, and saves each round's kills as one clip when the round ends. For the other games, teach it once: in a match, press {} right when a kill notice is on screen; 3–5 examples work well. {}",
                     this.settings.hotkeys.teach.label(),
                     match &game {
                         Some(_) if builtin => String::new(),

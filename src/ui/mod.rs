@@ -1013,6 +1013,17 @@ impl AppView {
         if g.clip_seconds > 0 { g.clip_seconds } else { self.settings.recording.clip_seconds }
     }
 
+    /// Seconds the replay buffer holds: enough for a clip and for an
+    /// auto-clip's "seconds before". Games that clip a whole round of kills
+    /// (Valorant) need room for the round.
+    fn replay_secs(&self) -> u32 {
+        let a = &self.settings.autoclip;
+        let keep = self.clip_len().max(a.before_secs + a.after_secs + 10);
+        let rounds = a.enabled
+            && self.game.as_ref().map(|g| g.events == games::EventSource::ValorantBanner && self.settings.game(&g.name).autoclip).unwrap_or(false);
+        if rounds { keep.max(crate::events::ROUND_BUFFER_SECS) } else { keep }
+    }
+
     fn play(&self, a: Alert) {
         sounds::play(a, &self.settings.sounds);
     }
@@ -1105,9 +1116,7 @@ impl AppView {
                 // paused earlier with the hotkey.
                 self.paused = false;
                 let stop = Arc::new(AtomicBool::new(false));
-                if self.settings.autoclip.screen_detection || !g.events.reads_screen() {
-                    crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
-                }
+                crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone(), self.settings.autoclip.screen_detection);
                 self.event_stop = Some(stop);
                 self.maybe_inject(g);
             } else if self.game.is_some() && self.settings.app.auto_focus {
@@ -1169,9 +1178,7 @@ impl AppView {
         };
         if let (true, Some(source)) = (want, source) {
             let was = self.recorder.is_recording();
-            // Enough for a clip and for an auto-clip's "seconds before".
-            let a = &self.settings.autoclip;
-            let keep = self.clip_len().max(a.before_secs + a.after_secs + 10);
+            let keep = self.replay_secs();
             let game_name = if game_allowed { self.game_name() } else { String::new() };
             self.recorder.start(&StartConfig {
                 rec: r.clone(),
@@ -1191,7 +1198,7 @@ impl AppView {
             self.recorder.stop();
         }
 
-        if let Some(plan) = self.autoclip.poll(&self.settings.autoclip) {
+        if let Some(plan) = self.autoclip.poll(&self.settings.autoclip, self.replay_secs()) {
             let label = plan.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ");
             if self.settings.game(&plan.game).autoclip {
                 let title = if self.settings.autoclip.title_from_events { plan.events.last().map(|e| e.1.clone()).unwrap_or_default() } else { String::new() };
@@ -1200,7 +1207,7 @@ impl AppView {
                     ClipRequest {
                         game: plan.game,
                         before: plan.before,
-                        after: 0,
+                        after: plan.after,
                         trigger: plan.trigger,
                         events: plan.events,
                         name_pattern: self.settings.storage.file_name.clone(),

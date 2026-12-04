@@ -167,6 +167,14 @@ impl Ring {
         ring
     }
 
+    /// Changes how much is kept without dropping what's there (a longer
+    /// buffer fills up from now on; a shorter one trims on the next packet).
+    pub fn resize(&mut self, keep_secs: u32, video_bitrate: u32) {
+        let fresh = Ring::new(keep_secs, video_bitrate);
+        self.keep = fresh.keep;
+        self.video.max_bytes = fresh.video.max_bytes;
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.video.bytes() + self.system.bytes() + self.mic.bytes()
     }

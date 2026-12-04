@@ -1,9 +1,12 @@
 //! Auto-clipping: game events (kills, deaths, aces, round wins,
 //! objectives) from each game's own API or from reading the screen, turned
-//! into clips. Events close together become one clip.
+//! into clips. Events close together become one clip. In round-based games
+//! that report rounds (Valorant), a round's kills become one clip, saved
+//! when the round ends.
 
 pub mod gsi;
 pub mod lol;
+pub mod riot;
 pub mod valorant;
 pub mod vision;
 
@@ -20,6 +23,10 @@ pub enum EventKind {
     Assist,
     RoundWin,
     Objective(String),
+    /// A round just ended (rounds reported by the game).
+    RoundEnd { won: bool },
+    /// The game started (true) or stopped (false) reporting rounds.
+    RoundTracking(bool),
 }
 
 impl EventKind {
@@ -36,6 +43,8 @@ impl EventKind {
             EventKind::Assist => "Assist".into(),
             EventKind::RoundWin => "Round win".into(),
             EventKind::Objective(o) => o.clone(),
+            EventKind::RoundEnd { .. } => "Round end".into(),
+            EventKind::RoundTracking(_) => String::new(),
         }
     }
 
@@ -46,7 +55,7 @@ impl EventKind {
             EventKind::Ace => "ace",
             EventKind::Death => "death",
             EventKind::Assist => "assist",
-            EventKind::RoundWin => "round",
+            EventKind::RoundWin | EventKind::RoundEnd { .. } | EventKind::RoundTracking(_) => "round",
             EventKind::Objective(_) => "objective",
         }
     }
@@ -59,10 +68,23 @@ pub struct GameEvent {
     pub game: String,
 }
 
+/// Seconds kept after a round ends (the round's result on screen).
+pub const ROUND_END_AFTER: u32 = 3;
+
+/// Replay buffer length for games that clip whole rounds: from a round's
+/// first kill (minus "seconds before") to its end. About 375 MB of memory at
+/// the "high" preset's 25 Mbps.
+pub const ROUND_BUFFER_SECS: u32 = 120;
+
 /// Groups events and decides when a clip should be saved.
 pub struct AutoClipper {
     pending: Option<Pending>,
     kills_in_group: u32,
+    /// The game reports rounds: a group waits for its round to end.
+    rounds: bool,
+    kills_in_round: u32,
+    /// The round ended: save the pending group now.
+    round_over: bool,
 }
 
 struct Pending {
@@ -76,13 +98,15 @@ pub struct ClipPlan {
     pub game: String,
     /// Seconds before "now" the clip should start.
     pub before: u32,
+    /// Seconds after "now" to keep recording.
+    pub after: u32,
     pub trigger: String,
     pub events: Vec<(f64, String)>,
 }
 
 impl AutoClipper {
     pub fn new() -> Self {
-        AutoClipper { pending: None, kills_in_group: 0 }
+        AutoClipper { pending: None, kills_in_group: 0, rounds: false, kills_in_round: 0, round_over: false }
     }
 
     pub fn wanted(cfg: &AutoClip, kind: &EventKind) -> bool {
@@ -93,10 +117,43 @@ impl AutoClipper {
             EventKind::Assist => cfg.assists,
             EventKind::RoundWin => cfg.round_wins,
             EventKind::Objective(_) => cfg.objectives,
+            EventKind::RoundEnd { .. } | EventKind::RoundTracking(_) => false,
         }
     }
 
-    pub fn push(&mut self, cfg: &AutoClip, ev: GameEvent) {
+    pub fn push(&mut self, cfg: &AutoClip, mut ev: GameEvent) {
+        match ev.kind {
+            EventKind::RoundTracking(on) => {
+                self.rounds = on;
+                self.kills_in_round = 0;
+                // Rounds stopped (match over, game closed): a waiting group
+                // is saved now instead of being forgotten.
+                if !on && self.pending.is_some() {
+                    self.round_over = true;
+                }
+                return;
+            }
+            EventKind::RoundEnd { won } => {
+                self.kills_in_round = 0;
+                if won && cfg.enabled && Self::wanted(cfg, &EventKind::RoundWin) {
+                    self.add(GameEvent { kind: EventKind::RoundWin, ..ev });
+                }
+                if self.pending.is_some() {
+                    self.round_over = true;
+                }
+                return;
+            }
+            EventKind::Kill if self.rounds => {
+                // Count the round's kills: the 2nd is a double kill, the 5th an ace.
+                self.kills_in_round += 1;
+                ev.kind = match self.kills_in_round {
+                    1 => EventKind::Kill,
+                    n if n >= 5 => EventKind::Ace,
+                    n => EventKind::MultiKill(n),
+                };
+            }
+            _ => {}
+        }
         if !cfg.enabled {
             return;
         }
@@ -104,9 +161,13 @@ impl AutoClipper {
         if !counts {
             return;
         }
-        if matches!(ev.kind, EventKind::Kill | EventKind::MultiKill(_)) {
+        if matches!(ev.kind, EventKind::Kill | EventKind::MultiKill(_)) || (self.rounds && ev.kind == EventKind::Ace) {
             self.kills_in_group += 1;
         }
+        self.add(ev);
+    }
+
+    fn add(&mut self, ev: GameEvent) {
         match &mut self.pending {
             Some(p) => {
                 p.last = ev.at;
@@ -116,20 +177,35 @@ impl AutoClipper {
         }
     }
 
-    /// Call often. Returns a plan once `after_secs` passed since the last event.
-    pub fn poll(&mut self, cfg: &AutoClip) -> Option<ClipPlan> {
+    /// Call often. Returns a plan once the group is complete: its round
+    /// ended, or (without rounds) `after_secs` passed since the last event.
+    /// `buffer_secs` is how much the replay buffer holds: a group that would
+    /// outgrow it is saved before its first moment falls out.
+    pub fn poll(&mut self, cfg: &AutoClip, buffer_secs: u32) -> Option<ClipPlan> {
         let p = self.pending.as_ref()?;
         let now = Instant::now();
-        // Keep a group from growing past 90 s.
-        let too_long = now.duration_since(p.first).as_secs() > 90;
-        if now.duration_since(p.last).as_secs() < cfg.after_secs as u64 && !too_long {
-            return None;
-        }
+        let age = now.duration_since(p.first).as_secs() + cfg.before_secs as u64;
+        let after = if std::mem::take(&mut self.round_over) {
+            ROUND_END_AFTER
+        } else if self.rounds {
+            // Waiting for the round to end, unless the buffer is about to lose the start.
+            if age + 5 < buffer_secs as u64 {
+                return None;
+            }
+            0
+        } else {
+            // Keep a group from growing past 90 s.
+            let too_long = now.duration_since(p.first).as_secs() > 90;
+            if now.duration_since(p.last).as_secs() < cfg.after_secs as u64 && !too_long {
+                return None;
+            }
+            0
+        };
         let p = self.pending.take()?;
         let kills = std::mem::take(&mut self.kills_in_group);
         // "Multi-kills only": a group of plain kills needs at least two.
-        let only_single_kills = p.events.iter().all(|e| e.kind == EventKind::Kill);
-        if cfg.multi_kills_only && only_single_kills && kills < 2 {
+        let only_single_kills = p.events.iter().all(|e| matches!(e.kind, EventKind::Kill | EventKind::RoundWin));
+        if cfg.multi_kills_only && only_single_kills && kills < 2 && p.events.iter().any(|e| e.kind == EventKind::Kill) {
             return None;
         }
         let clip_start = p.first - std::time::Duration::from_secs(cfg.before_secs as u64);
@@ -151,12 +227,13 @@ impl AutoClipper {
             best.trigger().to_string()
         };
         let events = p.events.iter().map(|e| (e.at.saturating_duration_since(clip_start).as_secs_f64(), e.kind.label())).collect();
-        Some(ClipPlan { game: p.events[0].game.clone(), before, trigger, events })
+        Some(ClipPlan { game: p.events[0].game.clone(), before, after, trigger, events })
     }
 }
 
-/// Starts the right event source for a game. Events arrive on `tx`.
-pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<GameEvent>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, shared: std::sync::Arc<crate::capture::video::VideoShared>) {
+/// Starts the right event sources for a game. Events arrive on `tx`.
+/// `screen`: sources that read the screen may run.
+pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<GameEvent>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, shared: std::sync::Arc<crate::capture::video::VideoShared>, screen: bool) {
     use crate::games::EventSource;
     let name = game.name.clone();
     match game.events {
@@ -167,13 +244,18 @@ pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<Gam
             gsi::ensure_configs();
             gsi::listen(tx, stop, name);
         }
-        EventSource::Screen => {
+        EventSource::Screen if screen => {
             std::thread::spawn(move || vision::run(name, tx, stop, shared));
         }
         EventSource::ValorantBanner => {
-            std::thread::spawn(move || valorant::run(name, tx, stop, shared));
+            // Kills from the banner on screen, rounds from the Riot Client.
+            if screen {
+                let (name, tx, stop) = (name.clone(), tx.clone(), stop.clone());
+                std::thread::spawn(move || valorant::run(name, tx, stop, shared));
+            }
+            std::thread::spawn(move || riot::run(name, tx, stop));
         }
-        EventSource::None => {}
+        EventSource::Screen | EventSource::None => {}
     }
 }
 
@@ -197,9 +279,86 @@ mod tests {
         let t = Instant::now() - Duration::from_secs(10);
         a.push(&cfg, GameEvent { kind: EventKind::Kill, at: t, game: "X".into() });
         a.push(&cfg, GameEvent { kind: EventKind::Kill, at: t + Duration::from_secs(3), game: "X".into() });
-        let plan = a.poll(&cfg).unwrap();
+        let plan = a.poll(&cfg, 60).unwrap();
         assert_eq!(plan.trigger, "multikill");
         assert_eq!(plan.events.len(), 2);
         assert!(plan.before >= 24 && plan.before <= 26, "{}", plan.before);
+    }
+
+    fn ev(kind: EventKind, secs_ago: u64) -> GameEvent {
+        GameEvent { kind, at: Instant::now() - Duration::from_secs(secs_ago), game: "VALORANT".into() }
+    }
+
+    #[test]
+    fn round_kills_wait_for_round_end() {
+        let cfg = AutoClip { after_secs: 0, ..Default::default() };
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 60));
+        a.push(&cfg, ev(EventKind::Kill, 40));
+        a.push(&cfg, ev(EventKind::Kill, 20));
+        // Long after the kills, still no clip: the round isn't over.
+        assert!(a.poll(&cfg, 120).is_none());
+        a.push(&cfg, ev(EventKind::Kill, 5));
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        let plan = a.poll(&cfg, 120).unwrap();
+        let labels: Vec<&str> = plan.events.iter().map(|e| e.1.as_str()).collect();
+        assert_eq!(labels, ["Kill", "Double kill", "Triple kill"]);
+        assert_eq!(plan.trigger, "multikill");
+        assert_eq!(plan.after, ROUND_END_AFTER);
+        // From 15 s before the first kill.
+        assert!(plan.before >= 54 && plan.before <= 56, "{}", plan.before);
+        // The next round counts from one again.
+        a.push(&cfg, ev(EventKind::Kill, 0));
+        a.push(&cfg, ev(EventKind::RoundEnd { won: false }, 0));
+        assert_eq!(a.poll(&cfg, 120).unwrap().events[0].1, "Kill");
+    }
+
+    #[test]
+    fn fifth_kill_in_a_round_is_an_ace() {
+        let cfg = AutoClip::default();
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 30));
+        for s in [25, 20, 15, 10, 5] {
+            a.push(&cfg, ev(EventKind::Kill, s));
+        }
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        let plan = a.poll(&cfg, 120).unwrap();
+        assert_eq!(plan.trigger, "ace");
+        assert_eq!(plan.events.last().unwrap().1, "Ace");
+    }
+
+    #[test]
+    fn long_round_saves_before_buffer_runs_out() {
+        let cfg = AutoClip::default();
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 120));
+        a.push(&cfg, ev(EventKind::Kill, 100));
+        // 100 s ago + 15 s before = 115 s, the buffer holds 120: save now.
+        let plan = a.poll(&cfg, 120).unwrap();
+        assert_eq!(plan.after, 0);
+        assert!(a.poll(&cfg, 120).is_none());
+    }
+
+    #[test]
+    fn match_end_saves_a_waiting_round() {
+        let cfg = AutoClip::default();
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 30));
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        assert!(a.poll(&cfg, 120).is_none());
+        a.push(&cfg, ev(EventKind::RoundTracking(false), 0));
+        assert!(a.poll(&cfg, 120).is_some());
+    }
+
+    #[test]
+    fn round_win_alone_is_a_clip_when_wanted() {
+        let mut a = AutoClipper::new();
+        let off = AutoClip::default();
+        a.push(&off, ev(EventKind::RoundTracking(true), 30));
+        a.push(&off, ev(EventKind::RoundEnd { won: true }, 0));
+        assert!(a.poll(&off, 120).is_none());
+        let on = AutoClip { round_wins: true, ..Default::default() };
+        a.push(&on, ev(EventKind::RoundEnd { won: true }, 0));
+        assert_eq!(a.poll(&on, 120).unwrap().events[0].1, "Round win");
     }
 }

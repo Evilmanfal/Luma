@@ -203,6 +203,9 @@ impl Recorder {
             let same_settings = self.started_with.lock().as_ref() == Some(&wanted);
             if same_source && same_settings {
                 self.state.lock().game = cfg.game.clone();
+                // A game that needs a longer buffer (Valorant rounds) can start
+                // while recording already runs: grow it in place.
+                self.ring.lock().resize(cfg.keep_secs.max(5), cfg.rec.bitrate_mbps.clamp(2, 150) * 1_000_000);
                 return;
             }
             self.stop();
