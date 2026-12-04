@@ -788,6 +788,56 @@ unsafe fn give_back(out: Output) {
     }
 }
 
+/// How often a play checks whether Windows' sound output was switched.
+const WATCH_EVERY: Duration = Duration::from_millis(300);
+
+/// Notices, during a play, when Windows' default output is switched (or the
+/// device in use goes away), so the sound moves over right away instead of
+/// staying on the old device until the next Play.
+struct DeviceWatch {
+    enumr: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    next: Instant,
+}
+
+impl DeviceWatch {
+    unsafe fn new() -> Self {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+        DeviceWatch { enumr: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok(), next: Instant::now() + WATCH_EVERY }
+    }
+
+    /// The device to play on now, if it isn't `out`'s any more. `lost`: `out`
+    /// stopped working, so reopen even the same device (and check right away).
+    unsafe fn moved(&mut self, out: &Output, lost: bool) -> Option<(windows::Win32::Media::Audio::IMMDevice, String)> {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        if !lost && Instant::now() < self.next {
+            return None;
+        }
+        self.next = Instant::now() + WATCH_EVERY;
+        let dev = self.enumr.as_ref()?.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = dev.GetId().ok()?;
+        let s = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
+        (lost || s != out.device).then_some((dev, s))
+    }
+}
+
+/// Moves a play to another device: the old one stops, the new one starts.
+unsafe fn switch_output(out: &mut Output, dev: &windows::Win32::Media::Audio::IMMDevice, id: String) -> bool {
+    match open_output(dev, id) {
+        Ok(o) => {
+            let _ = out.client.Stop();
+            *out = o;
+            out.client.Start().is_ok()
+        }
+        Err(e) => {
+            crate::paths::log(format!("player: couldn't open the new sound output: {e:#}"));
+            false
+        }
+    }
+}
+
 /// Opens the speakers in the background (when Luma starts, and again when the
 /// default device changes), so the first Play has sound at once.
 pub fn warm_output() {
@@ -828,23 +878,40 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
         return Ok(());
     }
     unsafe {
-        let out = take_output()?;
-        let (client, render, size) = (&out.client, &out.render, out.size);
+        let mut out = take_output()?;
+        let mut watch = DeviceWatch::new();
         // Start where the picture is now, not where it was when Play was pressed.
         let mut pos = ((from + started.elapsed().as_secs_f64() * speed) * 48_000.0) as usize;
         let len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
         let mut first_sound = false;
         // Faster or slower than normal: stretched, keeping its pitch.
         let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, pos as f64));
-        client.Start()?;
+        out.client.Start()?;
         while !stop.load(Ordering::Relaxed) && stretch.as_ref().map(|st| (st.pos as usize) < len).unwrap_or(pos < len) {
-            let pad = client.GetCurrentPadding()?;
-            let free = size - pad;
+            let pad = out.client.GetCurrentPadding();
+            // Windows' output was switched (or this one went away): carry on
+            // there, from where the picture is.
+            if let Some((dev, id)) = watch.moved(&out, pad.is_err()) {
+                if switch_output(&mut out, &dev, id) {
+                    pos = ((from + started.elapsed().as_secs_f64() * speed) * 48_000.0) as usize;
+                    if speed != 1.0 {
+                        stretch = Some(Stretch::new(speed, pos as f64));
+                    }
+                    continue;
+                }
+            }
+            let Ok(pad) = pad else {
+                // No device to play on yet.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let free = out.size - pad;
             if free < 480 {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let data = render.GetBuffer(free)? as *mut f32;
+            let Ok(data) = out.render.GetBuffer(free) else { continue };
+            let data = data as *mut f32;
             let v = vol.lock().clone();
             // Every track mixed with its volume, at one sample.
             let mix = |p: usize| {
@@ -872,7 +939,7 @@ fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol: Arc<Mutex
                     }
                 }
             }
-            render.ReleaseBuffer(free, 0)?;
+            let _ = out.render.ReleaseBuffer(free, 0);
             pos += free as usize;
         }
         give_back(out);
@@ -1003,8 +1070,8 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
     // counted from the front of the queue).
     let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, 0.0));
     unsafe {
-        let out = take_output()?;
-        let (client, render, size) = (&out.client, &out.render, out.size);
+        let mut out = take_output()?;
+        let mut watch = DeviceWatch::new();
         // Frames waiting to be played (each track's left and right side by
         // side, `w` numbers a frame), and the time of the first one.
         let mut queue: VecDeque<f32> = VecDeque::new();
@@ -1012,8 +1079,20 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
         let mut head = 0.0f64;
         let mut ended = false;
         let mut first_sound = false;
-        client.Start()?;
+        out.client.Start()?;
         while !stop.load(Ordering::Relaxed) {
+            // Windows' output was switched (or this one went away): carry on
+            // there (sound behind the picture is dropped below).
+            let pad = out.client.GetCurrentPadding();
+            if let Some((dev, id)) = watch.moved(&out, pad.is_err()) {
+                if switch_output(&mut out, &dev, id) {
+                    continue;
+                }
+            }
+            if pad.is_err() {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             // Take whatever has arrived.
             loop {
                 match rx.try_recv() {
@@ -1051,12 +1130,14 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
             if ended && queue.is_empty() {
                 break;
             }
-            let free = size - client.GetCurrentPadding()?;
+            let Ok(pad) = out.client.GetCurrentPadding() else { continue };
+            let free = out.size - pad;
             if free < 480 {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let data = render.GetBuffer(free)? as *mut f32;
+            let Ok(data) = out.render.GetBuffer(free) else { continue };
+            let data = data as *mut f32;
             // Frame `i` of the queue, every track mixed at its volume.
             let mix = |q: &VecDeque<f32>, i: usize| -> [f32; 2] {
                 let (mut l, mut r) = (0.0f32, 0.0f32);
@@ -1096,7 +1177,7 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
                     }
                 }
             }
-            render.ReleaseBuffer(free, 0)?;
+            let _ = out.render.ReleaseBuffer(free, 0);
         }
         give_back(out);
     }
