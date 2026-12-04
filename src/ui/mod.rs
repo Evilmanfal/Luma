@@ -1105,7 +1105,7 @@ impl AppView {
                 // paused earlier with the hotkey.
                 self.paused = false;
                 let stop = Arc::new(AtomicBool::new(false));
-                if self.settings.autoclip.screen_detection || g.events != games::EventSource::Screen {
+                if self.settings.autoclip.screen_detection || !g.events.reads_screen() {
                     crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
                 }
                 self.event_stop = Some(stop);

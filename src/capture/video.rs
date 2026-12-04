@@ -54,7 +54,7 @@ pub struct VideoShared {
     /// When set, the next captured frame is copied here as BGRA (for screenshots).
     pub want_screenshot: AtomicBool,
     pub screenshot: Mutex<Option<(u32, u32, Vec<u8>)>>,
-    /// Screen regions (x, y, w, h as fractions of the frame) the event detector wants, read 5 times a second.
+    /// Screen regions (x, y, w, h as fractions of the frame) the event detectors want, read 10 times a second.
     pub probe_regions: Mutex<Vec<(f32, f32, f32, f32)>>,
     pub probes: Mutex<Option<ProbeFrame>>,
     /// Keyboard & mouse overlay in the video: 0 = off, else 1 + corner
@@ -459,7 +459,7 @@ fn side_jobs(gpu: &Gpu, src: &ID3D11Texture2D, shared: &VideoShared, last_probe:
         let pixels = read_region(gpu, src, (0, 0, sw, sh))?;
         *shared.screenshot.lock() = Some((sw, sh, pixels));
     }
-    if last_probe.elapsed() >= Duration::from_millis(200) {
+    if last_probe.elapsed() >= Duration::from_millis(100) {
         let regions = shared.probe_regions.lock().clone();
         if !regions.is_empty() {
             *last_probe = Instant::now();

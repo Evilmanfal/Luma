@@ -4,6 +4,7 @@
 
 pub mod gsi;
 pub mod lol;
+pub mod valorant;
 pub mod vision;
 
 use std::time::Instant;
@@ -168,6 +169,9 @@ pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<Gam
         }
         EventSource::Screen => {
             std::thread::spawn(move || vision::run(name, tx, stop, shared));
+        }
+        EventSource::ValorantBanner => {
+            std::thread::spawn(move || valorant::run(name, tx, stop, shared));
         }
         EventSource::None => {}
     }

@@ -21,12 +21,21 @@ pub enum EventSource {
     Cs2Gsi,
     /// Dota 2 Game State Integration.
     DotaGsi,
-    /// Reading the screen (killfeed / banners).
+    /// Reading the screen with examples the player teaches (killfeed / banners).
     Screen,
+    /// Valorant's kill banner, found on screen with nothing to teach.
+    ValorantBanner,
+}
+
+impl EventSource {
+    /// Reads frames Luma captures (follows the "Read kills from the screen" switch).
+    pub fn reads_screen(self) -> bool {
+        matches!(self, EventSource::Screen | EventSource::ValorantBanner)
+    }
 }
 
 pub const GAMES: &[KnownGame] = &[
-    KnownGame { name: "VALORANT", exes: &["valorant-win64-shipping.exe"], anti_cheat: true, events: EventSource::Screen },
+    KnownGame { name: "VALORANT", exes: &["valorant-win64-shipping.exe"], anti_cheat: true, events: EventSource::ValorantBanner },
     KnownGame { name: "League of Legends", exes: &["league of legends.exe"], anti_cheat: true, events: EventSource::LolLive },
     KnownGame { name: "Counter-Strike 2", exes: &["cs2.exe"], anti_cheat: true, events: EventSource::Cs2Gsi },
     KnownGame { name: "Dota 2", exes: &["dota2.exe"], anti_cheat: false, events: EventSource::DotaGsi },

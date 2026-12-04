@@ -600,6 +600,7 @@ fn side_for(this: &AppView, sec: Section) -> Option<Div> {
                 }
             }
             let game = this.game.as_ref().map(|g| g.name.clone());
+            let builtin = this.game.as_ref().map(|g| g.events == crate::games::EventSource::ValorantBanner).unwrap_or(false);
             side_card(
                 "What gets clipped",
                 if ac.enabled { format!("{}s", ac.before_secs + ac.after_secs) } else { "Off".into() },
@@ -609,6 +610,7 @@ fn side_for(this: &AppView, sec: Section) -> Option<Div> {
                     ("Read from the screen".into(), on_off(ac.screen_detection)),
                     ("Voice clipping".into(), on_off(s.voice.enabled)),
                     (game.clone().unwrap_or_else(|| "Current game".into()), match &game {
+                        Some(_) if builtin => "Built in".into(),
                         Some(g) => format!("{} examples", crate::events::vision::template_count(g)),
                         None => "No game open".into(),
                     }),
@@ -1794,6 +1796,7 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let ac = this.settings.autoclip.clone();
     let game = this.game.as_ref().map(|g| g.name.clone());
     let taught = game.as_deref().map(crate::events::vision::template_count).unwrap_or(0);
+    let builtin = this.game.as_ref().map(|g| g.events == crate::games::EventSource::ValorantBanner).unwrap_or(false);
     page("")
         .child(
             group("")
@@ -1816,14 +1819,15 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     t.settings.autoclip.screen_detection = !t.settings.autoclip.screen_detection
                 }))
                 .child(note(format!(
-                    "Teach it once per game: in a match, press {} right when a kill notice is on screen; 3–5 examples work well. {}",
+                    "Valorant works out of the box: Luma spots the kill banner with any skin. For the other games, teach it once: in a match, press {} right when a kill notice is on screen; 3–5 examples work well. {}",
                     this.settings.hotkeys.teach.label(),
                     match &game {
+                        Some(_) if builtin => String::new(),
                         Some(g) => format!("{g}: {taught} example(s) learned."),
                         None => "Start a game to see its examples.".into(),
                     }
                 )))
-                .children(game.filter(|_| taught > 0).map(|g| {
+                .children(game.filter(|_| taught > 0 && !builtin).map(|g| {
                     div().pt(px(6.)).child(danger("clear-teach", format!("Forget {g} examples")).on_click(cx.listener(move |this, _, _, cx| {
                         crate::events::vision::clear_templates(&g);
                         this.notify("Examples cleared", true, cx);
