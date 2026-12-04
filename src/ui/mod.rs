@@ -754,6 +754,8 @@ impl AppView {
         // The keyboard & mouse overlay in recordings (picked up live by the video thread).
         self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
         let a = &self.settings.app;
+        PERF_MODE.store(a.performance_mode, std::sync::atomic::Ordering::Relaxed);
+        gpui::SMOOTH_SCROLL.store(a.smooth_scrolling && !a.performance_mode, std::sync::atomic::Ordering::Relaxed);
         crate::system::set_autostart(a.launch_automatically, a.start_minimized);
         if a.disable_game_mode {
             crate::system::set_game_mode(false);
@@ -932,7 +934,7 @@ impl AppView {
     /// audio devices only while one of them is on screen, and redraw about 20
     /// times a second meanwhile. Everything stops once they're closed.
     fn update_level_meters(&mut self, cx: &mut Context<Self>) {
-        let showing = self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio);
+        let showing = !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
         self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
         if showing && !self.level_tick {
             self.level_tick = true;
@@ -2151,7 +2153,7 @@ impl TabSlide {
 
     fn at(&self, now: Instant) -> ((f32, f32), bool) {
         let to = self.to.unwrap_or_default();
-        let Some(start) = self.start else { return (to, false) };
+        let Some(start) = self.start.filter(|_| !perf_mode()) else { return (to, false) };
         let t = now.duration_since(start).as_secs_f32() / Self::TIME;
         if t >= 1. {
             return (to, false);
@@ -2160,6 +2162,15 @@ impl TabSlide {
         let e = 1. - (1. - t).powi(3);
         ((self.from.0 + (to.0 - self.from.0) * e, self.from.1 + (to.1 - self.from.1) * e), true)
     }
+}
+
+/// Settings → App → Performance mode (kept here so any drawing code can check it).
+static PERF_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Performance mode is on: skip animations, smooth scrolling, clip autoplay
+/// and the live sound meters.
+pub fn perf_mode() -> bool {
+    PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub type Shared<T> = Arc<Mutex<T>>;

@@ -1575,7 +1575,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                             if this.clips_ui.dragging {
                                 return;
                             }
-                            if *hovered && video && this.settings.clips.autoplay_hover {
+                            if *hovered && video && this.settings.clips.autoplay_hover && !super::perf_mode() {
                                 hover_start(this, path.clone(), cx);
                             } else if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
                                 hover_stop(this, window);
@@ -2160,7 +2160,7 @@ const MONTH_PICK_ROOM: f32 = 32.;
 fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
     use gpui::{Animation, AnimationExt};
     let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
-    let time = std::time::Duration::from_millis(if visible { 280 } else { 200 });
+    let time = std::time::Duration::from_millis(if super::perf_mode() { 1 } else if visible { 280 } else { 200 });
     // When it last appeared or went away (nothing yet: it has never shown).
     let turn = {
         let mut seen = this.clips_ui.month_pick.borrow_mut();
@@ -2363,7 +2363,7 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
 /// the focused one and nothing is open over the page; it stops otherwise.
 fn hero_autoplay(this: &mut AppView, hero: Option<&Clip>, window: &mut Window, cx: &mut Context<AppView>) {
     let want = hero
-        .filter(|c| this.settings.clips.autoplay_big && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
+        .filter(|c| this.settings.clips.autoplay_big && !super::perf_mode() && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
         .map(|c| c.path.clone());
     if this.hero_preview.as_ref().map(|h| &h.path) == want.as_ref() {
         return;

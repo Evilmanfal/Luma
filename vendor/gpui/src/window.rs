@@ -109,6 +109,11 @@ pub(crate) fn wake_frames(for_how_long: Duration) {
 /// window's graphics memory, and opens a new one when it's shown again.
 pub static KEEP_RUNNING_WITHOUT_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// LUMA PATCH: when true, mouse wheel notches (line deltas) glide to their
+/// target over ~150 ms instead of jumping. Touchpads (pixel deltas) are
+/// already smooth and stay as they are. See `elements/div.rs`.
+pub static SMOOTH_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const FRAME_GRACE: Duration = Duration::from_millis(250);
 
 struct WindowInvalidatorInner {

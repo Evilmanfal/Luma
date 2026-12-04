@@ -234,6 +234,11 @@ pub fn glide_to(this: &mut AppView, to: f32, cx: &mut Context<AppView>) {
     let gen = this.scroll.glide_gen;
     let from = this.scroll.pos();
     this.scroll.auto = None;
+    if super::perf_mode() {
+        this.scroll.set_pos(to);
+        cx.notify();
+        return;
+    }
     cx.spawn(async move |this, cx| {
         const FRAMES: u32 = 16;
         for i in 1..=FRAMES {

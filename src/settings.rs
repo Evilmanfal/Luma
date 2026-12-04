@@ -485,6 +485,11 @@ pub struct App {
     pub notification_popups: bool,
     /// Download new versions of Luma from GitHub and install them on restart.
     pub auto_update: bool,
+    /// Mouse wheel scrolling glides instead of jumping a notch at a time.
+    pub smooth_scrolling: bool,
+    /// Lighter UI: no smooth scrolling, animations, clip autoplay or live
+    /// sound meters.
+    pub performance_mode: bool,
 }
 
 impl Default for App {
@@ -499,6 +504,8 @@ impl Default for App {
             streamer_mode: false,
             notification_popups: true,
             auto_update: true,
+            smooth_scrolling: true,
+            performance_mode: false,
         }
     }
 }

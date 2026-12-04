@@ -1388,6 +1388,26 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
         .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
         .child(
             group("Performance")
+                .child(switch(
+                    "perfmode",
+                    "Performance mode",
+                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves and live sound meters",
+                    a.performance_mode,
+                    cx,
+                    |t| t.settings.app.performance_mode = !t.settings.app.performance_mode,
+                ))
+                .child(switch(
+                    "smoothscroll",
+                    "Smooth scrolling",
+                    if a.performance_mode { "Off while Performance mode is on" } else { "The mouse wheel glides instead of jumping" },
+                    a.smooth_scrolling && !a.performance_mode,
+                    cx,
+                    |t| {
+                        if !t.settings.app.performance_mode {
+                            t.settings.app.smooth_scrolling = !t.settings.app.smooth_scrolling;
+                        }
+                    },
+                ))
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
                     t.settings.app.disable_game_mode = !t.settings.app.disable_game_mode;
                     if !t.settings.app.disable_game_mode {

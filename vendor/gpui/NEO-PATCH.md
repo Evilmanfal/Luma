@@ -44,3 +44,10 @@ sprite atlas and decoded pictures) and open a new one when it's shown again.
 picture drawn with `img(path)` decoded, and its texture in the window's
 atlas, forever; `free` drops both, so Luma can cap how many thumbnails stay
 in memory while the window is open.
+
+`src/window.rs` adds `SMOOTH_SCROLL`, and `src/elements/div.rs` (marked
+`LUMA PATCH`) uses it: while it's on, a mouse wheel notch (a line delta) is
+queued per scrolled element instead of applied at once, and
+`clamp_scroll_position` eases it in over the next frames (about 150 ms),
+asking for a frame until it's done. Pixel deltas (touchpads) are unchanged.
+Luma turns it off for Settings → App → Smooth scrolling / Performance mode.
