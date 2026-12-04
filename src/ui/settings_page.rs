@@ -2234,7 +2234,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode))
                 .child(switch(
                     "discord",
-                    "Show on Discord",
+                    "Discord Rich Presence",
                     "Your Discord status shows the game you're clipping, how long you've played and how many clips you saved",
                     a.discord_presence,
                     cx,
