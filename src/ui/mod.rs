@@ -298,6 +298,8 @@ pub fn spawn_job<T: Send + 'static>(
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let settings = settings::load();
+        // The overlay can show before the window first draws (Luma starting in the tray).
+        theme::set_theme(&settings.app.theme, false);
         let mut library = Library::load();
         library.rescan(std::path::Path::new(settings.clips_dir()));
         library.save();
