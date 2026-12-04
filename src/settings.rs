@@ -492,9 +492,18 @@ pub struct App {
     pub performance_mode: bool,
     /// Buttons, switches and menus move when they're used.
     pub animations: bool,
-    /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own).
+    /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own,
+    /// "custom" the one below).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
+    #[serde(default = "default_custom_theme")]
+    pub custom_theme: [u32; 15],
+}
+
+/// Luma's own colours, the custom theme's starting point.
+pub fn default_custom_theme() -> [u32; 15] {
+    [0x0a0a0b, 0x141416, 0x121214, 0x1a1a1d, 0x1d1d20, 0x242428, 0x2a2a2e, 0xf4f1ec, 0xcfcac3, 0x8d8a86, 0xff5a3c, 0xff7a60, 0xff5a5a, 0xf2c14e, 0x7cc4ff]
 }
 
 fn default_theme() -> String {
@@ -524,6 +533,7 @@ impl Default for App {
             performance_mode: false,
             animations: true,
             theme: default_theme(),
+            custom_theme: default_custom_theme(),
         }
     }
 }

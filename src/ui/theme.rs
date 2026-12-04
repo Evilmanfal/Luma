@@ -3,7 +3,7 @@
 //! soft 10 px corners and pill-shaped filters.
 
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Stateful};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // --- Themes ---
 //
@@ -47,8 +47,59 @@ pub const THEMES: [Theme; 9] = [
     Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x313244, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
 ];
 
-/// The picked theme (its place in THEMES).
+/// The picked theme (its place in THEMES, or CUSTOM).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+/// The saved key of the theme the user makes in Settings.
+pub const CUSTOM_KEY: &str = "custom";
+/// Its place, after the presets.
+const CUSTOM: usize = THEMES.len();
+
+/// Each colour role a theme sets: its label and hint in Settings, and Luma's
+/// own colour for it. The order is the order of a theme's colours everywhere.
+pub const ROLES: [(&str, &str, u32); 15] = [
+    ("Background", "Behind everything", BG),
+    ("Inputs", "Text boxes and quiet surfaces", SURFACE),
+    ("Cards", "Panels, menus and the popout", PANEL),
+    ("Hover and selected", "Rows under the mouse, the active tab", PANEL_2),
+    ("Dividers", "Lines between areas", LINE),
+    ("Borders", "Around inputs and cards", BORDER),
+    ("Strong borders", "Pills and menu edges", BORDER_2),
+    ("Text", "Titles and main text; also the picked option", TEXT),
+    ("Secondary text", "Details and inactive pills", SOFT),
+    ("Muted text", "Hints, counts and icons", MUTED),
+    ("Accent", "Buttons, switches, the clip ring and highlights", ACCENT),
+    ("Accent hover", "The accent under the mouse", ACCENT_HOVER),
+    ("Danger", "Delete and errors", RED),
+    ("Gold", "Favourites and bookmarks", GOLD),
+    ("Info", "Links and notes", BLUE),
+];
+
+/// The custom theme's colours (set from settings; read on any thread, the overlay's too).
+static CUSTOM_COLORS: [AtomicU32; 15] = [
+    AtomicU32::new(BG), AtomicU32::new(SURFACE), AtomicU32::new(PANEL), AtomicU32::new(PANEL_2), AtomicU32::new(LINE),
+    AtomicU32::new(BORDER), AtomicU32::new(BORDER_2), AtomicU32::new(TEXT), AtomicU32::new(SOFT), AtomicU32::new(MUTED),
+    AtomicU32::new(ACCENT), AtomicU32::new(ACCENT_HOVER), AtomicU32::new(RED), AtomicU32::new(GOLD), AtomicU32::new(BLUE),
+];
+
+/// Sets the custom theme's colours (in ROLES order).
+pub fn set_custom(colors: &[u32; 15]) {
+    for (slot, c) in CUSTOM_COLORS.iter().zip(colors) {
+        slot.store(*c, Ordering::Relaxed);
+    }
+}
+
+impl Theme {
+    /// Its colours, in ROLES order.
+    pub fn colors(&self) -> [u32; 15] {
+        [self.bg, self.surface, self.panel, self.panel_2, self.line, self.border, self.border_2, self.text, self.soft, self.muted, self.accent, self.accent_hover, self.red, self.gold, self.blue]
+    }
+}
+
+/// Luma's own look is picked (nothing is swapped).
+pub fn is_default() -> bool {
+    CURRENT.load(Ordering::Relaxed) == 0
+}
 
 /// How long the colours take to fade from one theme to the next.
 const FADE_TIME: f32 = 0.35;
@@ -65,7 +116,7 @@ thread_local! {
 /// Uses the theme saved as `key` (Luma's own if it isn't one of THEMES);
 /// with `animate`, the colours fade over from the theme before.
 pub fn set_theme(key: &str, animate: bool) {
-    let i = THEMES.iter().position(|t| t.key == key).unwrap_or(0);
+    let i = if key == CUSTOM_KEY { CUSTOM } else { THEMES.iter().position(|t| t.key == key).unwrap_or(0) };
     let old = CURRENT.swap(i, Ordering::Relaxed);
     if old != i && animate && STARTED.get() {
         // Picked again mid-fade: start from the theme being left.
@@ -87,10 +138,6 @@ pub fn begin_frame() -> bool {
     t < 1.
 }
 
-pub fn theme() -> &'static Theme {
-    &THEMES[CURRENT.load(Ordering::Relaxed)]
-}
-
 /// One of Luma's colours as the picked theme has it (any other colour as it
 /// is); while the theme is changing, between the old theme's and the new one's.
 pub fn resolve(c: u32) -> u32 {
@@ -101,33 +148,48 @@ pub fn resolve(c: u32) -> u32 {
     }
 }
 
+/// Colour role `k` (see ROLES) of theme `i`.
+fn color_of(i: usize, k: usize) -> u32 {
+    if i == CUSTOM { CUSTOM_COLORS[k].load(Ordering::Relaxed) } else { THEMES[i].colors()[k] }
+}
+
+/// Which role one of Luma's colours plays (None: not one of them).
+fn role_of(c: u32) -> Option<usize> {
+    Some(match c {
+        BG => 0,
+        SURFACE => 1,
+        PANEL => 2,
+        PANEL_2 => 3,
+        LINE => 4,
+        BORDER => 5,
+        BORDER_2 => 6,
+        TEXT => 7,
+        SOFT => 8,
+        MUTED => 9,
+        ACCENT => 10,
+        ACCENT_HOVER => 11,
+        RED => 12,
+        GOLD => 13,
+        BLUE => 14,
+        // Hover fills over pictures, a lighter border.
+        0x26262a => 5,
+        0x3a3a40 => 6,
+        _ => return None,
+    })
+}
+
 /// One of Luma's colours as theme `i` has it.
 fn resolve_in(i: usize, c: u32) -> u32 {
     if i == 0 {
         return c;
     }
-    let t = &THEMES[i];
-    match c {
-        BG => t.bg,
-        SURFACE => t.surface,
-        PANEL => t.panel,
-        PANEL_2 => t.panel_2,
-        LINE => t.line,
-        BORDER => t.border,
-        BORDER_2 => t.border_2,
-        TEXT => t.text,
-        SOFT => t.soft,
-        MUTED => t.muted,
-        ACCENT => t.accent,
-        ACCENT_HOVER => t.accent_hover,
-        RED => t.red,
-        GOLD => t.gold,
-        BLUE => t.blue,
-        // Hover fills over pictures, a lighter border, the picked quality card.
-        0x26262a => t.border,
-        0x3a3a40 => t.border_2,
-        0x1a1412 => blend(t.panel, t.accent, 0.1),
-        _ => c,
+    // The picked quality card: the card colour tinted with the accent.
+    if c == 0x1a1412 {
+        return blend(color_of(i, 2), color_of(i, 10), 0.1);
+    }
+    match role_of(c) {
+        Some(k) => color_of(i, k),
+        None => c,
     }
 }
 

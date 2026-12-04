@@ -8,7 +8,7 @@ use gpui::{canvas, deferred, div, FontWeight, prelude::*, px, AnyElement, Contex
 use super::theme::*;
 use super::AppView;
 use crate::settings::{AutoUpload, CaptureMode, Codec, Hotkey, PRESETS};
-use crate::text_input::{Submitted, TextInput};
+use crate::text_input::{Changed, Submitted, TextInput};
 use gpui::{relative, Animation, AnimationExt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -832,9 +832,344 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
     }))
 }
 
+// --- The custom theme (Settings → App → Look) ---
+//
+// Every colour role of a theme (see theme::ROLES) has a swatch; clicking one
+// opens a picker under it: a saturation/brightness square, a hue bar and a
+// hex box. The whole app takes the colour as it changes (it's saved when the
+// mouse is let go, on a valid hex code, and when the picker closes).
+
+/// The colour picker open under one role of the custom theme.
+pub struct ColorPick {
+    role: usize,
+    /// Hue, saturation and brightness, 0 to 1.
+    h: f32,
+    s: f32,
+    v: f32,
+    hex: gpui::Entity<TextInput>,
+    /// The square or the hue bar is being dragged.
+    drag: Option<PickPart>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PickPart {
+    Square = 0,
+    Hue = 1,
+}
+
+thread_local! {
+    /// Where the square and the hue bar were drawn.
+    static PICK_BOUNDS: RefCell<[Option<gpui::Bounds<Pixels>>; 2]> = const { RefCell::new([None, None]) };
+}
+
+/// The picker's square and hue bar size.
+const PICK_W: f32 = 260.;
+const PICK_H: f32 = 160.;
+
+/// A colour as it is (not swapped for the theme's, like `rgb`).
+fn raw(c: u32) -> gpui::Rgba {
+    gpui::rgb(c)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h6 = (h.rem_euclid(1.)) * 6.;
+    let i = h6.floor();
+    let f = h6 - i;
+    let (p, q, t) = (v * (1. - s), v * (1. - s * f), v * (1. - s * (1. - f)));
+    let (r, g, b) = match i as i32 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    let ch = |x: f32| (x * 255.).round().clamp(0., 255.) as u32;
+    ch(r) << 16 | ch(g) << 8 | ch(b)
+}
+
+fn rgb_to_hsv(c: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((c >> 16) & 0xff) as f32 / 255., ((c >> 8) & 0xff) as f32 / 255., (c & 0xff) as f32 / 255.);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0. {
+        0.
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.) / 6.
+    } else if max == g {
+        ((b - r) / d + 2.) / 6.
+    } else {
+        ((r - g) / d + 4.) / 6.
+    };
+    (h, if max == 0. { 0. } else { d / max }, max)
+}
+
+/// "#1a2b3c", "1A2B3C" or "#abc" → 0x1a2b3c.
+fn parse_hex(text: &str) -> Option<u32> {
+    let t = text.trim().trim_start_matches('#');
+    let t = if t.len() == 3 { t.chars().flat_map(|c| [c, c]).collect::<String>() } else { t.to_string() };
+    if t.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(&t, 16).ok()
+}
+
+/// The custom theme's part of Look: a way in from another theme, or the
+/// editor when Custom is picked.
+fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    if this.settings.app.theme != super::theme::CUSTOM_KEY {
+        // Start a custom theme from the one in use.
+        return div().child(setting_row("Make your own", "Start from this theme's colours and change any of them").child(button("custom-make", "Customize").on_click(cx.listener(|this, _, _, cx| {
+            let current = this.settings.app.theme.clone();
+            if let Some(t) = super::theme::THEMES.iter().find(|t| t.key == current) {
+                this.settings.app.custom_theme = t.colors();
+            }
+            this.settings.app.theme = super::theme::CUSTOM_KEY.to_string();
+            this.color_pick = None;
+            this.save_settings(cx);
+        }))));
+    }
+    let colors = this.settings.app.custom_theme;
+    let mut opts: Vec<(String, String)> = vec![("Pick a theme".to_string(), String::new())];
+    opts.extend(super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
+    let mut block = div().flex().flex_col().child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
+        if let Some(th) = super::theme::THEMES.iter().find(|th| th.key == key) {
+            t.settings.app.custom_theme = th.colors();
+            t.color_pick = None;
+        }
+    })));
+    for (k, (label, hint, _)) in super::theme::ROLES.iter().enumerate() {
+        let c = colors[k];
+        let open = this.color_pick.as_ref().is_some_and(|p| p.role == k);
+        let swatch = div()
+            .id(SharedString::from(format!("swatch-{k}")))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .pl(px(6.))
+            .pr(px(12.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(if open { ACCENT } else { BORDER }))
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(MUTED)))
+            .child(div().size(px(24.)).rounded(px(6.)).bg(raw(c)).border_1().border_color(rgba(0xf4f1ec26)))
+            .child(div().w(px(64.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("#{c:06X}")))
+            .on_click(cx.listener(move |this, _, window, cx| toggle_pick(this, k, window, cx)));
+        block = block.child(setting_row(*label, hint).child(swatch));
+        if open {
+            block = block.child(picker(this, cx));
+        }
+    }
+    block
+}
+
+/// Opens the picker for role `k` (or closes it, if it's open).
+fn toggle_pick(this: &mut AppView, k: usize, window: &mut Window, cx: &mut Context<AppView>) {
+    let was = this.color_pick.take();
+    if was.is_some() {
+        this.save_settings(cx);
+    }
+    if was.is_some_and(|p| p.role == k) {
+        cx.notify();
+        return;
+    }
+    let c = this.settings.app.custom_theme[k];
+    let (h, s, v) = rgb_to_hsv(c);
+    let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", &format!("#{c:06X}")).select_on_focus());
+    // Typing a hex code: the colour changes as soon as it's a whole one.
+    cx.subscribe_in(&hex, window, move |this, input, _: &Changed, _, cx| {
+        let Some(c) = parse_hex(input.read(cx).text()) else { return };
+        if let Some(p) = this.color_pick.as_mut().filter(|p| p.role == k) {
+            let (h, s, v) = rgb_to_hsv(c);
+            // Keep the hue of greys and black (they have none of their own).
+            if s > 0. && v > 0. {
+                p.h = h;
+            }
+            p.s = s;
+            p.v = v;
+        }
+        this.settings.app.custom_theme[k] = c;
+        this.save_settings(cx);
+    })
+    .detach();
+    cx.subscribe_in(&hex, window, |this, _, _: &Submitted, _, cx| {
+        this.color_pick = None;
+        this.save_settings(cx);
+    })
+    .detach();
+    this.color_pick = Some(ColorPick { role: k, h, s, v, hex, drag: None });
+    cx.notify();
+}
+
+/// A picker point dragged to `pos`: the colour there, everywhere at once.
+fn pick_at(this: &mut AppView, pos: gpui::Point<Pixels>, cx: &mut Context<AppView>) {
+    let Some(p) = this.color_pick.as_mut() else { return };
+    let Some(part) = p.drag else { return };
+    let Some(b) = PICK_BOUNDS.with(|r| r.borrow()[part as usize]) else { return };
+    let fx = (f32::from(pos.x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.);
+    let fy = (f32::from(pos.y - b.origin.y) / f32::from(b.size.height).max(1.)).clamp(0., 1.);
+    match part {
+        PickPart::Square => {
+            p.s = fx;
+            p.v = 1. - fy;
+        }
+        PickPart::Hue => p.h = fx.min(0.9999),
+    }
+    let c = hsv_to_rgb(p.h, p.s, p.v);
+    let (k, hex) = (p.role, p.hex.clone());
+    this.settings.app.custom_theme[k] = c;
+    hex.update(cx, |i, cx| i.set_text(&format!("#{c:06X}"), cx));
+    cx.notify();
+}
+
+/// The colour picker: the square (saturation across, brightness up), the
+/// hue bar, and beside them the colour, its hex code and the buttons.
+fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    let Some(p) = this.color_pick.as_ref() else { return div() };
+    let (h, s, v, k) = (p.h, p.s, p.v, p.role);
+    let color = hsv_to_rgb(h, s, v);
+    let hex = p.hex.clone();
+    let dragging = p.drag.is_some();
+    let measure = |part: PickPart| {
+        canvas(move |b, _, _| PICK_BOUNDS.with(|r| r.borrow_mut()[part as usize] = Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+    };
+    let start = |part: PickPart| {
+        cx.listener(move |this: &mut AppView, e: &MouseDownEvent, _, cx| {
+            if let Some(p) = this.color_pick.as_mut() {
+                p.drag = Some(part);
+            }
+            pick_at(this, e.position, cx);
+        })
+    };
+    let knob = |c: u32| div().absolute().size(px(14.)).rounded(px(99.)).border_2().border_color(raw(0xffffff)).bg(raw(c)).shadow_md();
+    let square = div()
+        .id("pick-square")
+        .relative()
+        .w(px(PICK_W))
+        .h(px(PICK_H))
+        .rounded(px(8.))
+        .bg(raw(hsv_to_rgb(h, 1., 1.)))
+        .cursor_pointer()
+        .child(div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(gpui::linear_gradient(90., gpui::linear_color_stop(gpui::rgba(0xffffffff), 0.), gpui::linear_color_stop(gpui::rgba(0xffffff00), 1.))))
+        .child(div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(gpui::linear_gradient(180., gpui::linear_color_stop(gpui::rgba(0x00000000), 0.), gpui::linear_color_stop(gpui::rgba(0x000000ff), 1.))))
+        .child(knob(color).left(px(s * PICK_W - 7.)).top(px((1. - v) * PICK_H - 7.)))
+        .child(measure(PickPart::Square))
+        .on_mouse_down(MouseButton::Left, start(PickPart::Square));
+    // The hue bar: six gradients (red, yellow, green, cyan, blue, magenta, red).
+    let mut bar = div().id("pick-hue").relative().flex().w(px(PICK_W)).h(px(14.)).cursor_pointer();
+    for i in 0..6 {
+        let (a, b) = (hsv_to_rgb(i as f32 / 6., 1., 1.), hsv_to_rgb((i + 1) as f32 / 6. - 0.0001, 1., 1.));
+        bar = bar.child(
+            div()
+                .flex_1()
+                .h_full()
+                .when(i == 0, |d| d.rounded_l(px(7.)))
+                .when(i == 5, |d| d.rounded_r(px(7.)))
+                .bg(gpui::linear_gradient(90., gpui::linear_color_stop(raw(a), 0.), gpui::linear_color_stop(raw(b), 1.))),
+        );
+    }
+    let bar = bar
+        .child(knob(hsv_to_rgb(h, 1., 1.)).top(px(0.)).left(px(h * PICK_W - 7.)))
+        .child(measure(PickPart::Hue))
+        .on_mouse_down(MouseButton::Left, start(PickPart::Hue));
+    // While dragging: follow the mouse anywhere in the window, until it's let go.
+    let entity = cx.entity();
+    let watcher = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            if !dragging {
+                return;
+            }
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase != gpui::DispatchPhase::Capture {
+                    return;
+                }
+                e.update(cx, |this, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        pick_at(this, ev.position, cx);
+                    } else if let Some(p) = this.color_pick.as_mut() {
+                        p.drag = None;
+                        this.save_settings(cx);
+                    }
+                });
+            });
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    e.update(cx, |this, cx| {
+                        if let Some(p) = this.color_pick.as_mut() {
+                            if p.drag.take().is_some() {
+                                this.save_settings(cx);
+                            }
+                        }
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full();
+    let luma = super::theme::ROLES[k].2;
+    div()
+        .relative()
+        .flex()
+        .gap(px(20.))
+        .p(px(16.))
+        .mt(px(4.))
+        .mb(px(10.))
+        .rounded(px(12.))
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(watcher)
+        .child(div().flex().flex_col().gap(px(12.)).child(square).child(bar))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .w(px(170.))
+                .child(div().h(px(56.)).rounded(px(10.)).bg(raw(color)).border_1().border_color(rgba(0xf4f1ec26)))
+                .child({
+                    // A click on the box's padding puts the cursor in it too.
+                    // Stopping the click here keeps the window from taking the
+                    // focus back.
+                    let h = hex.clone();
+                    field(hex).cursor_text().on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let focus = h.read(cx).focus_handle(cx);
+                        if !focus.is_focused(window) {
+                            focus.focus(window);
+                            h.update(cx, |i, cx| i.select_everything(cx));
+                        }
+                        window.prevent_default();
+                    })
+                })
+                .child(button("pick-luma", "Luma's colour").on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.app.custom_theme[k] = luma;
+                    if let Some(p) = this.color_pick.as_mut() {
+                        let (h, s, v) = rgb_to_hsv(luma);
+                        (p.h, p.s, p.v) = (h, s, v);
+                        let hex = p.hex.clone();
+                        hex.update(cx, |i, cx| i.set_text(&format!("#{luma:06X}"), cx));
+                    }
+                    this.save_settings(cx);
+                })))
+                .child(primary("pick-done", "Done").on_click(cx.listener(|this, _, _, cx| {
+                    this.color_pick = None;
+                    this.save_settings(cx);
+                }))),
+        )
+}
+
 /// Settings → App → Theme.
 fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
-    let opts = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
+    let mut opts: Vec<(String, String)> = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
+    opts.push(("Custom".to_string(), super::theme::CUSTOM_KEY.to_string()));
     dropdown(this, "theme", &this.settings.app.theme.clone(), opts, cx, |t, v| {
         t.settings.app.theme = v;
     })
@@ -1895,7 +2230,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
         )
         .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
-        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(switch(
+        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(custom_theme(this, cx)).child(switch(
             "animations",
             "Animations",
             if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },

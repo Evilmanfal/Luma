@@ -123,6 +123,8 @@ pub struct AppView {
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
+    /// The colour being picked for the custom theme (Settings → App → Look).
+    pub color_pick: Option<settings_page::ColorPick>,
     /// Audio settings volume sliders (0 = game & system, 1 = mic): which is
     /// being dragged, and where each is on screen.
     pub vol_drag: Option<usize>,
@@ -300,6 +302,7 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let settings = settings::load();
         // The overlay can show before the window first draws (Luma starting in the tray).
+        theme::set_custom(&settings.app.custom_theme);
         theme::set_theme(&settings.app.theme, false);
         let mut library = Library::load();
         library.rescan(std::path::Path::new(settings.clips_dir()));
@@ -372,6 +375,7 @@ impl AppView {
             clips_ui: Default::default(),
             rename: None,
             custom_edit: None,
+            color_pick: None,
             vol_drag: None,
             vol_bounds: Default::default(),
             scroll: Default::default(),
@@ -1904,6 +1908,7 @@ impl Render for Tip {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         settings_page::set_animate(self.settings.app.animate());
+        theme::set_custom(&self.settings.app.custom_theme);
         theme::set_theme(&self.settings.app.theme, self.settings.app.animate());
         if theme::begin_frame() {
             window.request_animation_frame();

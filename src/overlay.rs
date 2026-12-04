@@ -136,8 +136,7 @@ fn themed(rgb: u32) -> u32 {
 
 /// The empty box where a clip's picture goes until it's loaded.
 fn thumb_bg() -> u32 {
-    let t = crate::ui::theme::theme();
-    if t.key == "luma" { THUMB_BG } else { t.panel_2 }
+    if crate::ui::theme::is_default() { THUMB_BG } else { themed(0x1a1a1d) }
 }
 
 /// A premultiplied BGRA picture.

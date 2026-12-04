@@ -45,6 +45,7 @@ pub struct TextInput {
     is_selecting: bool,
     /// Show dots instead of the text (passphrases); also disables copy/cut.
     masked: bool,
+    select_on_focus: bool,
 }
 
 pub struct Submitted;
@@ -52,6 +53,11 @@ pub struct Submitted;
 const MASK: char = '•';
 
 impl EventEmitter<Submitted> for TextInput {}
+
+/// The text was edited (typed, pasted, deleted).
+pub struct Changed;
+
+impl EventEmitter<Changed> for TextInput {}
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -84,7 +90,14 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked: false,
+            select_on_focus: false,
         }
+    }
+
+    /// The first click into the box picks all of its text (so typing replaces it).
+    pub fn select_on_focus(mut self) -> Self {
+        self.select_on_focus = true;
+        self
     }
 
     #[allow(dead_code)]
@@ -202,9 +215,14 @@ impl TextInput {
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Double-click (or the first click, when asked): pick all of it.
+        if event.click_count >= 2 || (self.select_on_focus && !self.focus_handle.is_focused(window)) {
+            self.select_everything(cx);
+            return;
+        }
         self.is_selecting = true;
 
         if event.modifiers.shift {
@@ -411,6 +429,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(Changed);
         cx.notify();
     }
 
@@ -662,6 +681,8 @@ impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
+            // Fill the box, so a click or drag anywhere on the text lands here.
+            .w_full()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
