@@ -50,18 +50,59 @@ pub const THEMES: [Theme; 9] = [
 /// The picked theme (its place in THEMES).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
-/// Uses the theme saved as `key` (Luma's own if it isn't one of THEMES).
-pub fn set_theme(key: &str) {
-    CURRENT.store(THEMES.iter().position(|t| t.key == key).unwrap_or(0), Ordering::Relaxed);
+/// How long the colours take to fade from one theme to the next.
+const FADE_TIME: f32 = 0.35;
+
+thread_local! {
+    /// A theme was set before (so the first one, at start, doesn't fade in).
+    static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fading from this theme since then, after picking another.
+    static FADE: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// This frame's place in the fade (0 the old theme, 1 the new one).
+    static FADE_T: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// Uses the theme saved as `key` (Luma's own if it isn't one of THEMES);
+/// with `animate`, the colours fade over from the theme before.
+pub fn set_theme(key: &str, animate: bool) {
+    let i = THEMES.iter().position(|t| t.key == key).unwrap_or(0);
+    let old = CURRENT.swap(i, Ordering::Relaxed);
+    if old != i && animate && STARTED.get() {
+        // Picked again mid-fade: start from the theme being left.
+        FADE.set(Some((old, std::time::Instant::now())));
+    } else if !animate {
+        FADE.set(None);
+    }
+    STARTED.set(true);
+}
+
+/// Works out where the fade is for this frame; true while it's still fading
+/// (keep drawing).
+pub fn begin_frame() -> bool {
+    let t = FADE.get().map(|(_, at)| (at.elapsed().as_secs_f32() / FADE_TIME).min(1.)).unwrap_or(1.);
+    if t >= 1. {
+        FADE.set(None);
+    }
+    FADE_T.set(1. - (1. - t).powi(3));
+    t < 1.
 }
 
 pub fn theme() -> &'static Theme {
     &THEMES[CURRENT.load(Ordering::Relaxed)]
 }
 
-/// One of Luma's colours as the picked theme has it (any other colour as it is).
+/// One of Luma's colours as the picked theme has it (any other colour as it
+/// is); while the theme is changing, between the old theme's and the new one's.
 pub fn resolve(c: u32) -> u32 {
-    let i = CURRENT.load(Ordering::Relaxed);
+    let now = resolve_in(CURRENT.load(Ordering::Relaxed), c);
+    match FADE.try_with(|f| f.get()).ok().flatten() {
+        Some((from, _)) => blend(resolve_in(from, c), now, FADE_T.get()),
+        None => now,
+    }
+}
+
+/// One of Luma's colours as theme `i` has it.
+fn resolve_in(i: usize, c: u32) -> u32 {
     if i == 0 {
         return c;
     }

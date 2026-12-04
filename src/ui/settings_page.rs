@@ -831,7 +831,6 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
 fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let opts = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
     dropdown(this, "theme", &this.settings.app.theme.clone(), opts, cx, |t, v| {
-        super::theme::set_theme(&v);
         t.settings.app.theme = v;
     })
 }

@@ -1899,7 +1899,10 @@ impl Render for Tip {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         settings_page::set_animate(self.settings.app.animations);
-        theme::set_theme(&self.settings.app.theme);
+        theme::set_theme(&self.settings.app.theme, self.settings.app.animations);
+        if theme::begin_frame() {
+            window.request_animation_frame();
+        }
         clips::release_popout_player(self, window);
         self.update_level_meters(cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
