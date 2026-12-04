@@ -2,6 +2,7 @@
 //! (Zed Industries, Apache-2.0) and restyled for Poro (copied from Neo).
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
@@ -12,6 +13,9 @@ use gpui::{
 use unicode_segmentation::*;
 
 use crate::ui::theme::{rgb, rgba, ACCENT, MUTED, TEXT};
+
+/// How long the cursor stays on, then off.
+const BLINK: Duration = Duration::from_millis(530);
 
 actions!(
     text_input,
@@ -43,6 +47,10 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// When the cursor last moved (it shows solid, then blinks from there).
+    blink_from: Instant,
+    /// Redraws the cursor at each blink while the box has focus.
+    blink_task: Option<gpui::Task<()>>,
     /// Show dots instead of the text (passphrases); also disables copy/cut.
     masked: bool,
     select_on_focus: bool,
@@ -91,6 +99,8 @@ impl TextInput {
             is_selecting: false,
             masked: false,
             select_on_focus: false,
+            blink_from: Instant::now(),
+            blink_task: None,
         }
     }
 
@@ -275,7 +285,36 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.blink_from = Instant::now();
         cx.notify()
+    }
+
+    /// The cursor is on in this half of the blink (always right after it moves).
+    fn cursor_visible(&self) -> bool {
+        (self.blink_from.elapsed().as_millis() / BLINK.as_millis()) % 2 == 0
+    }
+
+    /// Starts blinking (the box just got focus), or stops (it lost it).
+    fn update_blink(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !focused {
+            self.blink_task = None;
+            return;
+        }
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.blink_from = Instant::now();
+        self.blink_task = Some(cx.spawn(async move |this, cx| loop {
+            // Wake at the next on/off switch, measured from the last cursor move.
+            let wait = match this.read_with(cx, |t, _| BLINK - Duration::from_millis((t.blink_from.elapsed().as_millis() % BLINK.as_millis()) as u64)) {
+                Ok(w) => w,
+                Err(_) => break,
+            };
+            cx.background_executor().timer(wait).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }));
     }
 
     fn cursor_offset(&self) -> usize {
@@ -305,6 +344,7 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.blink_from = Instant::now();
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -429,6 +469,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        self.blink_from = Instant::now();
         cx.emit(Changed);
         cx.notify();
     }
@@ -664,7 +705,7 @@ impl Element for TextElement {
         line.paint(bounds.origin, window.line_height(), window, cx)
             .unwrap();
 
-        if focus_handle.is_focused(window) {
+        if focus_handle.is_focused(window) && self.input.read(cx).cursor_visible() {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
@@ -678,7 +719,9 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        self.update_blink(focused, cx);
         div()
             .flex()
             // Fill the box, so a click or drag anywhere on the text lands here.

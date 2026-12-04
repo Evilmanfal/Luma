@@ -1787,6 +1787,9 @@ impl AppView {
             .child(
                 div()
                     .occlude()
+                    // The tabs block clicks from reaching the window (which takes
+                    // the focus from text boxes), so they take it themselves.
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.focus.focus(window)))
                     .relative()
                     .flex()
                     .gap(px(4.))
