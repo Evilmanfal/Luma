@@ -130,9 +130,33 @@ static NEXT_EDITOR_UID: AtomicU64 = AtomicU64::new(1);
 
 impl Editor {
     pub fn open(clip: Clip, cx: &mut Context<AppView>) -> Editor {
+        Self::open_with(clip, true, cx)
+    }
+
+    /// For the Clips page's popout: just watching, so the sound is read as it
+    /// plays (see `audio_feed`) instead of the whole clip decoded into memory
+    /// (tens to hundreds of MB for long clips with several tracks).
+    pub fn open_for_popout(clip: Clip, cx: &mut Context<AppView>) -> Editor {
+        Self::open_with(clip, false, cx)
+    }
+
+    /// Decodes the whole clip's sound in the background (for the editor), if it isn't yet.
+    pub fn load_full_audio(&self) {
+        if self.audio.lock().is_some() || self.stream.is_some() {
+            return;
+        }
+        let (path, audio) = (self.clip.path.clone(), self.audio.clone());
+        std::thread::spawn(move || {
+            if let Ok(t) = media::read_audio(&path) {
+                *audio.lock() = Some(Arc::new(t));
+            }
+        });
+    }
+
+    fn open_with(clip: Clip, full_audio: bool, cx: &mut Context<AppView>) -> Editor {
         let info = media::info(&clip.path).unwrap_or_default();
         let audio = Arc::new(Mutex::new(None));
-        {
+        if full_audio {
             let (path, audio) = (clip.path.clone(), audio.clone());
             std::thread::spawn(move || {
                 if let Ok(t) = media::read_audio(&path) {
@@ -2619,7 +2643,9 @@ pub fn play_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx
                 let _ = window.drop_image(img);
             }
         }
-        this.editor = Some(Editor::open(clip, cx));
+        this.editor = Some(Editor::open_for_popout(clip, cx));
+        // Opened just for the popout: closed again when the popout closes.
+        this.popout_player = Some(path.clone());
     }
     if let Some(ed) = this.editor.as_mut() {
         ed.play();

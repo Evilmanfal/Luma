@@ -128,6 +128,18 @@ const GOLD: u32 = 0xf2c14e;
 const INK: u32 = 0x0a0a0b;
 const THUMB_BG: u32 = 0x16222f;
 
+/// One of the colours above in the theme picked in Settings (the overlay
+/// follows Luma's theme; the colours are Luma's own, so they map across).
+fn themed(rgb: u32) -> u32 {
+    crate::ui::theme::resolve(rgb)
+}
+
+/// The empty box where a clip's picture goes until it's loaded.
+fn thumb_bg() -> u32 {
+    let t = crate::ui::theme::theme();
+    if t.key == "luma" { THUMB_BG } else { t.panel_2 }
+}
+
 /// A premultiplied BGRA picture.
 #[derive(Clone)]
 struct Picture {
@@ -180,6 +192,7 @@ impl Picture {
     }
 
     fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: f32) {
+        let rgb = themed(rgb);
         let (x0, y0) = (x.floor().max(0.0) as u32, y.floor().max(0.0) as u32);
         let (x1, y1) = (((x + w).ceil() as u32).min(self.w), ((y + h).ceil() as u32).min(self.h));
         for py in y0..y1 {
@@ -192,6 +205,7 @@ impl Picture {
 
     /// A rounded rectangle's outline, `t` thick, inside its edge.
     fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, rgb: u32, a: f32) {
+        let rgb = themed(rgb);
         for py in 0..self.h {
             for px in 0..self.w {
                 let c = rrect_cov(px, py, x, y, w, h, r) - rrect_cov(px, py, x + t, y + t, w - 2.0 * t, h - 2.0 * t, (r - t).max(0.0));
@@ -202,6 +216,7 @@ impl Picture {
 
     /// A filled polygon (in a 24-unit icon box at `x`, `y`, `size` wide), 4×4 samples per pixel.
     fn icon(&mut self, pts: &[(f32, f32)], x: f32, y: f32, size: f32, rgb: u32) {
+        let rgb = themed(rgb);
         let k = size / 24.0;
         let pts: Vec<(f32, f32)> = pts.iter().map(|(px, py)| (x + px * k, y + py * k)).collect();
         for py in y.floor() as u32..(y + size).ceil() as u32 {
@@ -318,6 +333,7 @@ impl Text {
         if s.is_empty() {
             return;
         }
+        let rgb = themed(rgb);
         unsafe {
             std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
             let f = Text::font(size, face);
@@ -409,7 +425,7 @@ fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
         let (tx, ty, tw, th) = (u(12.0), u(12.0), u(96.0), u(54.0));
         match thumb {
             Some(img) => pic.image(img, tx, ty, u(8.0)),
-            None => pic.rrect(tx, ty, tw, th, u(8.0), THUMB_BG, 1.0),
+            None => pic.rrect(tx, ty, tw, th, u(8.0), thumb_bg(), 1.0),
         }
         if !length.is_empty() {
             let lw = text.measure(length, u(10.0), Face::Mono) + u(8.0);

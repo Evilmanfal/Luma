@@ -2,8 +2,153 @@
 //! near-black background, warm off-white text, one orange-red accent,
 //! soft 10 px corners and pill-shaped filters.
 
-pub use gpui::{rgb, rgba};
-use gpui::{div, prelude::*, px, Div, SharedString, Stateful};
+use gpui::{div, prelude::*, px, Div, Rgba, SharedString, Stateful};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// --- Themes ---
+//
+// The constants below are Luma's own colours, and the whole UI is written in
+// them (plus a few see-through versions, like 0xf4f1ec18). `rgb` and `rgba`
+// swap each of Luma's colours for the picked theme's before drawing, so
+// every screen follows the theme without naming it.
+
+/// A theme's colours, in the roles of Luma's constants below.
+pub struct Theme {
+    /// Saved in settings.json.
+    pub key: &'static str,
+    pub name: &'static str,
+    pub bg: u32,
+    pub surface: u32,
+    pub panel: u32,
+    pub panel_2: u32,
+    pub line: u32,
+    pub border: u32,
+    pub border_2: u32,
+    pub text: u32,
+    pub soft: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub red: u32,
+    pub gold: u32,
+    pub blue: u32,
+}
+
+/// Luma's own look first (the default), then the most installed VS Code themes.
+pub const THEMES: [Theme; 9] = [
+    Theme { key: "luma", name: "Luma (default)", bg: BG, surface: SURFACE, panel: PANEL, panel_2: PANEL_2, line: LINE, border: BORDER, border_2: BORDER_2, text: TEXT, soft: SOFT, muted: MUTED, accent: ACCENT, accent_hover: ACCENT_HOVER, red: RED, gold: GOLD, blue: BLUE },
+    Theme { key: "one-dark-pro", name: "One Dark Pro", bg: 0x21252b, surface: 0x2c313a, panel: 0x282c34, panel_2: 0x323842, line: 0x2c313a, border: 0x3a3f4b, border_2: 0x4b5263, text: 0xd7dae0, soft: 0xabb2bf, muted: 0x7f848e, accent: 0x61afef, accent_hover: 0x7dbdf2, red: 0xe06c75, gold: 0xe5c07b, blue: 0x56b6c2 },
+    Theme { key: "dracula", name: "Dracula", bg: 0x21222c, surface: 0x2b2d3a, panel: 0x282a36, panel_2: 0x343746, line: 0x2d2f3d, border: 0x3c3f52, border_2: 0x44475a, text: 0xf8f8f2, soft: 0xdcdcd5, muted: 0x7c87b8, accent: 0xbd93f9, accent_hover: 0xcba9fa, red: 0xff5555, gold: 0xf1fa8c, blue: 0x8be9fd },
+    Theme { key: "github-dark", name: "GitHub Dark", bg: 0x0d1117, surface: 0x161b22, panel: 0x161b22, panel_2: 0x21262d, line: 0x21262d, border: 0x30363d, border_2: 0x3d444d, text: 0xe6edf3, soft: 0xc9d1d9, muted: 0x7d8590, accent: 0x2f81f7, accent_hover: 0x4493f8, red: 0xf85149, gold: 0xd29922, blue: 0x58a6ff },
+    Theme { key: "material", name: "Material Theme", bg: 0x263238, surface: 0x2c3b41, panel: 0x2a373e, panel_2: 0x34444c, line: 0x2e3c43, border: 0x3b4d55, border_2: 0x455a64, text: 0xeeffff, soft: 0xb0bec5, muted: 0x78909c, accent: 0x80cbc4, accent_hover: 0x9ad8d2, red: 0xf07178, gold: 0xffcb6b, blue: 0x82aaff },
+    Theme { key: "night-owl", name: "Night Owl", bg: 0x011627, surface: 0x0b253a, panel: 0x0b2942, panel_2: 0x13344f, line: 0x122d42, border: 0x1d3b53, border_2: 0x234d6b, text: 0xd6deeb, soft: 0xb2c2d4, muted: 0x6e8aa3, accent: 0x82aaff, accent_hover: 0xa3c0ff, red: 0xef5350, gold: 0xecc48d, blue: 0x7fdbca },
+    Theme { key: "monokai-pro", name: "Monokai Pro", bg: 0x221f22, surface: 0x2d2a2e, panel: 0x2d2a2e, panel_2: 0x403e41, line: 0x363437, border: 0x403e41, border_2: 0x5b595c, text: 0xfcfcfa, soft: 0xc1c0c0, muted: 0x939293, accent: 0xffd866, accent_hover: 0xffe28c, red: 0xff6188, gold: 0xfc9867, blue: 0x78dce8 },
+    Theme { key: "tokyo-night", name: "Tokyo Night", bg: 0x16161e, surface: 0x1e2030, panel: 0x1a1b26, panel_2: 0x292e42, line: 0x1f2335, border: 0x292e42, border_2: 0x3b4261, text: 0xc0caf5, soft: 0xa9b1d6, muted: 0x737aa2, accent: 0x7aa2f7, accent_hover: 0x8db0ff, red: 0xf7768e, gold: 0xe0af68, blue: 0x7dcfff },
+    Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x313244, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
+];
+
+/// The picked theme (its place in THEMES).
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+/// How long the colours take to fade from one theme to the next.
+const FADE_TIME: f32 = 0.35;
+
+thread_local! {
+    /// A theme was set before (so the first one, at start, doesn't fade in).
+    static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fading from this theme since then, after picking another.
+    static FADE: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// This frame's place in the fade (0 the old theme, 1 the new one).
+    static FADE_T: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// Uses the theme saved as `key` (Luma's own if it isn't one of THEMES);
+/// with `animate`, the colours fade over from the theme before.
+pub fn set_theme(key: &str, animate: bool) {
+    let i = THEMES.iter().position(|t| t.key == key).unwrap_or(0);
+    let old = CURRENT.swap(i, Ordering::Relaxed);
+    if old != i && animate && STARTED.get() {
+        // Picked again mid-fade: start from the theme being left.
+        FADE.set(Some((old, std::time::Instant::now())));
+    } else if !animate {
+        FADE.set(None);
+    }
+    STARTED.set(true);
+}
+
+/// Works out where the fade is for this frame; true while it's still fading
+/// (keep drawing).
+pub fn begin_frame() -> bool {
+    let t = FADE.get().map(|(_, at)| (at.elapsed().as_secs_f32() / FADE_TIME).min(1.)).unwrap_or(1.);
+    if t >= 1. {
+        FADE.set(None);
+    }
+    FADE_T.set(1. - (1. - t).powi(3));
+    t < 1.
+}
+
+pub fn theme() -> &'static Theme {
+    &THEMES[CURRENT.load(Ordering::Relaxed)]
+}
+
+/// One of Luma's colours as the picked theme has it (any other colour as it
+/// is); while the theme is changing, between the old theme's and the new one's.
+pub fn resolve(c: u32) -> u32 {
+    let now = resolve_in(CURRENT.load(Ordering::Relaxed), c);
+    match FADE.try_with(|f| f.get()).ok().flatten() {
+        Some((from, _)) => blend(resolve_in(from, c), now, FADE_T.get()),
+        None => now,
+    }
+}
+
+/// One of Luma's colours as theme `i` has it.
+fn resolve_in(i: usize, c: u32) -> u32 {
+    if i == 0 {
+        return c;
+    }
+    let t = &THEMES[i];
+    match c {
+        BG => t.bg,
+        SURFACE => t.surface,
+        PANEL => t.panel,
+        PANEL_2 => t.panel_2,
+        LINE => t.line,
+        BORDER => t.border,
+        BORDER_2 => t.border_2,
+        TEXT => t.text,
+        SOFT => t.soft,
+        MUTED => t.muted,
+        ACCENT => t.accent,
+        ACCENT_HOVER => t.accent_hover,
+        RED => t.red,
+        GOLD => t.gold,
+        BLUE => t.blue,
+        // Hover fills over pictures, a lighter border, the picked quality card.
+        0x26262a => t.border,
+        0x3a3a40 => t.border_2,
+        0x1a1412 => blend(t.panel, t.accent, 0.1),
+        _ => c,
+    }
+}
+
+/// A colour between `a` and `b`.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = ((a >> s) & 0xff, (b >> s) & 0xff);
+        ((x as f32 + (y as f32 - x as f32) * t).round() as u32).min(255) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// A colour (0xRRGGBB), in the picked theme.
+pub fn rgb(c: u32) -> Rgba {
+    gpui::rgb(resolve(c))
+}
+
+/// A see-through colour (0xRRGGBBAA), in the picked theme.
+pub fn rgba(c: u32) -> Rgba {
+    gpui::rgba(resolve(c >> 8) << 8 | (c & 0xff))
+}
 
 /// The design's font, bundled in the exe (assets/fonts, SIL Open Font License).
 pub const FONT: &str = "Inter Tight";

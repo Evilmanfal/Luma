@@ -165,6 +165,9 @@ pub struct AppView {
     medal_db_seen: Option<std::time::SystemTime>,
 
     pub editor: Option<editor::Editor>,
+    /// The clip in `editor` was opened just to play in the Clips popout: it's
+    /// closed (freeing its decoder and pictures) once the popout has closed.
+    pub popout_player: Option<PathBuf>,
     pub medal: medal_page::MedalState,
     pub uploads: Vec<Upload>,
 
@@ -295,6 +298,8 @@ pub fn spawn_job<T: Send + 'static>(
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let settings = settings::load();
+        // The overlay can show before the window first draws (Luma starting in the tray).
+        theme::set_theme(&settings.app.theme, false);
         let mut library = Library::load();
         library.rescan(std::path::Path::new(settings.clips_dir()));
         library.save();
@@ -388,6 +393,7 @@ impl AppView {
             hero_preview: None,
             medal_db_seen: None,
             editor: None,
+            popout_player: None,
             medal: medal_page::MedalState::new(cx),
             uploads: Vec::new(),
             rebinding: None,
@@ -705,6 +711,7 @@ impl AppView {
                 self.editor = Some(ed);
                 self.page = r.page;
                 if r.popout {
+                    self.popout_player = Some(r.path.clone());
                     self.popout = Some(r.path);
                 }
             } else if self.page == Page::Editor {
@@ -754,6 +761,8 @@ impl AppView {
         // The keyboard & mouse overlay in recordings (picked up live by the video thread).
         self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
         let a = &self.settings.app;
+        PERF_MODE.store(a.performance_mode, std::sync::atomic::Ordering::Relaxed);
+        gpui::SMOOTH_SCROLL.store(a.smooth_scrolling && !a.performance_mode, std::sync::atomic::Ordering::Relaxed);
         crate::system::set_autostart(a.launch_automatically, a.start_minimized);
         if a.disable_game_mode {
             crate::system::set_game_mode(false);
@@ -932,7 +941,7 @@ impl AppView {
     /// audio devices only while one of them is on screen, and redraw about 20
     /// times a second meanwhile. Everything stops once they're closed.
     fn update_level_meters(&mut self, cx: &mut Context<Self>) {
-        let showing = self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio);
+        let showing = !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
         self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
         if showing && !self.level_tick {
             self.level_tick = true;
@@ -1548,6 +1557,12 @@ impl AppView {
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Already open (say, playing in the popout): carry on from there.
         if self.editor.as_ref().map(|e| e.watch.is_none() && e.clip.path == path).unwrap_or(false) {
+            // The editor keeps it now (and wants its whole sound).
+            if self.popout_player.take().is_some() {
+                if let Some(ed) = self.editor.as_ref() {
+                    ed.load_full_audio();
+                }
+            }
             self.popout = None;
             self.page = Page::Editor;
             cx.notify();
@@ -1560,6 +1575,7 @@ impl AppView {
                 return;
             }
             self.editor = Some(editor::Editor::open(clip, cx));
+            self.popout_player = None;
             self.popout = None;
             self.page = Page::Editor;
             cx.notify();
@@ -1831,6 +1847,21 @@ impl AppView {
                     })
                     .child(
                         primary("save-now", "Save clip")
+                            // Its hotkey, as a small key cap after the label.
+                            .when(self.settings.hotkeys.save_clip.vk != 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(20.))
+                                        .px(px(6.))
+                                        .rounded(px(5.))
+                                        .bg(rgba(0x0a0a0b2e))
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(self.settings.hotkeys.save_clip.label()),
+                                )
+                            })
                             // Dimmed while nothing is recording (it would only say so).
                             .when(!rec, |d| d.opacity(0.45))
                             .tooltip({
@@ -1871,6 +1902,12 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        settings_page::set_animate(self.settings.app.animate());
+        theme::set_theme(&self.settings.app.theme, self.settings.app.animate());
+        if theme::begin_frame() {
+            window.request_animation_frame();
+        }
+        clips::release_popout_player(self, window);
         self.update_level_meters(cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
@@ -2151,7 +2188,7 @@ impl TabSlide {
 
     fn at(&self, now: Instant) -> ((f32, f32), bool) {
         let to = self.to.unwrap_or_default();
-        let Some(start) = self.start else { return (to, false) };
+        let Some(start) = self.start.filter(|_| !perf_mode()) else { return (to, false) };
         let t = now.duration_since(start).as_secs_f32() / Self::TIME;
         if t >= 1. {
             return (to, false);
@@ -2160,6 +2197,15 @@ impl TabSlide {
         let e = 1. - (1. - t).powi(3);
         ((self.from.0 + (to.0 - self.from.0) * e, self.from.1 + (to.1 - self.from.1) * e), true)
     }
+}
+
+/// Settings → App → Performance mode (kept here so any drawing code can check it).
+static PERF_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Performance mode is on: skip animations, smooth scrolling, clip autoplay
+/// and the live sound meters.
+pub fn perf_mode() -> bool {
+    PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub type Shared<T> = Arc<Mutex<T>>;

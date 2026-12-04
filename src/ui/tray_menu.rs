@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{div, prelude::*, px, rgb, rgba, size, App, Bounds, Context, Entity, FontWeight, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions};
+use super::theme::{rgb, rgba};
+use gpui::{div, prelude::*, px, size, App, Bounds, Context, Entity, FontWeight, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions};
 
 use super::theme::*;
 use super::AppView;

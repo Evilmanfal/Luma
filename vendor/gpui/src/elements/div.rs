@@ -44,6 +44,94 @@ use util::ResultExt;
 
 use super::ImageCacheProvider;
 
+// LUMA PATCH: smooth wheel scrolling (see `SMOOTH_SCROLL` in window.rs). A
+// wheel notch is queued here, keyed by the scrolled element's offset cell,
+// and eased in over the next frames by `clamp_scroll_position`.
+struct SmoothScroll {
+    /// Distance still to scroll.
+    left: Point<Pixels>,
+    /// When the last step was taken.
+    last: std::time::Instant,
+}
+
+thread_local! {
+    static SMOOTH_PENDING: RefCell<HashMap<usize, SmoothScroll>> = RefCell::new(HashMap::default());
+}
+
+fn smooth_scroll_on() -> bool {
+    crate::SMOOTH_SCROLL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn smooth_key(offset: &Rc<RefCell<Point<Pixels>>>) -> usize {
+    Rc::as_ptr(offset) as *const () as usize
+}
+
+/// Queues `delta` for `offset`; false if smooth scrolling is off.
+fn smooth_queue(offset: &Rc<RefCell<Point<Pixels>>>, delta: Point<Pixels>) -> bool {
+    if !smooth_scroll_on() {
+        return false;
+    }
+    SMOOTH_PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let e = p
+            .entry(smooth_key(offset))
+            .or_insert_with(|| SmoothScroll { left: Point::default(), last: std::time::Instant::now() });
+        // A notch the other way cancels what's left of the previous ones.
+        if !delta.y.is_zero() && (delta.y > px(0.)) != (e.left.y > px(0.)) {
+            e.left.y = px(0.);
+        }
+        if !delta.x.is_zero() && (delta.x > px(0.)) != (e.left.x > px(0.)) {
+            e.left.x = px(0.);
+        }
+        e.left.x += delta.x;
+        e.left.y += delta.y;
+    });
+    true
+}
+
+/// Takes this frame's share of the scroll queued for `offset`: the step, and
+/// whether more is left after it.
+fn smooth_step(offset: &Rc<RefCell<Point<Pixels>>>) -> Option<(Point<Pixels>, bool)> {
+    SMOOTH_PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let key = smooth_key(offset);
+        let e = p.get_mut(&key)?;
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(e.last).as_secs_f32().min(0.05);
+        e.last = now;
+        // Exponential ease-out: about 95% of the way in 150 ms.
+        let f = 1.0 - (-dt * 20.0).exp();
+        let step = point(e.left.x * f, e.left.y * f);
+        let rest = point(e.left.x - step.x, e.left.y - step.y);
+        if (rest.x.abs() < px(0.5) && rest.y.abs() < px(0.5)) || !smooth_scroll_on() {
+            let all = e.left;
+            p.remove(&key);
+            return Some((all, false));
+        }
+        e.left = rest;
+        Some((step, true))
+    })
+}
+
+/// Drops what's left to scroll on an axis that has reached its end.
+fn smooth_stop_axis(offset: &Rc<RefCell<Point<Pixels>>>, x: bool, y: bool) {
+    SMOOTH_PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let key = smooth_key(offset);
+        if let Some(e) = p.get_mut(&key) {
+            if x {
+                e.left.x = px(0.);
+            }
+            if y {
+                e.left.y = px(0.);
+            }
+            if e.left.x.is_zero() && e.left.y.is_zero() {
+                p.remove(&key);
+            }
+        }
+    });
+}
+
 const DRAG_THRESHOLD: f64 = 2.;
 // POROPATCH: was 500 ms; Poro shows descriptions as soon as an icon is hovered.
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(0);
@@ -1750,7 +1838,22 @@ impl Interactivity {
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
+            // LUMA PATCH: take this frame's share of a queued smooth scroll.
+            let offset_cell = scroll_offset.clone();
+            let smooth = smooth_step(&offset_cell);
             let mut scroll_offset = scroll_offset.borrow_mut();
+            if let Some((step, more)) = smooth {
+                scroll_offset.x += step.x;
+                scroll_offset.y += step.y;
+                if more {
+                    let hit_x = scroll_offset.x > px(0.) || scroll_offset.x < -scroll_max.width;
+                    let hit_y = scroll_offset.y > px(0.) || scroll_offset.y < -scroll_max.height;
+                    if hit_x || hit_y {
+                        smooth_stop_axis(&offset_cell, hit_x, hit_y);
+                    }
+                    window.request_animation_frame();
+                }
+            }
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.width, px(0.));
             if scroll_to_bottom {
@@ -2417,8 +2520,7 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
+                    let offset_cell = scroll_offset.clone();
                     let delta = event.delta.pixel_delta(line_height);
 
                     let mut delta_x = Pixels::ZERO;
@@ -2444,6 +2546,16 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    // LUMA PATCH: a mouse wheel notch glides (see `smooth_queue`).
+                    if matches!(event.delta, crate::ScrollDelta::Lines(_))
+                        && (!delta_x.is_zero() || !delta_y.is_zero())
+                        && smooth_queue(&offset_cell, point(delta_x, delta_y))
+                    {
+                        cx.notify(current_view);
+                        return;
+                    }
+                    let mut scroll_offset = offset_cell.borrow_mut();
+                    let old_scroll_offset = *scroll_offset;
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
