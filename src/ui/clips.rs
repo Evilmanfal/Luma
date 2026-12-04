@@ -163,7 +163,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let recent = if show_recent || leaving { recent_clips(this) } else { Vec::new() };
     let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animate())
         | menu_fx_note("view", this.view_open, this.settings.app.animate())
-        | menu_fx_note("more", this.more_open, this.settings.app.animate());
+        | menu_fx_note("more", this.more_open, this.settings.app.animate())
+        | chips_fading(this.settings.app.animate());
     if slide.is_some() || menus_moving {
         // Keep drawing until the slide ends (and then once more, to drop the list).
         window.request_animation_frame();
@@ -1503,6 +1504,42 @@ pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context
 /// The Games dropdown's tallest height (search box + a list that scrolls past this).
 const GAMES_PANEL_H: f32 = 330.;
 
+// --- Game chips fading as they're picked ---
+
+/// How long a games-filter chip takes to light up or go dark.
+const CHIP_FADE: std::time::Duration = std::time::Duration::from_millis(180);
+
+thread_local! {
+    /// Per chip (its id): whether it's picked, and when that last changed.
+    static CHIP_FX: std::cell::RefCell<std::collections::HashMap<String, (bool, std::time::Instant)>> = std::cell::RefCell::new(Default::default());
+}
+
+/// How lit a chip is (0 off, 1 picked), fading after it changes.
+fn chip_lit(id: &str, on: bool) -> f32 {
+    CHIP_FX.with(|m| {
+        let mut m = m.borrow_mut();
+        let t = match m.get(id) {
+            // Changed since last drawn: start fading now (none the first time).
+            Some((was, _)) if *was != on => {
+                m.insert(id.to_string(), (on, std::time::Instant::now()));
+                0.
+            }
+            Some((_, at)) => (at.elapsed().as_secs_f32() / CHIP_FADE.as_secs_f32()).min(1.),
+            None => {
+                m.insert(id.to_string(), (on, std::time::Instant::now() - CHIP_FADE));
+                1.
+            }
+        };
+        let e = if super::settings_page::animating() { 1. - (1. - t).powi(3) } else { 1. };
+        if on { e } else { 1. - e }
+    })
+}
+
+/// True while a chip is still fading (keep drawing).
+fn chips_fading(animate: bool) -> bool {
+    animate && CHIP_FX.with(|m| m.borrow().values().any(|(_, at)| at.elapsed() < CHIP_FADE + std::time::Duration::from_millis(20)))
+}
+
 /// "All games", one game's name, two names, or "3 games".
 fn games_label(games: &[String]) -> String {
     match games {
@@ -1522,6 +1559,8 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     let current = this.filter_games.clone();
     let pick = |id: SharedString, label: String, n: usize, on: bool| {
+        // Lit gradually after being picked or unpicked.
+        let lit = chip_lit(&id, on);
         div()
             .id(id)
             .flex()
@@ -1534,8 +1573,9 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .cursor_pointer()
             .border_1()
-            .when(on, |d| d.border_color(rgb(ACCENT)).bg(rgba(0xff5a3c1f)))
-            .when(!on, |d| d.border_color(rgb(BORDER_2)).bg(rgb(PANEL_2)).hover(|s| s.bg(rgb(BORDER))))
+            .border_color(rgb(mix(BORDER_2, ACCENT, lit)))
+            .bg(rgb(mix(PANEL_2, super::theme::blend(super::theme::resolve(PANEL), super::theme::resolve(ACCENT), 0.12), lit)))
+            .when(!on && lit == 0., |d| d.hover(|s| s.bg(rgb(BORDER))))
             .child(label)
             .child(div().text_color(rgb(MUTED)).font_weight(gpui::FontWeight::MEDIUM).child(n.to_string()))
     };
@@ -1557,12 +1597,18 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         let g2 = g.clone();
         chips = chips.child(pick(SharedString::from(format!("gp-{g}")), g, n, on).on_click(cx.listener(move |this, _, _, cx| {
             // Stays open, so more games can be picked.
-            match this.filter_games.iter().position(|x| x == &g2) {
+            let picked = match this.filter_games.iter().position(|x| x == &g2) {
                 Some(i) => {
                     this.filter_games.remove(i);
+                    false
                 }
-                None => this.filter_games.push(g2.clone()),
-            }
+                None => {
+                    this.filter_games.push(g2.clone());
+                    true
+                }
+            };
+            // Start its fade now, so the page keeps drawing until it's done.
+            CHIP_FX.with(|m| m.borrow_mut().insert(format!("gp-{g2}"), (picked, std::time::Instant::now())));
             cx.notify();
         })));
     }

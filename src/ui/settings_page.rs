@@ -45,6 +45,11 @@ fn pulsing(key: &str) -> Option<u32> {
     PULSES.with(|p| p.borrow().get(key).filter(|e| e.1.elapsed() < Duration::from_millis(700)).map(|e| e.0))
 }
 
+/// Whether animations are on (Settings → App → Animations, and not Performance mode).
+pub(super) fn animating() -> bool {
+    ANIMATE.get()
+}
+
 /// Turns the animations on or off everywhere (Settings → App → Animations).
 pub(super) fn set_animate(on: bool) {
     ANIMATE.set(on);
