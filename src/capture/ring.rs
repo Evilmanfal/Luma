@@ -252,6 +252,32 @@ mod tests {
     }
 
     #[test]
+    fn resize_keeps_what_is_buffered() {
+        let mut r = Ring::new(30, 25_000_000);
+        let push = |r: &mut Ring, from: i64, to: i64| {
+            for i in from..to {
+                let keep = r.keep;
+                r.video.push(pkt(i * SEC / 60, i % 60 == 0), keep);
+            }
+        };
+        // 40 s into a 30 s buffer: about 33 s kept (30 + 3 spare).
+        push(&mut r, 0, 40 * 60);
+        let span = |r: &Ring| (r.video.packets.back().unwrap().time - r.video.packets.front().unwrap().time) / SEC;
+        assert_eq!(span(&r), 33);
+        // Growing keeps those 33 s and fills up from there.
+        r.resize(120, 25_000_000);
+        assert_eq!(span(&r), 33);
+        push(&mut r, 40 * 60, 100 * 60);
+        // Everything since 7 s: nothing was dropped when it grew.
+        assert_eq!(span(&r), 93);
+        // Shrinking back trims on the next packet; a 30 s clip still fits.
+        r.resize(30, 25_000_000);
+        push(&mut r, 100 * 60, 101 * 60);
+        assert_eq!(span(&r), 33);
+        assert!(r.video.packets.front().unwrap().key);
+    }
+
+    #[test]
     fn size_limit_holds_without_keyframes() {
         let mut t = Track { max_bytes: 1_000, ..Default::default() };
         // Only the first packet is a keyframe: the time limit alone can't drop anything.
