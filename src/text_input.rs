@@ -4,12 +4,14 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds, ClipboardItem, Context,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::*;
+
+use crate::ui::theme::{rgb, rgba, ACCENT, MUTED, TEXT};
 
 actions!(
     text_input,
@@ -537,7 +539,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x5d626d).into())
+            (input.placeholder.clone(), rgb(MUTED).into())
         } else {
             (content, style.color)
         };
@@ -592,7 +594,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0xe9eaee),
+                    rgb(TEXT),
                 )),
             )
         } else {
@@ -608,7 +610,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x7b6cff55),
+                    rgba(ACCENT << 8 | 0x55),
                 )),
                 None,
             )
@@ -683,7 +685,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::submit))
             .line_height(px(20.))
             .text_size(px(14.))
-            .text_color(rgb(0xe9eaee))
+            .text_color(rgb(TEXT))
             .child(
                 // The surrounding search field draws the box and focus ring.
                 div()

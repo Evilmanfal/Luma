@@ -487,6 +487,13 @@ pub struct App {
     pub auto_update: bool,
     /// Buttons, switches and menus in Settings move when they're used.
     pub animations: bool,
+    /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own).
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "luma".into()
 }
 
 impl Default for App {
@@ -502,6 +509,7 @@ impl Default for App {
             notification_popups: true,
             auto_update: true,
             animations: true,
+            theme: default_theme(),
         }
     }
 }

@@ -78,6 +78,7 @@ fn ease_out(t: f32) -> f32 {
 
 /// A colour between `a` and `b`.
 pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let (a, b) = (super::theme::resolve(a), super::theme::resolve(b));
     let ch = |s: u32| {
         let (x, y) = ((a >> s) & 0xff, (b >> s) & 0xff);
         ((x as f32 + (y as f32 - x as f32) * t).round() as u32).min(255) << s
@@ -826,6 +827,20 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
     }))
 }
 
+/// Settings → App → Theme.
+fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let opts = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
+    dropdown(this, "theme", &this.settings.app.theme.clone(), opts, cx, |t, v| {
+        super::theme::set_theme(&v);
+        t.settings.app.theme = v;
+    })
+}
+
+thread_local! {
+    /// Room under each dropdown's button (by id), from the last frame.
+    static DROP_ROOM: RefCell<HashMap<&'static str, f32>> = RefCell::new(HashMap::new());
+}
+
 /// A button that opens a list to pick from. `id` names it in `settings_menu`.
 fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, current: &T, options: Vec<(String, T)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
     let open = this.settings_menu == Some(id);
@@ -857,7 +872,16 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             this.settings_menu = if this.settings_menu == Some(id) { None } else { Some(id) };
             cx.notify();
         }));
-    let mut holder = div().relative().child(button);
+    // How much room is under the button, to open the list upwards when it wouldn't fit.
+    let mut holder = div()
+        .relative()
+        .child(canvas(move |b, window, _| {
+            let below = f32::from(window.viewport_size().height) - f32::from(b.origin.y + b.size.height);
+            DROP_ROOM.with(|r| { r.borrow_mut().insert(id, below); });
+        }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+        .child(button);
+    let list_h = options.len() as f32 * 34. + 10.;
+    let upwards = DROP_ROOM.with(|r| r.borrow().get(id).is_some_and(|&below| below < list_h + 48.));
     if open {
         let mut list = div()
             .id(SharedString::from(format!("{id}-list")))
@@ -910,7 +934,9 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         } else {
             list.into_any_element()
         };
-        holder = holder.child(div().absolute().top(px(40.)).right_0().child(deferred(list).with_priority(1)));
+        let place = div().absolute().right_0();
+        let place = if upwards { place.bottom(px(40.)) } else { place.top(px(40.)) };
+        holder = holder.child(place.child(deferred(list).with_priority(1)));
     }
     holder
 }
@@ -1865,7 +1891,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
         )
         .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
-        .child(group("Look").child(switch("animations", "Animations", "Switches slide, picked options grow in, buttons flash and menus drop open in Settings", a.animations, cx, |t| t.settings.app.animations = !t.settings.app.animations)))
+        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(switch("animations", "Animations", "Switches slide, picked options grow in, buttons flash and menus drop open in Settings", a.animations, cx, |t| t.settings.app.animations = !t.settings.app.animations)))
         .child(
             group("Performance")
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
