@@ -57,8 +57,67 @@ fn source(name: &str) -> Option<String> {
         "window-restore" => stroke(r#"<rect x="5" y="8" width="11" height="11" rx="1"/><path d="M8 8V5h11v11h-3"/>"#),
         "window-close" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
+        "deco-dragons" => dragons(),
+        "deco-cracks" => cracks(),
+        // A six-sided badge: its fill and, separately, its edge.
+        "badge-fill" => filled(r#"<path d="M12 1.5 21.1 6.75v10.5L12 22.5 2.9 17.25V6.75z"/>"#),
+        "badge-edge" => r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round"><path d="M12 1.5 21.1 6.75v10.5L12 22.5 2.9 17.25V6.75z"/></svg>"##.to_string(),
         _ => return None,
     })
+}
+
+/// One coiled dragon, 200×200, head up and right: a scaled body winding down
+/// to the tail, a horned head, spines along its back and a few claws.
+/// Drawn as a mask, so the see-through parts read as lighter scales.
+const DRAGON: &str = r##"<symbol id="d" viewBox="0 0 200 200">
+<g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+<path id="b" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178"/>
+<use href="#b" stroke-width="27" opacity=".5"/>
+<use href="#b" stroke-width="19" stroke-dasharray="5 2" opacity=".95"/>
+<use href="#b" stroke-width="7" stroke-dasharray="2 2" opacity=".55"/>
+<use href="#b" stroke-width="7" stroke-dasharray="1.5 8" transform="translate(-12 -11)" opacity=".9"/>
+<path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="5" opacity=".9"/>
+<path d="M186 42c9-4 11-12 5-16M178 58c8 8 18 8 20 2" stroke-width="2" opacity=".75"/>
+</g>
+<path fill="#000" fill-rule="evenodd" d="M144 38 170 33 188 42 177 48 190 55 168 59 146 60 138 50zM171 44.5a2.6 2.6 0 1 0-5.2 0 2.6 2.6 0 1 0 5.2 0z"/>
+<path fill="#000" d="M157 37 168 16 163 37zM150 39 152 21 156 39zM140 44 132 30 145 41z"/>
+</symbol>"##;
+
+/// Dragons wound across a 1600×1000 page, like the print on a kit.
+fn dragons() -> String {
+    let at = [
+        (-120., -90., 2.9, 10.),
+        (430., 80., 2.3, -25.),
+        (1000., -160., 3.2, 35.),
+        (1240., 380., 2.7, -10.),
+        (80., 470., 2.8, 160.),
+        (680., 540., 2.4, 80.),
+        (820., 160., 1.6, 200.),
+        (-140., 260., 1.8, 250.),
+        (1400., 780., 1.7, 120.),
+    ];
+    let uses: String = at.iter().map(|(x, y, s, r)| format!(r##"<use href="#d" width="200" height="200" transform="translate({x} {y}) scale({s}) rotate({r} 100 100)"/>"##)).collect();
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><defs>{DRAGON}</defs>{uses}</svg>"##)
+}
+
+/// Thin cracks running across the page, branching as they go.
+fn cracks() -> String {
+    let lines = [
+        "M0 210 L140 190 220 240 360 220 430 300 600 280",
+        "M220 240 L240 330 200 420",
+        "M600 280 L700 230 820 260 900 200 1040 230",
+        "M820 260 L840 360 930 420 1000 520",
+        "M1040 230 L1180 300 1300 260 1460 330 1600 300",
+        "M1300 260 L1320 160 1420 90",
+        "M0 700 L120 660 260 700 330 640 480 690 560 780",
+        "M480 690 L520 600 640 560",
+        "M560 780 L700 760 780 840 960 820 1100 880 1240 850 1400 900 1600 860",
+        "M960 820 L1000 700 1120 640 1180 540",
+        "M1400 900 L1430 1000",
+        "M330 640 L300 520 350 430",
+    ];
+    let paths: String = lines.iter().map(|d| format!(r#"<path d="{d}"/>"#)).collect();
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">{paths}</svg>"##)
 }
 
 pub struct Icons;
@@ -78,3 +137,4 @@ impl AssetSource for Icons {
 pub fn icon(name: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(color)
 }
+

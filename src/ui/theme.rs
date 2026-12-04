@@ -47,13 +47,52 @@ pub const THEMES: [Theme; 9] = [
     Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x313244, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
 ];
 
-/// The picked theme (its place in THEMES, or CUSTOM).
+/// Kits: themes that aren't in the list. Each opens with a code typed as the
+/// custom theme's background colour, and some bring their own decoration.
+pub const KITS: [Theme; 2] = [
+    Theme { key: "kit-1", name: "Dragon Kit", bg: 0x0e1230, surface: 0x161b40, panel: 0x141938, panel_2: 0x1f2652, line: 0x1c2248, border: 0x283063, border_2: 0x323b75, text: 0xf3f1fb, soft: 0xc9c8e6, muted: 0x8a8cb8, accent: 0xff4f9a, accent_hover: 0xff74b0, red: 0xff5a6e, gold: 0xf6b24a, blue: 0x9aa6ff },
+    Theme { key: "kit-2", name: "Red Kit", bg: 0x12080a, surface: 0x1c0e11, panel: 0x190c0f, panel_2: 0x2a1216, line: 0x261014, border: 0x341a1e, border_2: 0x432126, text: 0xfaf6ef, soft: 0xe2d6cc, muted: 0x9e8a86, accent: 0xe31b3b, accent_hover: 0xf0405a, red: 0xff6b6b, gold: 0xf6eb61, blue: 0x00b2a9 },
+];
+
+/// A kit's code, hashed (FNV-1a of the code in capitals), so the codes
+/// themselves aren't written down anywhere.
+const KIT_CODES: [u64; 2] = [0xf701341f2497b44f, 0x08f9305640e7560e];
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// The kit a code typed in the background colour's box opens, if it's one.
+pub fn kit_for(code: &str) -> Option<&'static Theme> {
+    let code: String = code.trim().trim_start_matches('#').to_uppercase();
+    KIT_CODES.iter().position(|h| *h == fnv(&code)).map(|i| &KITS[i])
+}
+
+/// A preset or a kit, by its saved key.
+pub fn find(key: &str) -> Option<&'static Theme> {
+    THEMES.iter().chain(KITS.iter()).find(|t| t.key == key)
+}
+
+/// What's drawn behind the page for the picked theme.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Decor {
+    None,
+    Dragons,
+}
+
+pub fn decor() -> Decor {
+    if CURRENT.load(Ordering::Relaxed) == KIT_FIRST { Decor::Dragons } else { Decor::None }
+}
+
+/// The picked theme (its place in THEMES, CUSTOM, or a kit after it).
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
 /// The saved key of the theme the user makes in Settings.
 pub const CUSTOM_KEY: &str = "custom";
 /// Its place, after the presets.
 const CUSTOM: usize = THEMES.len();
+/// The first kit's place, after the custom theme.
+const KIT_FIRST: usize = CUSTOM + 1;
 
 /// Each colour role a theme sets: its label and hint in Settings, and Luma's
 /// own colour for it. The order is the order of a theme's colours everywhere.
@@ -116,7 +155,13 @@ thread_local! {
 /// Uses the theme saved as `key` (Luma's own if it isn't one of THEMES);
 /// with `animate`, the colours fade over from the theme before.
 pub fn set_theme(key: &str, animate: bool) {
-    let i = if key == CUSTOM_KEY { CUSTOM } else { THEMES.iter().position(|t| t.key == key).unwrap_or(0) };
+    let i = if key == CUSTOM_KEY {
+        CUSTOM
+    } else if let Some(k) = KITS.iter().position(|t| t.key == key) {
+        KIT_FIRST + k
+    } else {
+        THEMES.iter().position(|t| t.key == key).unwrap_or(0)
+    };
     let old = CURRENT.swap(i, Ordering::Relaxed);
     if old != i && animate && STARTED.get() {
         // Picked again mid-fade: start from the theme being left.
@@ -150,7 +195,13 @@ pub fn resolve(c: u32) -> u32 {
 
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
-    if i == CUSTOM { CUSTOM_COLORS[k].load(Ordering::Relaxed) } else { THEMES[i].colors()[k] }
+    if i == CUSTOM {
+        CUSTOM_COLORS[k].load(Ordering::Relaxed)
+    } else if i >= KIT_FIRST {
+        KITS[i - KIT_FIRST].colors()[k]
+    } else {
+        THEMES[i].colors()[k]
+    }
 }
 
 /// Which role one of Luma's colours plays (None: not one of them).
