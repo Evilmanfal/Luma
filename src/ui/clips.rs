@@ -158,12 +158,12 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let show_recent = show_top && !this.settings.clips.hide_recent;
     // Hidden or shown a moment ago: "Recent" slides out (or in) while the big
     // clip grows (or shrinks) into its room.
-    let slide = RECENT_SLIDE.get().filter(|(_, _, at)| at.elapsed() < RECENT_SLIDE_TIME && this.settings.app.animations).map(|(h, n, _)| (h, n));
+    let slide = RECENT_SLIDE.get().filter(|(_, _, at)| at.elapsed() < RECENT_SLIDE_TIME && this.settings.app.animate()).map(|(h, n, _)| (h, n));
     let leaving = show_top && slide.is_some_and(|(hidden, _)| hidden);
     let recent = if show_recent || leaving { recent_clips(this) } else { Vec::new() };
-    let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animations)
-        | menu_fx_note("view", this.view_open, this.settings.app.animations)
-        | menu_fx_note("more", this.more_open, this.settings.app.animations);
+    let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animate())
+        | menu_fx_note("view", this.view_open, this.settings.app.animate())
+        | menu_fx_note("more", this.more_open, this.settings.app.animate());
     if slide.is_some() || menus_moving {
         // Keep drawing until the slide ends (and then once more, to drop the list).
         window.request_animation_frame();
@@ -260,7 +260,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 /// controls, details and buttons under it. Click outside it, the X or Esc
 /// to close it.
 pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
-    let animate = this.settings.app.animations;
+    let animate = this.settings.app.animate();
     if menu_fx_note("more", this.more_open, animate) {
         window.request_animation_frame();
     }
@@ -460,7 +460,7 @@ struct PopoutLook {
 }
 
 fn popout_fx(this: &AppView, cx: &gpui::App) -> PopoutLook {
-    let animate = this.settings.app.animations;
+    let animate = this.settings.app.animate();
     let now = std::time::Instant::now();
     let current = this.popout.clone();
     let progress = |at: std::time::Instant, time: f32| (at.elapsed().as_secs_f32() / time).min(1.);
@@ -1813,7 +1813,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                             if this.clips_ui.dragging {
                                 return;
                             }
-                            if *hovered && video && this.settings.clips.autoplay_hover {
+                            if *hovered && video && this.settings.clips.autoplay_hover && !super::perf_mode() {
                                 hover_start(this, path.clone(), cx);
                             } else if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
                                 hover_stop(this, window);
@@ -2398,7 +2398,7 @@ const MONTH_PICK_ROOM: f32 = 32.;
 fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
     use gpui::{Animation, AnimationExt};
     let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
-    let time = std::time::Duration::from_millis(if visible { 280 } else { 200 });
+    let time = std::time::Duration::from_millis(if super::perf_mode() { 1 } else if visible { 280 } else { 200 });
     // When it last appeared or went away (nothing yet: it has never shown).
     let turn = {
         let mut seen = this.clips_ui.month_pick.borrow_mut();
@@ -2601,7 +2601,7 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
 /// the focused one and nothing is open over the page; it stops otherwise.
 fn hero_autoplay(this: &mut AppView, hero: Option<&Clip>, window: &mut Window, cx: &mut Context<AppView>) {
     let want = hero
-        .filter(|c| this.settings.clips.autoplay_big && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
+        .filter(|c| this.settings.clips.autoplay_big && !super::perf_mode() && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
         .map(|c| c.path.clone());
     if this.hero_preview.as_ref().map(|h| &h.path) == want.as_ref() {
         return;

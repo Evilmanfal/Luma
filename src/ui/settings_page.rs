@@ -443,7 +443,7 @@ fn level_bar(v: u32) -> Div {
 }
 
 pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    ANIMATE.set(this.settings.app.animations);
+    ANIMATE.set(this.settings.app.animate());
     SLID.with(|s| s.borrow_mut().clear());
     let current = this.settings_section;
     // The section list stays put; it only scrolls by itself in a window too short for it.
@@ -1890,9 +1890,40 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                 .child(switch("autofocus", "Auto focus", "Bring Luma to the front when your game closes", a.auto_focus, cx, |t| t.settings.app.auto_focus = !t.settings.app.auto_focus)),
         )
         .child(group("Privacy").child(switch("streamer", "Streamer mode", "Hide your name, email and folder paths on screen", a.streamer_mode, cx, |t| t.settings.app.streamer_mode = !t.settings.app.streamer_mode)))
-        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(switch("animations", "Animations", "Switches slide, picked options grow in, buttons flash and menus drop open in Settings", a.animations, cx, |t| t.settings.app.animations = !t.settings.app.animations)))
+        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(switch(
+            "animations",
+            "Animations",
+            if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },
+            a.animate(),
+            cx,
+            |t| {
+                if !t.settings.app.performance_mode {
+                    t.settings.app.animations = !t.settings.app.animations;
+                }
+            },
+        )))
         .child(
             group("Performance")
+                .child(switch(
+                    "perfmode",
+                    "Performance mode",
+                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves and live sound meters",
+                    a.performance_mode,
+                    cx,
+                    |t| t.settings.app.performance_mode = !t.settings.app.performance_mode,
+                ))
+                .child(switch(
+                    "smoothscroll",
+                    "Smooth scrolling",
+                    if a.performance_mode { "Off while Performance mode is on" } else { "The mouse wheel glides instead of jumping" },
+                    a.smooth_scrolling && !a.performance_mode,
+                    cx,
+                    |t| {
+                        if !t.settings.app.performance_mode {
+                            t.settings.app.smooth_scrolling = !t.settings.app.smooth_scrolling;
+                        }
+                    },
+                ))
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
                     t.settings.app.disable_game_mode = !t.settings.app.disable_game_mode;
                     if !t.settings.app.disable_game_mode {
