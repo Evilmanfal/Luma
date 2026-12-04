@@ -1945,7 +1945,7 @@ impl Render for AppView {
             }
             Page::Editor => editor::render(self, window, cx),
             Page::Medal => medal_page::render(self, window, cx),
-            Page::Settings => settings_page::render(self, cx),
+            Page::Settings => settings_page::render(self, window, cx),
         };
         let scroll_body = div()
             .id(match self.page {

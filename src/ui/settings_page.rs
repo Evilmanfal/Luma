@@ -447,7 +447,11 @@ fn level_bar(v: u32) -> Div {
     div().w(px(110.)).h(px(6.)).rounded(px(3.)).bg(rgb(PANEL_2)).child(div().h_full().rounded(px(3.)).bg(rgb(ACCENT)).w(px(110.0 * (v as f32 / 1000.0).min(1.0))))
 }
 
-pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+/// Below this window width the right-hand summary column is dropped, so the
+/// settings themselves keep room (about 560 px) instead of getting squeezed.
+const SIDE_MIN_WINDOW_W: f32 = 1200.;
+
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     ANIMATE.set(this.settings.app.animate());
     SLID.with(|s| s.borrow_mut().clear());
     let current = this.settings_section;
@@ -497,7 +501,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         }
         d.into_any_element()
     };
-    let side = side_for(this, current);
+    let side = if f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W { side_for(this, current) } else { None };
     let body: AnyElement = match current {
         Section::Recorder => recorder(this, cx),
         Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
