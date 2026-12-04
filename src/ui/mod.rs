@@ -85,7 +85,8 @@ pub struct AppView {
     pub inject_note: Option<String>,
 
     // Clips page
-    pub filter_game: Option<String>,
+    /// The games the Clips page shows (empty: all of them).
+    pub filter_games: Vec<String>,
     pub favorites_only: bool,
     pub search: Entity<TextInput>,
     /// The Clips page's Games filter dropdown: open or not, and its search box.
@@ -349,7 +350,7 @@ impl AppView {
             event_stop: None,
             event_tx,
             inject_note: None,
-            filter_game: None,
+            filter_games: Vec::new(),
             favorites_only: false,
             search,
             games_open: false,

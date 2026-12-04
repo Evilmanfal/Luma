@@ -70,7 +70,7 @@ fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
         .library
         .clips
         .iter()
-        .filter(|c| this.filter_game.as_ref().map(|g| &c.game == g).unwrap_or(true))
+        .filter(|c| this.filter_games.is_empty() || this.filter_games.contains(&c.game))
         .filter(|c| !this.favorites_only || c.favorite)
         .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
@@ -1180,12 +1180,12 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     }
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
-    let mut label = this.filter_game.clone().unwrap_or_else(|| "All games".into());
+    let mut label = games_label(&this.filter_games);
     // The Favourites filter lives in this dropdown: the button says when it's on.
     if this.favorites_only {
         label.push_str(" · Favourites");
     }
-    let filtering = this.filter_game.is_some() || this.favorites_only;
+    let filtering = !this.filter_games.is_empty() || this.favorites_only;
     let (_, gt) = menu_fx("games");
     // How lit the button is: fully when filtering, else with the menu.
     let lit = if filtering { 1. } else if open { gt } else { 1. - gt };
@@ -1503,13 +1503,24 @@ pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context
 /// The Games dropdown's tallest height (search box + a list that scrolls past this).
 const GAMES_PANEL_H: f32 = 330.;
 
+/// "All games", one game's name, two names, or "3 games".
+fn games_label(games: &[String]) -> String {
+    match games {
+        [] => "All games".into(),
+        [g] => g.clone(),
+        [a, b] => format!("{a}, {b}"),
+        _ => format!("{} games", games.len()),
+    }
+}
+
 /// The Games dropdown: a search box, "All games", and each game with its clip
-/// count. Picking one filters the clips and closes it.
+/// count. Clicking games picks or unpicks them (several at once); "All games"
+/// clears them.
 fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let query = this.games_search.read(cx).text().trim().to_lowercase();
     let total = this.library.clips.len();
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
-    let current = this.filter_game.clone();
+    let current = this.filter_games.clone();
     let pick = |id: SharedString, label: String, n: usize, on: bool| {
         div()
             .id(id)
@@ -1530,8 +1541,8 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     };
     let mut chips = div().flex().flex_wrap().gap(px(8.));
     if query.is_empty() || "all games".contains(&query) {
-        chips = chips.child(pick("gp-all".into(), "All games".into(), total, current.is_none()).on_click(cx.listener(|this, _, _, cx| {
-            this.filter_game = None;
+        chips = chips.child(pick("gp-all".into(), "All games".into(), total, current.is_empty()).on_click(cx.listener(|this, _, _, cx| {
+            this.filter_games.clear();
             this.games_open = false;
             cx.notify();
         })));
@@ -1542,11 +1553,16 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
             continue;
         }
         any = true;
-        let on = current.as_deref() == Some(g.as_str());
+        let on = current.contains(&g);
         let g2 = g.clone();
         chips = chips.child(pick(SharedString::from(format!("gp-{g}")), g, n, on).on_click(cx.listener(move |this, _, _, cx| {
-            this.filter_game = Some(g2.clone());
-            this.games_open = false;
+            // Stays open, so more games can be picked.
+            match this.filter_games.iter().position(|x| x == &g2) {
+                Some(i) => {
+                    this.filter_games.remove(i);
+                }
+                None => this.filter_games.push(g2.clone()),
+            }
             cx.notify();
         })));
     }
@@ -1909,11 +1925,11 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
     let mut holder = div().relative().child(btn);
     if open {
         let (shown, items) = quick_items(this, cx);
-        let filter = match (&this.filter_game, this.favorites_only) {
-            (Some(g), true) => format!("{g} · Favourites"),
-            (Some(g), false) => g.clone(),
-            (None, true) => "Favourites".into(),
-            (None, false) => "All games".into(),
+        let filter = match (this.filter_games.is_empty(), this.favorites_only) {
+            (false, true) => format!("{} · Favourites", games_label(&this.filter_games)),
+            (false, false) => games_label(&this.filter_games),
+            (true, true) => "Favourites".into(),
+            (true, false) => "All games".into(),
         };
         let current = current.to_path_buf();
         let list = gpui::uniform_list(
