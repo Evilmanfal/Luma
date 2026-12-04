@@ -25,9 +25,10 @@ const DOWNLOAD: &str = "https://github.com/Evilmanfal/Luma/releases";
 /// What the status says.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Presence {
-    /// First line, e.g. "Playing VALORANT".
+    /// First line, e.g. "VALORANT with Luma". It's also what shows
+    /// under your name in member lists (instead of just "Luma").
     pub details: String,
-    /// Second line, e.g. "Clipping with Luma · 3 clips".
+    /// Second line, e.g. "3 clips saved" (empty: none).
     pub state: String,
     /// Unix time it started (Discord counts up from it), if any.
     pub start: Option<i64>,
@@ -112,10 +113,14 @@ impl Conn {
         let activity = p.map(|p| {
             let mut a = json!({
                 "details": p.details,
-                "state": p.state,
+                // Member lists show the first line, not the app's name.
+                "status_display_type": 2,
                 "assets": { "large_image": ICON, "large_text": "Luma" },
                 "buttons": [{ "label": "Get Luma", "url": DOWNLOAD }],
             });
+            if p.state.chars().count() >= 2 {
+                a["state"] = json!(p.state);
+            }
             if let Some(s) = p.start {
                 a["timestamps"] = json!({ "start": s });
             }

@@ -772,15 +772,15 @@ impl AppView {
     fn update_discord(&self) {
         let p = match &self.game {
             Some(g) => {
-                let doing = if self.recorder.is_recording() { "Clipping with Luma" } else { "Luma isn't recording" };
-                let state = match self.game_clips {
-                    0 => doing.to_string(),
-                    1 => format!("{doing} · 1 clip"),
-                    n => format!("{doing} · {n} clips"),
+                let state = match (self.recorder.is_recording(), self.game_clips) {
+                    (false, _) => "Not recording".to_string(),
+                    (true, 0) => "Recording".to_string(),
+                    (true, 1) => "1 clip saved".to_string(),
+                    (true, n) => format!("{n} clips saved"),
                 };
-                Some(crate::discord::Presence { details: format!("Playing {}", g.name), state, start: Some(self.game_since) })
+                Some(crate::discord::Presence { details: format!("{} with Luma", g.name), state, start: Some(self.game_since) })
             }
-            None if !self.in_tray => Some(crate::discord::Presence { details: "Browsing clips".into(), state: "In Luma".into(), start: None }),
+            None if !self.in_tray => Some(crate::discord::Presence { details: "Browsing clips in Luma".into(), state: String::new(), start: None }),
             None => None,
         };
         crate::discord::set(p);
