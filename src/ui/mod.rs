@@ -1856,7 +1856,10 @@ impl AppView {
                     .gap(px(8.))
                     .text_size(px(19.))
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .child(icons::icon("sparkle", 18., rgb(ACCENT)))
+                    .child(match theme::decor() {
+                        theme::Decor::Dragons => kit_badge().into_any_element(),
+                        theme::Decor::None => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
+                    })
                     .child("Luma"),
             )
             .child(
@@ -2182,6 +2185,7 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
+            .children(decor_layer())
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
@@ -2290,6 +2294,32 @@ pub fn perf_mode() -> bool {
 }
 
 pub type Shared<T> = Arc<Mutex<T>>;
+
+/// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
+/// with an accent edge and the letters in it.
+fn kit_badge() -> gpui::Div {
+    let layer = |name: &'static str, c| icons::icon(name, 26., c).absolute().top_0().left_0();
+    div()
+        .relative()
+        .size(px(26.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(layer("badge-fill", gpui::rgb(0x111111)))
+        .child(layer("badge-edge", rgb(ACCENT)))
+        .child(div().relative().text_size(px(8.5)).font_weight(gpui::FontWeight::EXTRA_BOLD).italic().text_color(gpui::rgb(0xffffff)).child("PRX"))
+}
+
+/// The picked theme's decoration, behind everything: for the Dragon Kit,
+/// faint dragons wound across the page and thin cracks through them.
+fn decor_layer() -> Option<gpui::Div> {
+    if theme::decor() != theme::Decor::Dragons {
+        return None;
+    }
+    let art = |name: &'static str, c: u32| gpui::svg().path(format!("icons/{name}.svg")).absolute().top_0().left_0().size_full().text_color(rgba(c));
+    Some(div().absolute().top_0().left_0().size_full().child(art("deco-cracks", GOLD << 8 | 0x2e)).child(art("deco-dragons", BLUE << 8 | 0x1c)))
+}
 
 fn logo() -> Arc<gpui::Image> {
     static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
