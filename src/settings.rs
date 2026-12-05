@@ -318,6 +318,12 @@ pub struct AutoClip {
     pub before_secs: u32,
     pub after_secs: u32,
     pub kills: bool,
+    /// Kills a moment needs to be clipped: 1 = every kill, 2 = double kills
+    /// and up, ... 5 = aces only. Counted per round where the game reports
+    /// rounds (Valorant, CS2), else among kills close together.
+    pub min_kills: u32,
+    /// Old switch ("Only multi-kills"), read once and turned into `min_kills`.
+    #[serde(skip_serializing)]
     pub multi_kills_only: bool,
     pub deaths: bool,
     pub assists: bool,
@@ -336,6 +342,7 @@ impl Default for AutoClip {
             before_secs: 15,
             after_secs: 5,
             kills: true,
+            min_kills: 1,
             multi_kills_only: false,
             deaths: false,
             assists: false,
@@ -587,6 +594,11 @@ pub fn load() -> Settings {
     if s.voice.phrase.eq_ignore_ascii_case("Reel clip that") {
         s.voice.phrase = "Luma clip that".into();
     }
+    // "Only multi-kills" became "Kills for a clip: 2+".
+    if std::mem::take(&mut s.autoclip.multi_kills_only) {
+        s.autoclip.min_kills = s.autoclip.min_kills.max(2);
+    }
+    s.autoclip.min_kills = s.autoclip.min_kills.clamp(1, 5);
     s
 }
 

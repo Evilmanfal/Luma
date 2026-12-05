@@ -79,7 +79,6 @@ pub const ROUND_BUFFER_SECS: u32 = 120;
 /// Groups events and decides when a clip should be saved.
 pub struct AutoClipper {
     pending: Option<Pending>,
-    kills_in_group: u32,
     /// The game reports rounds: a group waits for its round to end.
     rounds: bool,
     kills_in_round: u32,
@@ -106,13 +105,13 @@ pub struct ClipPlan {
 
 impl AutoClipper {
     pub fn new() -> Self {
-        AutoClipper { pending: None, kills_in_group: 0, rounds: false, kills_in_round: 0, round_over: false }
+        AutoClipper { pending: None, rounds: false, kills_in_round: 0, round_over: false }
     }
 
     pub fn wanted(cfg: &AutoClip, kind: &EventKind) -> bool {
         match kind {
-            EventKind::Kill => cfg.kills && !cfg.multi_kills_only,
-            EventKind::MultiKill(_) | EventKind::Ace => cfg.kills,
+            // Every kill joins its group; `min_kills` is checked when the group is saved.
+            EventKind::Kill | EventKind::MultiKill(_) | EventKind::Ace => cfg.kills,
             EventKind::Death => cfg.deaths,
             EventKind::Assist => cfg.assists,
             EventKind::RoundWin => cfg.round_wins,
@@ -157,14 +156,9 @@ impl AutoClipper {
         if !cfg.enabled {
             return;
         }
-        let counts = Self::wanted(cfg, &ev.kind) || (cfg.multi_kills_only && ev.kind == EventKind::Kill);
-        if !counts {
-            return;
+        if Self::wanted(cfg, &ev.kind) {
+            self.add(ev);
         }
-        if matches!(ev.kind, EventKind::Kill | EventKind::MultiKill(_)) || (self.rounds && ev.kind == EventKind::Ace) {
-            self.kills_in_group += 1;
-        }
-        self.add(ev);
     }
 
     fn add(&mut self, ev: GameEvent) {
@@ -202,10 +196,10 @@ impl AutoClipper {
             0
         };
         let p = self.pending.take()?;
-        let kills = std::mem::take(&mut self.kills_in_group);
-        // "Multi-kills only": a group of plain kills needs at least two.
-        let only_single_kills = p.events.iter().all(|e| matches!(e.kind, EventKind::Kill | EventKind::RoundWin));
-        if cfg.multi_kills_only && only_single_kills && kills < 2 && p.events.iter().any(|e| e.kind == EventKind::Kill) {
+        let kills = group_kills(&p.events);
+        // Too few kills for a clip, and nothing else worth one in the group.
+        let other = p.events.iter().any(|e| !is_kill(&e.kind));
+        if kills < cfg.min_kills && !other {
             return None;
         }
         let clip_start = p.first - std::time::Duration::from_secs(cfg.before_secs as u64);
@@ -229,6 +223,28 @@ impl AutoClipper {
         let events = p.events.iter().map(|e| (e.at.saturating_duration_since(clip_start).as_secs_f64(), e.kind.label())).collect();
         Some(ClipPlan { game: p.events[0].game.clone(), before, after, trigger, events })
     }
+}
+
+fn is_kill(k: &EventKind) -> bool {
+    matches!(k, EventKind::Kill | EventKind::MultiKill(_) | EventKind::Ace)
+}
+
+/// How many kills a group stands for. Valorant and CS2 send one event per
+/// kill, already counted for the round (Kill, MultiKill(2), ... Ace).
+/// League sends a Kill per kill plus separate Multikill and Ace events.
+/// The larger of "plain kills" and "highest count reached" fits both.
+fn group_kills(events: &[GameEvent]) -> u32 {
+    let plain = events.iter().filter(|e| e.kind == EventKind::Kill).count() as u32;
+    let reached = events
+        .iter()
+        .map(|e| match e.kind {
+            EventKind::MultiKill(n) => n,
+            EventKind::Ace => 5,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    plain.max(reached)
 }
 
 /// Starts the right event sources for a game. Events arrive on `tx`.
@@ -348,6 +364,62 @@ mod tests {
         assert!(a.poll(&cfg, 120).is_none());
         a.push(&cfg, ev(EventKind::RoundTracking(false), 0));
         assert!(a.poll(&cfg, 120).is_some());
+    }
+
+    #[test]
+    fn rounds_below_the_kill_minimum_are_skipped() {
+        let cfg = AutoClip { min_kills: 3, ..Default::default() };
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 60));
+        a.push(&cfg, ev(EventKind::Kill, 20));
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        assert!(a.poll(&cfg, 120).is_none(), "a 2K is under 3+");
+        for s in [30, 20, 10] {
+            a.push(&cfg, ev(EventKind::Kill, s));
+        }
+        a.push(&cfg, ev(EventKind::RoundEnd { won: false }, 0));
+        assert_eq!(a.poll(&cfg, 120).unwrap().events.len(), 3, "a 3K makes it");
+    }
+
+    #[test]
+    fn aces_only() {
+        let cfg = AutoClip { min_kills: 5, ..Default::default() };
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 60));
+        for s in [40, 30, 20, 10] {
+            a.push(&cfg, ev(EventKind::Kill, s));
+        }
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        assert!(a.poll(&cfg, 120).is_none(), "a 4K is not an ace");
+        for s in [50, 40, 30, 20, 10] {
+            a.push(&cfg, ev(EventKind::Kill, s));
+        }
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        assert_eq!(a.poll(&cfg, 120).unwrap().trigger, "ace");
+    }
+
+    #[test]
+    fn league_style_kills_count_once() {
+        // League sends a Kill per kill and a separate Multikill event.
+        let cfg = AutoClip { min_kills: 2, after_secs: 0, ..Default::default() };
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        assert!(a.poll(&cfg, 60).is_none(), "one kill is under 2+");
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        a.push(&cfg, ev(EventKind::Kill, 8));
+        a.push(&cfg, ev(EventKind::MultiKill(2), 8));
+        assert_eq!(group_kills(&a.pending.as_ref().unwrap().events), 2);
+        assert!(a.poll(&cfg, 60).is_some());
+    }
+
+    #[test]
+    fn other_moments_still_clip_under_the_minimum() {
+        let cfg = AutoClip { min_kills: 3, after_secs: 0, ..Default::default() };
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        a.push(&cfg, ev(EventKind::Objective("Baron".into()), 8));
+        assert!(a.poll(&cfg, 60).is_some());
     }
 
     #[test]

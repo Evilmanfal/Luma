@@ -1802,7 +1802,10 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             group("")
                 .child(switch("ac-on", "Auto-clipping", "", ac.enabled, cx, |t| t.settings.autoclip.enabled = !t.settings.autoclip.enabled))
                 .child(switch("ac-kills", "Kills", "", ac.kills, cx, |t| t.settings.autoclip.kills = !t.settings.autoclip.kills))
-                .child(switch("ac-multi", "Only multi-kills", "Skip single kills", ac.multi_kills_only, cx, |t| t.settings.autoclip.multi_kills_only = !t.settings.autoclip.multi_kills_only))
+                .child(
+                    setting_row("Kills for a clip", "In one round (Valorant, CS2), or close together")
+                        .child(choices("ac-min-kills", ac.min_kills, &[("1", 1), ("2+", 2), ("3+", 3), ("4+", 4), ("5", 5)], cx, |t, v| t.settings.autoclip.min_kills = v)),
+                )
                 .child(switch("ac-assists", "Assists", "League of Legends", ac.assists, cx, |t| t.settings.autoclip.assists = !t.settings.autoclip.assists))
                 .child(switch("ac-deaths", "Deaths", "", ac.deaths, cx, |t| t.settings.autoclip.deaths = !t.settings.autoclip.deaths))
                 .child(switch("ac-rounds", "Round wins", "Counter-Strike 2, Valorant", ac.round_wins, cx, |t| t.settings.autoclip.round_wins = !t.settings.autoclip.round_wins))
