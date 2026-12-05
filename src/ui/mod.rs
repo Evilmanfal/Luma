@@ -2349,8 +2349,12 @@ pub fn perf_mode() -> bool {
 pub type Shared<T> = Arc<Mutex<T>>;
 
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
-/// with an accent edge and the letters in it.
+/// with an accent edge and the letters in it (or your own picture, see
+/// `local_kit_badge`).
 fn kit_badge() -> gpui::Div {
+    if let Some(picture) = local_kit_badge() {
+        return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full().rounded_full().object_fit(gpui::ObjectFit::Contain));
+    }
     let layer = |name: &'static str, c| icons::icon(name, 26., c).absolute().top_0().left_0();
     div()
         .relative()
@@ -2362,6 +2366,19 @@ fn kit_badge() -> gpui::Div {
         .child(layer("badge-fill", gpui::rgb(0x111111)))
         .child(layer("badge-edge", rgb(ACCENT)))
         .child(div().relative().text_size(px(8.5)).font_weight(gpui::FontWeight::EXTRA_BOLD).italic().text_color(gpui::rgb(0xffffff)).child("PRX"))
+}
+
+/// A badge picture of your own for the Dragon Kit: `kit-badge.png` in Luma's
+/// data folder, shown instead of the six-sided badge when it's there. It's
+/// never part of Luma itself (looked for once, at the first use).
+fn local_kit_badge() -> Option<Arc<gpui::Image>> {
+    static BADGE: std::sync::OnceLock<Option<Arc<gpui::Image>>> = std::sync::OnceLock::new();
+    BADGE
+        .get_or_init(|| {
+            let bytes = std::fs::read(crate::paths::data_dir().join("kit-badge.png")).ok()?;
+            Some(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)))
+        })
+        .clone()
 }
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
