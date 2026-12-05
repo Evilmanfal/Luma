@@ -1863,6 +1863,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.clips_ui.press_on_item = true))
                     .on_hover(cx.listener({
                         let path = c.path.clone();
                         let video = !c.screenshot;
@@ -2273,6 +2274,8 @@ pub struct ClipsUi {
     grid_x: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
     /// A box just ended: the click that ends it doesn't also open or pick a clip.
     swallow_click: bool,
+    /// The press was on a clip (not empty grid).
+    press_on_item: bool,
     /// The month (year, month) the mouse is on in the grid: its "Select" shows.
     hover_month: Option<(i32, u32)>,
     /// Each month heading's select circle: shown or not, since when, and a
@@ -2351,9 +2354,15 @@ fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
     if this.clips_ui.drag_start.take().is_none() {
         return;
     }
+    let on_item = std::mem::take(&mut this.clips_ui.press_on_item);
     if std::mem::take(&mut this.clips_ui.dragging) {
         this.clips_ui.swallow_click = true;
         this.clips_ui.cells.clear();
+        cx.notify();
+    } else if !on_item && this.select_mode {
+        // A click on empty space between the clips: unpick them all, like
+        // File Explorer.
+        end_select(this);
         cx.notify();
     }
 }
