@@ -2238,7 +2238,7 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
-            .children(decor_layer(window))
+            .children(decor_layer(window, self.hwnd))
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
@@ -2366,20 +2366,28 @@ fn kit_badge() -> gpui::Div {
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
 /// faint dragons wound across the page and thin cracks through them.
-fn decor_layer(window: &Window) -> Option<gpui::Div> {
+fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
         return None;
     }
-    // Drawn at a few fixed sizes (400 px steps, the page's 16:10 shape,
-    // covering the window) and cropped to it: a drawing is kept per exact
-    // size, so following the window's size redrew every layer on every frame
-    // of a resize and froze it.
+    // Drawn once at the size of the monitor (the page's 16:10 shape, covering
+    // it) and cropped to the window, so resizing never redraws it: a drawing
+    // is kept per exact size, and redrawing these layers (the cut-outs
+    // especially) took up to a second, which froze a resize.
     const STEP: f32 = 400.;
     let view = window.viewport_size();
     let (vw, vh) = (f32::from(view.width), f32::from(view.height));
-    let w = ((vw.max(vh * 1.6) / STEP).ceil() * STEP).max(STEP);
+    let scale = window.scale_factor().max(0.1);
+    let (mw, mh) = hwnd.map(|h| {
+        let (_, _, w, h) = crate::win::monitor_rect_of(h);
+        (w as f32 / scale, h as f32 / scale)
+    }).unwrap_or((vw, vh));
+    let (cw, ch) = (vw.max(mw), vh.max(mh));
+    let w = ((cw.max(ch * 1.6) / STEP).ceil() * STEP).max(STEP);
     let h = w / 1.6;
-    let (left, top) = ((vw - w) / 2., (vh - h) / 2.);
+    // On whole pixels: layout rounds each edge, so a part-pixel position
+    // made the size a pixel off now and then, and that's a new drawing.
+    let (left, top) = ((((vw - w) / 2.) * scale).round() / scale, (((vh - h) / 2.) * scale).round() / scale);
     let art = |name: &'static str, c: gpui::Rgba| gpui::svg().path(format!("icons/{name}.svg")).absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).text_color(c);
     // White on top of the dragons, like the jersey's print (white whatever
     // the kit's colours, as on the shirt).
