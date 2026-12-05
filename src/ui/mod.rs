@@ -1922,7 +1922,7 @@ impl AppView {
                     .text_size(px(19.))
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(match theme::decor() {
-                        theme::Decor::Dragons => kit_badge().into_any_element(),
+                        theme::Decor::Dragons => kit_badge(window.scale_factor()).into_any_element(),
                         theme::Decor::None => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
                     .child("Luma"),
@@ -2372,9 +2372,9 @@ pub type Shared<T> = Arc<Mutex<T>>;
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
 /// with an accent edge and the letters in it (or your own picture, see
 /// `local_kit_badge`).
-fn kit_badge() -> gpui::Div {
-    if let Some(picture) = local_kit_badge() {
-        return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full().rounded_full().object_fit(gpui::ObjectFit::Contain));
+fn kit_badge(scale: f32) -> gpui::Div {
+    if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {
+        return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full());
     }
     let layer = |name: &'static str, c| icons::icon(name, 26., c).absolute().top_0().left_0();
     div()
@@ -2391,19 +2391,37 @@ fn kit_badge() -> gpui::Div {
 
 /// A badge picture of your own for the Dragon Kit: `kit-badge.png` in Luma's
 /// data folder, shown instead of the six-sided badge when it's there. It's
-/// never part of Luma itself (looked for once, at the first use).
-fn local_kit_badge() -> Option<Arc<gpui::Image>> {
-    static BADGE: std::sync::OnceLock<Option<Arc<gpui::Image>>> = std::sync::OnceLock::new();
-    BADGE
-        .get_or_init(|| {
-            let bytes = std::fs::read(crate::paths::data_dir().join("kit-badge.png")).ok()?;
-            Some(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)))
-        })
-        .clone()
+/// never part of Luma itself. Shrunk once to exactly `px` pixels with a
+/// high-quality filter (shrinking a big picture on the fly looks blocky), and
+/// cut to a circle with a smooth edge.
+fn local_kit_badge(px: u32) -> Option<Arc<gpui::RenderImage>> {
+    use std::sync::Mutex;
+    static BADGE: Mutex<Option<(u32, Option<Arc<gpui::RenderImage>>)>> = Mutex::new(None);
+    let mut kept = BADGE.lock().ok()?;
+    if let Some((size, picture)) = kept.as_ref() {
+        if *size == px {
+            return picture.clone();
+        }
+    }
+    let picture = (|| {
+        let source = image::open(crate::paths::data_dir().join("kit-badge.png")).ok()?.to_rgba8();
+        let px = px.max(8);
+        let mut small = image::imageops::resize(&source, px, px, image::imageops::FilterType::Lanczos3);
+        let c = px as f32 / 2.;
+        for (x, y, p) in small.enumerate_pixels_mut() {
+            // Coverage of a circle filling the square, so the edge is smooth.
+            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+            let cover = (c - d + 0.5).clamp(0., 1.);
+            p.0[3] = (p.0[3] as f32 * cover).round() as u8;
+            // GPUI's pictures are BGRA.
+            p.0.swap(0, 2);
+        }
+        Some(Arc::new(gpui::RenderImage::new([image::Frame::new(small)])))
+    })();
+    *kept = Some((px, picture.clone()));
+    picture
 }
 
-/// The picked theme's decoration, behind everything: for the Dragon Kit,
-/// faint dragons wound across the page and thin cracks through them.
 /// Running a test build: straight from the project's build folder
 /// (target/release or target/debug), not an installed or downloaded copy.
 fn is_test_build() -> bool {
@@ -2415,6 +2433,8 @@ fn is_test_build() -> bool {
     })
 }
 
+/// The picked theme's decoration, behind everything: for the Dragon Kit,
+/// faint dragons wound across the page and thin cracks through them.
 fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
         return None;
