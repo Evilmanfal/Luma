@@ -139,7 +139,8 @@ pub fn processes() -> Vec<Process> {
     out
 }
 
-/// The biggest visible top-level window of a process (its main game window).
+/// The biggest visible top-level window of a process (its main game window),
+/// minimized ones counted at their normal size.
 pub fn main_window_of(pid: u32) -> Option<Hwnd> {
     struct Search {
         pid: u32,
@@ -152,6 +153,15 @@ pub fn main_window_of(pid: u32) -> Option<Hwnd> {
         if pid == s.pid && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
             let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             GetWindowRect(h, &mut r);
+            // Minimized (alt-tabbed out of a game): its size is a tiny title
+            // bar, so measure the size it has when it's back on screen.
+            if IsIconic(h) != 0 {
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(h, &mut wp) != 0 {
+                    r = wp.rcNormalPosition;
+                }
+            }
             let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
             if area > 200 * 200 && s.best.map(|(_, a)| area > a).unwrap_or(true) {
                 s.best = Some((h as Hwnd, area));
