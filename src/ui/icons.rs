@@ -59,6 +59,7 @@ fn source(name: &str) -> Option<String> {
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "deco-dragons" => dragons(DRAGON),
         "deco-dragon-lights" => dragons(DRAGON_LIGHTS),
+        "deco-white" => white_marks(),
         "deco-cracks" => cracks(),
         // A six-sided badge: its fill and, separately, its edge.
         "badge-fill" => filled(r#"<path d="M12 1.5 21.1 6.75v10.5L12 22.5 2.9 17.25V6.75z"/>"#),
@@ -117,6 +118,54 @@ fn dragons(symbol: &str) -> String {
     ];
     let uses: String = at.iter().map(|(x, y, s, r)| format!(r##"<use href="#d" width="200" height="200" transform="translate({x} {y}) scale({s}) rotate({r} 100 100)"/>"##)).collect();
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><defs>{symbol}</defs>{uses}</svg>"##)
+}
+
+/// The white between the dragons (the jersey's white ground): fine marble
+/// veins wandering across the page, and small clusters of scales scattered
+/// over it, as if shed by the dragons.
+fn white_marks() -> String {
+    let veins = [
+        "M0 90 C120 120 180 60 300 110 S480 170 560 120 S700 60 780 140",
+        "M300 110 C320 170 280 210 330 260",
+        "M780 140 C860 190 940 150 1020 190 S1180 260 1260 210 S1460 160 1600 220",
+        "M1020 190 C1040 260 1000 300 1060 360",
+        "M0 430 C90 400 150 470 250 440 S400 380 470 450",
+        "M470 450 C520 500 600 470 660 520",
+        "M560 330 C640 360 700 320 760 380 S880 420 940 380",
+        "M1120 470 C1200 430 1260 500 1340 470 S1500 400 1600 450",
+        "M1340 470 C1350 540 1300 590 1330 650",
+        "M0 860 C100 830 170 900 280 870 S430 800 520 860 S700 940 800 900",
+        "M800 900 C880 860 960 930 1060 900 S1240 820 1330 880 1520 950 1600 920",
+        "M640 640 C700 600 780 660 860 620 S1000 560 1080 620",
+        "M860 620 C870 690 830 740 870 800",
+        "M120 640 C180 610 230 680 300 650",
+    ];
+    // Scale clusters: (x, y, size); each is a few overlapping arcs.
+    let clusters = [
+        (210., 300., 1.0), (620., 220., 0.8), (960., 300., 1.1), (1420., 300., 0.9), (380., 560., 0.9),
+        (760., 470., 1.2), (1180., 600., 0.8), (1500., 600., 1.0), (90., 760., 0.9), (520., 740., 1.1),
+        (980., 760., 0.9), (1260., 760., 1.2), (700., 60., 0.9), (1300., 70., 0.8), (40., 220., 0.8),
+    ];
+    let scale = |x: f64, y: f64, k: f64| format!("M{x} {y}c{} {} {} {} {} 0", 4.5 * k, -9. * k, 16.5 * k, -9. * k, 21. * k);
+    let mut marks = String::new();
+    for (cx, cy, k) in clusters {
+        let k = k * 1.5;
+        // Three rows of scales, offset like a dragon's hide.
+        for row in 0..3 {
+            let n = 4 - row;
+            for i in 0..n {
+                let x = cx + (i as f64 * 19.5 + row as f64 * 9.75) * k;
+                let y = cy + row as f64 * 10.5 * k;
+                marks.push_str(&scale(x, y, k));
+            }
+        }
+        // A couple of loose flecks beside each cluster.
+        marks.push_str(&format!("M{} {}h.1M{} {}h.1", cx - 16. * k, cy + 4., cx + 90. * k, cy + 26. * k));
+    }
+    let vein_paths: String = veins.iter().map(|d| format!(r#"<path d="{d}"/>"#)).collect();
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round"><g stroke-width="1.5">{vein_paths}</g><path d="{marks}" stroke-width="2.2"/></svg>"##
+    )
 }
 
 /// Thin cracks running across the page, branching as they go.

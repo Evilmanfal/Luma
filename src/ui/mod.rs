@@ -2379,6 +2379,7 @@ fn decor_layer() -> Option<gpui::Div> {
             .top_0()
             .left_0()
             .size_full()
+            .child(gpui::svg().path("icons/deco-white.svg").absolute().top_0().left_0().size_full().text_color(gpui::rgba(0xffffff30)))
             .child(art("deco-cracks", GOLD << 8 | 0x2e))
             .child(art("deco-dragons", BLUE << 8 | 0x1c))
             .child(gpui::svg().path("icons/deco-dragon-lights.svg").absolute().top_0().left_0().size_full().text_color(gpui::rgba(0xffffff2a))),
