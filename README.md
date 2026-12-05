@@ -5,13 +5,12 @@
 A game clipping app for Windows, written in Rust.
 
 Luma is in pre-release, so expect things to change and break. To install it,
-download `luma.exe` from the latest release and run it. It updates itself.
+download `luma.exe` from the latest release and run it.
 
 ## Features
 
 - Records with your GPU's encoder (NVENC, AMF or QuickSync), with game audio
   and mic on separate tracks.
-- Saves clips instantly, without re-encoding.
 - Has a library and an editor: trim, cut, set track volumes, and export at
   1080p or 720p.
 - Works with Medal: sign in, browse, like, comment and upload. Clips from the
