@@ -2,6 +2,8 @@
 
 <img src="assets/luma.png" width="96" alt="Luma's icon: a sparkle star">
 
+A game clipping app for Windows, written in Rust.
+
 Luma is in pre-release, so expect things to change and break. To install it,
 download `luma.exe` from the latest release and run it. It updates itself.
 
@@ -24,11 +26,6 @@ private API with your own account, so they can break when Medal changes it.
 ./build.ps1 build -Release   # target\release\luma.exe
 ./build.ps1 test             # unit tests
 ```
-
-## Known gaps
-
-Medal uploads and passkey 2FA are not finished. The in-game overlay supports
-DirectX 11 only. HEVC clips need Microsoft's HEVC Video Extensions to play.
 
 ## License
 
