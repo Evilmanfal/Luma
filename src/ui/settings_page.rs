@@ -1342,6 +1342,10 @@ fn preset_card(id: impl Into<SharedString>, name: String, spec: String, on: bool
         .gap(px(6.))
         .flex_grow()
         .flex_basis(px(150.))
+        // Narrower than its text when room is short (the details wrap), so
+        // four presets never run past the column into the cards beside it.
+        .flex_shrink()
+        .min_w(px(0.))
         .p(px(16.))
         .rounded(px(14.))
         .border_1()
@@ -1357,7 +1361,7 @@ fn quality(this: &AppView, cx: &mut Context<AppView>) -> Div {
     // Two fixed rows (the presets, then Custom): a wrapping row was measured
     // as one line, so the page came out shorter than drawn and its last
     // section couldn't be scrolled to in a big window.
-    let mut grid = div().flex().gap(px(12.));
+    let mut grid = div().flex().gap(px(12.)).min_w(px(0.));
     for (name, h, fps, br) in PRESETS {
         let title = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
         let spec = format!("{} · {fps} fps · {br} Mbps", res_label(*h));
