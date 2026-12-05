@@ -32,13 +32,42 @@ use gpui::{App, Application};
 
 /// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     let name = win::wide("Local\\LumaSingleInstance");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+        if h.is_null() {
+            return false;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Let go of it, so it goes away once the other Luma has closed.
+            CloseHandle(h);
+            return false;
+        }
+        true
     }
+}
+
+/// Like single_instance, but a Luma just started by an update waits for the
+/// old one to finish closing (it starts the new one, then quits) instead of
+/// giving up, so the app comes back by itself.
+fn single_instance_after(updated: bool) -> bool {
+    if single_instance() {
+        return true;
+    }
+    if !updated {
+        return false;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if single_instance() {
+            return true;
+        }
+    }
+    paths::log("update: the old Luma didn't close in time");
+    false
 }
 
 fn record_test(args: &[String]) {
@@ -420,7 +449,7 @@ fn main() {
             }
         }
     }
-    if !single_instance() {
+    if !single_instance_after(args.iter().any(|a| a == "--updated")) {
         return;
     }
     installer::refresh_version();
