@@ -1027,6 +1027,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                     return;
                 }
                 let ok = this.library.delete(&path);
+                this.forget_deleted_in_medal(cx);
                 close_menus(this);
                 if this.popout.as_ref() == Some(&path) {
                     this.popout = None;
@@ -2228,6 +2229,7 @@ fn delete_picked(this: &mut AppView, window: &mut Window, cx: &mut Context<AppVi
             failed += 1;
         }
     }
+    this.forget_deleted_in_medal(cx);
     let plural = |n: usize| if n == 1 { "clip" } else { "clips" };
     if failed == 0 {
         this.notify(format!("Moved {ok} {} to the Recycle Bin", plural(ok)), true, cx);

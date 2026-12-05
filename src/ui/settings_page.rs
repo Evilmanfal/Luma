@@ -447,7 +447,11 @@ fn level_bar(v: u32) -> Div {
     div().w(px(110.)).h(px(6.)).rounded(px(3.)).bg(rgb(PANEL_2)).child(div().h_full().rounded(px(3.)).bg(rgb(ACCENT)).w(px(110.0 * (v as f32 / 1000.0).min(1.0))))
 }
 
-pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+/// Below this window width the right-hand summary column is dropped, so the
+/// settings themselves keep room (about 560 px) instead of getting squeezed.
+const SIDE_MIN_WINDOW_W: f32 = 1200.;
+
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     ANIMATE.set(this.settings.app.animate());
     SLID.with(|s| s.borrow_mut().clear());
     let current = this.settings_section;
@@ -497,7 +501,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         }
         d.into_any_element()
     };
-    let side = side_for(this, current);
+    let side = if f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W { side_for(this, current) } else { None };
     let body: AnyElement = match current {
         Section::Recorder => recorder(this, cx),
         Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
@@ -922,7 +926,7 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
         // Start a custom theme from the one in use.
         return div().child(setting_row("Make your own", "Start from this theme's colours and change any of them").child(button("custom-make", "Customize").on_click(cx.listener(|this, _, _, cx| {
             let current = this.settings.app.theme.clone();
-            if let Some(t) = super::theme::THEMES.iter().find(|t| t.key == current) {
+            if let Some(t) = super::theme::find(&current) {
                 this.settings.app.custom_theme = t.colors();
             }
             this.settings.app.theme = super::theme::CUSTOM_KEY.to_string();
@@ -982,6 +986,16 @@ fn toggle_pick(this: &mut AppView, k: usize, window: &mut Window, cx: &mut Conte
     let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", &format!("#{c:06X}")).select_on_focus());
     // Typing a hex code: the colour changes as soon as it's a whole one.
     cx.subscribe_in(&hex, window, move |this, input, _: &Changed, _, cx| {
+        // A kit's code typed as the background colour puts that kit on.
+        if k == 0 {
+            if let Some(kit) = super::theme::kit_for(input.read(cx).text()) {
+                this.settings.app.theme = kit.key.to_string();
+                this.color_pick = None;
+                this.save_settings(cx);
+                this.notify(format!("Unlocked: {}", kit.name), true, cx);
+                return;
+            }
+        }
         let Some(c) = parse_hex(input.read(cx).text()) else { return };
         if let Some(p) = this.color_pick.as_mut().filter(|p| p.role == k) {
             let (h, s, v) = rgb_to_hsv(c);
@@ -1170,6 +1184,10 @@ fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
 fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let mut opts: Vec<(String, String)> = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
     opts.push(("Custom".to_string(), super::theme::CUSTOM_KEY.to_string()));
+    // A kit is only listed while it's on: it's found, not picked.
+    if let Some(kit) = super::theme::KITS.iter().find(|t| t.key == this.settings.app.theme) {
+        opts.push((kit.name.to_string(), kit.key.to_string()));
+    }
     dropdown(this, "theme", &this.settings.app.theme.clone(), opts, cx, |t, v| {
         t.settings.app.theme = v;
     })
@@ -2390,7 +2408,14 @@ fn medal_app_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
                 this.settings.storage.add_to_medal = false;
                 this.save_settings(cx);
                 super::spawn_job(cx, crate::medal_local::remove_luma_clips, |this, r, cx| match r {
-                    Ok(n) => this.notify(format!("Removed {n} Luma clip(s) from Medal's library (the files are kept)"), true, cx),
+                    Ok(n) => {
+                        // Not deleted in Medal: they may be added again later.
+                        for c in this.library.clips.iter_mut() {
+                            c.in_medal = None;
+                        }
+                        this.library.save();
+                        this.notify(format!("Removed {n} Luma clip(s) from Medal's library (the files are kept)"), true, cx)
+                    }
                     Err(e) => this.notify(format!("Couldn't change Medal's library: {e:#}"), false, cx),
                 });
             }))),

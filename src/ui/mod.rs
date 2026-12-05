@@ -838,11 +838,12 @@ impl AppView {
                 }
             });
         }
-        if self.settings.storage.show_medal_clips {
+        if self.settings.storage.show_medal_clips || self.settings.storage.add_to_medal {
             let stamp = crate::medal_local::db_stamp();
             if stamp.is_some() && stamp != self.medal_db_seen {
                 self.medal_db_seen = stamp;
                 self.sync_medal_clips(cx);
+                self.check_medal_deletes(cx);
             }
         }
     }
@@ -877,25 +878,98 @@ impl AppView {
         if !self.settings.storage.add_to_medal || !crate::medal_local::installed() {
             return;
         }
-        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal").cloned().collect();
-        if clips.is_empty() {
-            return;
-        }
+        // Clips already added to this Medal library aren't added again: one
+        // that left it was deleted in Medal (see `check_medal_deletes`).
+        let db = crate::medal_local::db_name();
+        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal" && (db.is_none() || c.in_medal != db)).cloned().collect();
         spawn_job(
             cx,
             move || {
                 crate::capture::mf::init_thread();
+                // Clips deleted before Luma took them out of Medal too.
+                match crate::medal_local::prune_missing() {
+                    Ok(0) => {}
+                    Ok(n) => crate::paths::log(format!("removed {n} deleted clip(s) from Medal's library")),
+                    Err(e) => crate::paths::log(format!("removing deleted clips from Medal: {e:#}")),
+                }
                 crate::medal_local::add_clips(&clips)
             },
-            |this, r, cx| match r {
-                Ok(0) => {}
-                Ok(n) => {
-                    crate::paths::log(format!("added {n} clip(s) to Medal's library"));
-                    this.notify(format!("Added {n} clip{} to Medal's library", if n == 1 { "" } else { "s" }), true, cx);
+            move |this, r, cx| match r {
+                Ok((n, present)) => {
+                    let mut marked = false;
+                    for c in this.library.clips.iter_mut().filter(|c| present.contains(&c.path)) {
+                        c.in_medal = db.clone();
+                        marked = true;
+                    }
+                    if marked {
+                        this.library.save();
+                    }
+                    if n > 0 {
+                        crate::paths::log(format!("added {n} clip(s) to Medal's library"));
+                        this.notify(format!("Added {n} clip{} to Medal's library", if n == 1 { "" } else { "s" }), true, cx);
+                    }
                 }
                 Err(e) => crate::paths::log(format!("adding clips to Medal: {e:#}")),
             },
         );
+    }
+
+    /// Clips deleted in the Medal app: Luma's clips whose row left Medal's
+    /// library. Their files go to the Recycle Bin, as a delete in Luma does.
+    pub fn check_medal_deletes(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.storage.add_to_medal {
+            return;
+        }
+        let Some(db) = crate::medal_local::db_name() else { return };
+        let mine: Vec<PathBuf> = self.library.clips.iter().filter(|c| c.source != "medal" && c.in_medal.as_deref() == Some(db.as_str()) && c.path.exists()).map(|c| c.path.clone()).collect();
+        if mine.is_empty() {
+            return;
+        }
+        spawn_job(cx, move || crate::medal_local::not_in_library(&mine).map(|gone| (gone, mine.len())), |this, r, cx| {
+            let (gone, checked) = match r {
+                Ok(v) => v,
+                Err(e) => return crate::paths::log(format!("checking Medal's library for deleted clips: {e:#}")),
+            };
+            if gone.is_empty() {
+                return;
+            }
+            // Every one gone at once is Medal's library being reset, not the
+            // user deleting them all: add them again instead.
+            if checked >= 3 && gone.len() == checked {
+                crate::paths::log(format!("all {checked} of Luma's clips left Medal's library at once: adding them again instead of deleting"));
+                for c in this.library.clips.iter_mut().filter(|c| gone.contains(&c.path)) {
+                    c.in_medal = None;
+                }
+                this.library.save();
+                this.push_to_medal(cx);
+                return;
+            }
+            let n = this.library.deleted_in_medal(&gone);
+            // Their rows are already gone: this only tidies up after them.
+            this.forget_deleted_in_medal(cx);
+            if n > 0 {
+                crate::paths::log(format!("deleted {n} clip(s) that were deleted in Medal"));
+                this.picked.retain(|p| p.exists());
+                if this.popout.as_ref().map(|p| !p.exists()).unwrap_or(false) {
+                    this.popout = None;
+                }
+                this.notify(format!("Deleted in Medal: moved {n} clip{} to the Recycle Bin", if n == 1 { "" } else { "s" }), true, cx);
+            }
+        });
+    }
+
+    /// Takes clips just deleted in Luma out of the Medal app's library too.
+    pub fn forget_deleted_in_medal(&mut self, cx: &mut Context<Self>) {
+        let gone = self.library.take_deleted();
+        if gone.is_empty() || !crate::medal_local::installed() {
+            return;
+        }
+        // Medal may have noticed first and cleared the row's file path: the prune catches those.
+        spawn_job(cx, move || Ok(crate::medal_local::remove_files(&gone)? + crate::medal_local::prune_missing()?), |_, r: anyhow::Result<usize>, _| match r {
+            Ok(0) => {}
+            Ok(n) => crate::paths::log(format!("removed {n} deleted clip(s) from Medal's library")),
+            Err(e) => crate::paths::log(format!("removing deleted clips from Medal: {e:#}")),
+        });
     }
 
     /// One line for luma.log: memory, and what could be using it.
@@ -954,6 +1028,7 @@ impl AppView {
                 return;
             }
             let n = this.library.enforce_limit(st.limit_gb, st.only_delete_long);
+            this.forget_deleted_in_medal(cx);
             if n > 0 {
                 this.notify(format!("Storage limit: moved {n} old clip(s) to the Recycle Bin"), true, cx);
             }
@@ -1831,7 +1906,10 @@ impl AppView {
                     .gap(px(8.))
                     .text_size(px(19.))
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .child(icons::icon("sparkle", 18., rgb(ACCENT)))
+                    .child(match theme::decor() {
+                        theme::Decor::Dragons => kit_badge().into_any_element(),
+                        theme::Decor::None => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
+                    })
                     .child("Luma"),
             )
             .child(
@@ -1998,7 +2076,7 @@ impl Render for AppView {
             }
             Page::Editor => editor::render(self, window, cx),
             Page::Medal => medal_page::render(self, window, cx),
-            Page::Settings => settings_page::render(self, cx),
+            Page::Settings => settings_page::render(self, window, cx),
         };
         let scroll_body = div()
             .id(match self.page {
@@ -2160,6 +2238,7 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
+            .children(decor_layer())
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
@@ -2268,6 +2347,32 @@ pub fn perf_mode() -> bool {
 }
 
 pub type Shared<T> = Arc<Mutex<T>>;
+
+/// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
+/// with an accent edge and the letters in it.
+fn kit_badge() -> gpui::Div {
+    let layer = |name: &'static str, c| icons::icon(name, 26., c).absolute().top_0().left_0();
+    div()
+        .relative()
+        .size(px(26.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(layer("badge-fill", gpui::rgb(0x111111)))
+        .child(layer("badge-edge", rgb(ACCENT)))
+        .child(div().relative().text_size(px(8.5)).font_weight(gpui::FontWeight::EXTRA_BOLD).italic().text_color(gpui::rgb(0xffffff)).child("PRX"))
+}
+
+/// The picked theme's decoration, behind everything: for the Dragon Kit,
+/// faint dragons wound across the page and thin cracks through them.
+fn decor_layer() -> Option<gpui::Div> {
+    if theme::decor() != theme::Decor::Dragons {
+        return None;
+    }
+    let art = |name: &'static str, c: u32| gpui::svg().path(format!("icons/{name}.svg")).absolute().top_0().left_0().size_full().text_color(rgba(c));
+    Some(div().absolute().top_0().left_0().size_full().child(art("deco-cracks", GOLD << 8 | 0x2e)).child(art("deco-dragons", BLUE << 8 | 0x1c)))
+}
 
 fn logo() -> Arc<gpui::Image> {
     static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
