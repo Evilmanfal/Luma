@@ -133,7 +133,8 @@ fn dragon_uses(id: &str) -> String {
 /// A dragon's whole outline, solid: what hides the bolts behind it.
 const SILHOUETTE: &str = r##"<symbol id="s" viewBox="0 0 200 200">
 <g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
-<path id="o" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178" stroke-width="27"/>
+<path id="o" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178"/>
+<use href="#o" stroke-width="27"/>
 <use href="#o" stroke-width="7" stroke-dasharray="1.5 8" transform="translate(-12 -11)"/>
 <path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="5"/>
 </g>
@@ -150,8 +151,7 @@ fn behind_dragons(attrs: &str, content: &str) -> String {
 }
 
 /// The white between the dragons (the jersey's white ground): fine marble
-/// veins wandering across the page, and small clusters of scales scattered
-/// over it, as if shed by the dragons.
+/// veins wandering across the page.
 fn white_marks() -> String {
     let veins = [
         "M0 90 C120 120 180 60 300 110 S480 170 560 120 S700 60 780 140",
@@ -169,34 +169,10 @@ fn white_marks() -> String {
         "M860 620 C870 690 830 740 870 800",
         "M120 640 C180 610 230 680 300 650",
     ];
-    // Scale clusters: (x, y, size); each is a few overlapping arcs. Placed
-    // in the open: clear of every dragon, crack and vein, and inside the page
-    // (worked out from the dragons' outlines and the lines above).
-    let clusters = [
-        (800., 500., 0.7), (1030., 500., 0.7), (1220., 500., 0.7), (560., 670., 0.7), (440., 370., 0.7),
-        (1070., 700., 0.8), (850., 120., 0.7), (1250., 680., 0.7), (600., 850., 0.7), (490., 190., 0.7),
-        (920., 930., 0.7), (50., 550., 0.7), (1470., 380., 0.8), (610., 40., 0.7), (1020., 50., 0.7),
-    ];
-    let scale = |x: f64, y: f64, k: f64| format!("M{x} {y}c{} {} {} {} {} 0", 4.5 * k, -9. * k, 16.5 * k, -9. * k, 21. * k);
-    let mut marks = String::new();
-    for (cx, cy, k) in clusters {
-        let k = k * 1.5;
-        // Three rows of scales, offset like a dragon's hide.
-        for row in 0..3 {
-            let n = 4 - row;
-            for i in 0..n {
-                let x = cx + (i as f64 * 19.5 + row as f64 * 9.75) * k;
-                let y = cy + row as f64 * 10.5 * k;
-                marks.push_str(&scale(x, y, k));
-            }
-        }
-        // A couple of loose flecks beside each cluster.
-        marks.push_str(&format!("M{} {}h.1M{} {}h.1", cx - 16. * k, cy + 4., cx + 90. * k, cy + 26. * k));
-    }
     let vein_paths: String = veins.iter().map(|d| format!(r#"<path d="{d}"/>"#)).collect();
     behind_dragons(
         r##"fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round""##,
-        &format!(r#"<g stroke-width="1.5">{vein_paths}</g><path d="{marks}" stroke-width="2.2"/>"#),
+        &format!(r#"<g stroke-width="1.5">{vein_paths}</g>"#),
     )
 }
 

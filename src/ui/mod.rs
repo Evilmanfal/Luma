@@ -2238,7 +2238,7 @@ impl Render for AppView {
                     _ => {}
                 }
             }))
-            .children(decor_layer())
+            .children(decor_layer(window))
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
@@ -2366,11 +2366,21 @@ fn kit_badge() -> gpui::Div {
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
 /// faint dragons wound across the page and thin cracks through them.
-fn decor_layer() -> Option<gpui::Div> {
+fn decor_layer(window: &Window) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
         return None;
     }
-    let art = |name: &'static str, c: u32| gpui::svg().path(format!("icons/{name}.svg")).absolute().top_0().left_0().size_full().text_color(rgba(c));
+    // Drawn at a few fixed sizes (400 px steps, the page's 16:10 shape,
+    // covering the window) and cropped to it: a drawing is kept per exact
+    // size, so following the window's size redrew every layer on every frame
+    // of a resize and froze it.
+    const STEP: f32 = 400.;
+    let view = window.viewport_size();
+    let (vw, vh) = (f32::from(view.width), f32::from(view.height));
+    let w = ((vw.max(vh * 1.6) / STEP).ceil() * STEP).max(STEP);
+    let h = w / 1.6;
+    let (left, top) = ((vw - w) / 2., (vh - h) / 2.);
+    let art = |name: &'static str, c: gpui::Rgba| gpui::svg().path(format!("icons/{name}.svg")).absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).text_color(c);
     // White on top of the dragons, like the jersey's print (white whatever
     // the kit's colours, as on the shirt).
     Some(
@@ -2379,10 +2389,11 @@ fn decor_layer() -> Option<gpui::Div> {
             .top_0()
             .left_0()
             .size_full()
-            .child(gpui::svg().path("icons/deco-white.svg").absolute().top_0().left_0().size_full().text_color(gpui::rgba(0xffffff30)))
-            .child(art("deco-cracks", GOLD << 8 | 0x2e))
-            .child(art("deco-dragons", BLUE << 8 | 0x1c))
-            .child(gpui::svg().path("icons/deco-dragon-lights.svg").absolute().top_0().left_0().size_full().text_color(gpui::rgba(0xffffff2a))),
+            .overflow_hidden()
+            .child(art("deco-white", gpui::rgba(0xffffff30)))
+            .child(art("deco-cracks", rgba(GOLD << 8 | 0x2e)))
+            .child(art("deco-dragons", rgba(BLUE << 8 | 0x1c)))
+            .child(art("deco-dragon-lights", gpui::rgba(0xffffff2a))),
     )
 }
 
