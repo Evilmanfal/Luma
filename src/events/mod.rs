@@ -8,6 +8,7 @@ pub mod gsi;
 pub mod lol;
 pub mod riot;
 pub mod valorant;
+pub mod valorant_log;
 pub mod vision;
 
 use std::time::Instant;
@@ -27,6 +28,8 @@ pub enum EventKind {
     RoundEnd { won: bool },
     /// The game started (true) or stopped (false) reporting rounds.
     RoundTracking(bool),
+    /// You were brought back to life mid-round (Sage, Clove).
+    Revive,
 }
 
 impl EventKind {
@@ -45,6 +48,7 @@ impl EventKind {
             EventKind::Objective(o) => o.clone(),
             EventKind::RoundEnd { .. } => "Round end".into(),
             EventKind::RoundTracking(_) => String::new(),
+            EventKind::Revive => "Revive".into(),
         }
     }
 
@@ -56,6 +60,7 @@ impl EventKind {
             EventKind::Death => "death",
             EventKind::Assist => "assist",
             EventKind::RoundWin | EventKind::RoundEnd { .. } | EventKind::RoundTracking(_) => "round",
+            EventKind::Revive => "revive",
             EventKind::Objective(_) => "objective",
         }
     }
@@ -84,7 +89,14 @@ pub struct AutoClipper {
     kills_in_round: u32,
     /// The round ended: save the pending group now.
     round_over: bool,
+    /// When you died this round. Until the round ends you're watching a
+    /// teammate, and the kills you see are theirs.
+    dead_at: Option<Instant>,
 }
+
+/// A kill banner this soon after your death is still yours (a trade: your
+/// shot and theirs landed together, and the banner shows a moment later).
+const TRADE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 struct Pending {
     first: Instant,
@@ -105,7 +117,7 @@ pub struct ClipPlan {
 
 impl AutoClipper {
     pub fn new() -> Self {
-        AutoClipper { pending: None, rounds: false, kills_in_round: 0, round_over: false }
+        AutoClipper { pending: None, rounds: false, kills_in_round: 0, round_over: false, dead_at: None }
     }
 
     pub fn wanted(cfg: &AutoClip, kind: &EventKind) -> bool {
@@ -116,7 +128,7 @@ impl AutoClipper {
             EventKind::Assist => cfg.assists,
             EventKind::RoundWin => cfg.round_wins,
             EventKind::Objective(_) => cfg.objectives,
-            EventKind::RoundEnd { .. } | EventKind::RoundTracking(_) => false,
+            EventKind::RoundEnd { .. } | EventKind::RoundTracking(_) | EventKind::Revive => false,
         }
     }
 
@@ -125,6 +137,7 @@ impl AutoClipper {
             EventKind::RoundTracking(on) => {
                 self.rounds = on;
                 self.kills_in_round = 0;
+                self.dead_at = None;
                 // Rounds stopped (match over, game closed): a waiting group
                 // is saved now instead of being forgotten.
                 if !on && self.pending.is_some() {
@@ -134,12 +147,26 @@ impl AutoClipper {
             }
             EventKind::RoundEnd { won } => {
                 self.kills_in_round = 0;
+                self.dead_at = None;
                 if won && cfg.enabled && Self::wanted(cfg, &EventKind::RoundWin) {
                     self.add(GameEvent { kind: EventKind::RoundWin, ..ev });
                 }
                 if self.pending.is_some() {
                     self.round_over = true;
                 }
+                return;
+            }
+            EventKind::Death if self.rounds => {
+                self.dead_at.get_or_insert(ev.at);
+            }
+            EventKind::Revive => {
+                // Back in the fight: kills are yours again (and a second
+                // death is counted from scratch).
+                self.dead_at = None;
+                return;
+            }
+            EventKind::Kill if self.rounds && self.dead_at.is_some_and(|d| ev.at > d + TRADE_GRACE) => {
+                // Spectating after your death: a teammate's kill, not yours.
                 return;
             }
             EventKind::Kill if self.rounds => {
@@ -264,10 +291,13 @@ pub fn start_for(game: &crate::games::RunningGame, tx: async_channel::Sender<Gam
             std::thread::spawn(move || vision::run(name, tx, stop, shared));
         }
         EventSource::ValorantBanner => {
-            // Kills from the banner on screen, rounds from the Riot Client.
+            // Kills and deaths from the screen, revives from the game's log,
+            // rounds from the Riot Client.
             if screen {
-                let (name, tx, stop) = (name.clone(), tx.clone(), stop.clone());
-                std::thread::spawn(move || valorant::run(name, tx, stop, shared));
+                let (n, t, s) = (name.clone(), tx.clone(), stop.clone());
+                std::thread::spawn(move || valorant::run(n, t, s, shared));
+                let (n, t, s) = (name.clone(), tx.clone(), stop.clone());
+                std::thread::spawn(move || valorant_log::run(n, t, s));
             }
             std::thread::spawn(move || riot::run(name, tx, stop));
         }
@@ -420,6 +450,44 @@ mod tests {
         a.push(&cfg, ev(EventKind::Kill, 10));
         a.push(&cfg, ev(EventKind::Objective("Baron".into()), 8));
         assert!(a.poll(&cfg, 60).is_some());
+    }
+
+    #[test]
+    fn kills_while_spectating_are_not_yours() {
+        let cfg = AutoClip::default();
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 60));
+        a.push(&cfg, ev(EventKind::Kill, 40));
+        a.push(&cfg, ev(EventKind::Death, 30));
+        // A trade: your banner shows just after your death.
+        a.push(&cfg, GameEvent { at: Instant::now() - Duration::from_millis(29_500), ..ev(EventKind::Kill, 0) });
+        // A teammate's kills while you watch them.
+        a.push(&cfg, ev(EventKind::Kill, 20));
+        a.push(&cfg, ev(EventKind::Kill, 10));
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        let labels: Vec<String> = a.poll(&cfg, 120).unwrap().events.into_iter().map(|e| e.1).collect();
+        assert_eq!(labels, ["Kill", "Double kill"]);
+        // Alive again next round.
+        a.push(&cfg, ev(EventKind::Kill, 0));
+        a.push(&cfg, ev(EventKind::RoundEnd { won: false }, 0));
+        assert_eq!(a.poll(&cfg, 120).unwrap().events[0].1, "Kill");
+    }
+
+    #[test]
+    fn kills_after_a_revive_are_yours() {
+        let cfg = AutoClip::default();
+        let mut a = AutoClipper::new();
+        a.push(&cfg, ev(EventKind::RoundTracking(true), 90));
+        a.push(&cfg, ev(EventKind::Kill, 80));
+        a.push(&cfg, ev(EventKind::Death, 60));
+        a.push(&cfg, ev(EventKind::Kill, 50)); // a teammate's, while you watch
+        a.push(&cfg, ev(EventKind::Revive, 40)); // Sage brings you back
+        a.push(&cfg, ev(EventKind::Kill, 30));
+        a.push(&cfg, ev(EventKind::Death, 20)); // and you die again
+        a.push(&cfg, ev(EventKind::Kill, 10)); // a teammate's again
+        a.push(&cfg, ev(EventKind::RoundEnd { won: true }, 0));
+        let labels: Vec<String> = a.poll(&cfg, 120).unwrap().events.into_iter().map(|e| e.1).collect();
+        assert_eq!(labels, ["Kill", "Double kill"]);
     }
 
     #[test]
