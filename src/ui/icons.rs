@@ -57,7 +57,8 @@ fn source(name: &str) -> Option<String> {
         "window-restore" => stroke(r#"<rect x="5" y="8" width="11" height="11" rx="1"/><path d="M8 8V5h11v11h-3"/>"#),
         "window-close" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
-        "deco-dragons" => dragons(),
+        "deco-dragons" => dragons(DRAGON),
+        "deco-dragon-lights" => dragons(DRAGON_LIGHTS),
         "deco-cracks" => cracks(),
         // A six-sided badge: its fill and, separately, its edge.
         "badge-fill" => filled(r#"<path d="M12 1.5 21.1 6.75v10.5L12 22.5 2.9 17.25V6.75z"/>"#),
@@ -84,7 +85,25 @@ const DRAGON: &str = r##"<symbol id="d" viewBox="0 0 200 200">
 </symbol>"##;
 
 /// Dragons wound across a 1600×1000 page, like the print on a kit.
-fn dragons() -> String {
+/// The white on the kit's dragons (like the jersey's print): light catching
+/// the scales along each body's upper edge, glints down its middle, the
+/// spines and claws picked out, a white eye and whiskers. Same shape and
+/// place as DRAGON, so it sits exactly on each dragon.
+const DRAGON_LIGHTS: &str = r##"<symbol id="d" viewBox="0 0 200 200">
+<g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+<path id="h" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178"/>
+<use href="#h" stroke-width="2.4" stroke-dasharray="4 5" transform="translate(-7 -6)" opacity=".95"/>
+<use href="#h" stroke-width="1.4" stroke-dasharray="1 5" opacity=".7"/>
+<use href="#h" stroke-width="1.2" stroke-dasharray="6 10" transform="translate(7 6)" opacity=".45"/>
+<path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="1.3" opacity=".8"/>
+<path d="M186 42c9-4 11-12 5-16M178 58c8 8 18 8 20 2" stroke-width="1.2" opacity=".9"/>
+<path d="M144 38 170 33 188 42M157 37 168 16M150 39 152 21M140 44 132 30" stroke-width="1.3" opacity=".85"/>
+</g>
+<circle cx="168.4" cy="44.5" r="1.8" fill="#000"/>
+</symbol>"##;
+
+/// Dragons (`symbol`: DRAGON or its lights) wound across a 1600×1000 page.
+fn dragons(symbol: &str) -> String {
     let at = [
         (-120., -90., 2.9, 10.),
         (430., 80., 2.3, -25.),
@@ -97,7 +116,7 @@ fn dragons() -> String {
         (1400., 780., 1.7, 120.),
     ];
     let uses: String = at.iter().map(|(x, y, s, r)| format!(r##"<use href="#d" width="200" height="200" transform="translate({x} {y}) scale({s}) rotate({r} 100 100)"/>"##)).collect();
-    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><defs>{DRAGON}</defs>{uses}</svg>"##)
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><defs>{symbol}</defs>{uses}</svg>"##)
 }
 
 /// Thin cracks running across the page, branching as they go.

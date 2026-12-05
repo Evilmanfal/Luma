@@ -2371,7 +2371,18 @@ fn decor_layer() -> Option<gpui::Div> {
         return None;
     }
     let art = |name: &'static str, c: u32| gpui::svg().path(format!("icons/{name}.svg")).absolute().top_0().left_0().size_full().text_color(rgba(c));
-    Some(div().absolute().top_0().left_0().size_full().child(art("deco-cracks", GOLD << 8 | 0x2e)).child(art("deco-dragons", BLUE << 8 | 0x1c)))
+    // White on top of the dragons, like the jersey's print (white whatever
+    // the kit's colours, as on the shirt).
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(art("deco-cracks", GOLD << 8 | 0x2e))
+            .child(art("deco-dragons", BLUE << 8 | 0x1c))
+            .child(gpui::svg().path("icons/deco-dragon-lights.svg").absolute().top_0().left_0().size_full().text_color(gpui::rgba(0xffffff2a))),
+    )
 }
 
 fn logo() -> Arc<gpui::Image> {
