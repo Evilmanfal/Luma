@@ -501,9 +501,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         }
         d.into_any_element()
     };
-    let side = if f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W { side_for(this, current) } else { None };
+    let wide = f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W;
+    let side = if wide { side_for(this, current) } else { None };
     let body: AnyElement = match current {
-        Section::Recorder => recorder(this, cx),
+        Section::Recorder => recorder(this, wide, cx),
         Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
         Section::Audio => parts(audio(this, cx), vec![]),
         Section::AutoClip => {
@@ -1534,7 +1535,8 @@ fn summary(this: &AppView) -> Div {
         )
 }
 
-fn recorder(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+/// `wide`: the window has room for the summary and hotkeys beside the settings.
+fn recorder(this: &mut AppView, wide: bool, cx: &mut Context<AppView>) -> AnyElement {
     let r = this.settings.recording.clone();
     let mut gpus: Vec<(String, String)> = vec![("Automatic".into(), String::new())];
     gpus.extend(crate::capture::d3d::adapters().into_iter().map(|g| (g.clone(), g)));
@@ -1599,7 +1601,11 @@ let block = |name: &str, el: Div| div().flex().flex_col().gap(px(12.)).child(sec
         .child(block("Quality", quality(this, cx)))
         .child(block("Encoder", encoder))
         .child(block("Capture", capture));
-    // The summary, with the hotkeys under it.
+    // The summary, with the hotkeys under it (dropped in narrow windows, like
+    // the other sections' side cards, so the settings aren't cut off).
+    if !wide {
+        return main.into_any_element();
+    }
     let side = div().flex_none().flex().flex_col().gap(px(20.)).w(px(300.)).child(summary(this)).child(hotkeys_card(this, cx));
     div().flex().items_start().gap(px(40.)).child(main).child(side).into_any_element()
 }
