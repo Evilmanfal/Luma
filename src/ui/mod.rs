@@ -138,6 +138,8 @@ pub struct AppView {
     pub update: UpdateState,
     /// The game (pid) whose window couldn't be captured; its screen is used if it's full screen.
     window_capture_failed: Option<u32>,
+    /// The game (pid) already told that its capture gets no frames.
+    no_frames_told: Option<u32>,
     /// "Whole monitor": the monitor the game was last seen on (kept while the
     /// game has no window for a moment, so recording doesn't restart).
     game_monitor: Option<(u32, isize)>,
@@ -386,6 +388,7 @@ impl AppView {
             scroll: Default::default(),
             update: UpdateState::Idle,
             window_capture_failed: None,
+            no_frames_told: None,
             game_monitor: None,
             popout: None,
             hero_h: 470.,
@@ -1089,14 +1092,20 @@ impl AppView {
         // nothing else: no fallback to the whole screen while its window
         // isn't up yet (Luma waits for it instead).
         let source: Option<Source> = match (&self.game, r.capture) {
-            (Some(g), CaptureMode::GameWindow) if game_allowed => g.window.map(|h| {
+            (Some(g), CaptureMode::GameWindow) if game_allowed => g.window.and_then(|h| {
+                // Minimized (alt-tabbed out of a full-screen game like Valorant):
+                // the game draws nothing, so a capture started now gets no
+                // frames and fails. Keep what's recording, or wait for the game.
+                if !win::is_visible(h) {
+                    return if self.recorder.is_recording() { self.recorder.state().source } else { None };
+                }
                 // Some exclusive-full-screen games can't be captured by window: when
                 // that failed and the game fills its screen, that screen is just the game.
-                if self.window_capture_failed == Some(g.pid) && win::covers_monitor(h) {
+                Some(if self.window_capture_failed == Some(g.pid) && win::covers_monitor(h) {
                     Source::MonitorOf(h)
                 } else {
                     Source::Window(h)
-                }
+                })
             }),
             // "Whole monitor": the monitor the game is on, by the monitor itself,
             // not the game's window. The game swapping windows or briefly having
@@ -1405,6 +1414,15 @@ impl AppView {
                 cx.notify();
             }
             RecorderEvent::Error(e) => {
+                // The same capture failure again for this game: say it once, not
+                // at every retry (the retries carry on quietly).
+                let pid = self.game.as_ref().map(|g| g.pid);
+                if e.contains("no frames") && pid.is_some() && self.no_frames_told == pid {
+                    return;
+                }
+                if e.contains("no frames") {
+                    self.no_frames_told = pid;
+                }
                 // Capturing the game's window didn't work (some exclusive-full-screen
                 // games): if it fills its screen, record that screen instead (next tick).
                 if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
