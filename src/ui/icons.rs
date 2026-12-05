@@ -105,19 +105,48 @@ const DRAGON_LIGHTS: &str = r##"<symbol id="d" viewBox="0 0 200 200">
 
 /// Dragons (`symbol`: DRAGON or its lights) wound across a 1600×1000 page.
 fn dragons(symbol: &str) -> String {
-    let at = [
-        (-120., -90., 2.9, 10.),
-        (430., 80., 2.3, -25.),
-        (1000., -160., 3.2, 35.),
-        (1240., 380., 2.7, -10.),
-        (80., 470., 2.8, 160.),
-        (680., 540., 2.4, 80.),
-        (820., 160., 1.6, 200.),
-        (-140., 260., 1.8, 250.),
-        (1400., 780., 1.7, 120.),
-    ];
-    let uses: String = at.iter().map(|(x, y, s, r)| format!(r##"<use href="#d" width="200" height="200" transform="translate({x} {y}) scale({s}) rotate({r} 100 100)"/>"##)).collect();
+    let uses = dragon_uses("d");
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><defs>{symbol}</defs>{uses}</svg>"##)
+}
+
+/// Where the dragons are on the page: (x, y, scale, turn).
+const DRAGON_AT: [(f64, f64, f64, f64); 9] = [
+    (-120., -90., 2.9, 10.),
+    (430., 80., 2.3, -25.),
+    (1000., -160., 3.2, 35.),
+    (1240., 380., 2.7, -10.),
+    (80., 470., 2.8, 160.),
+    (680., 540., 2.4, 80.),
+    (820., 160., 1.6, 200.),
+    (-140., 260., 1.8, 250.),
+    (1400., 780., 1.7, 120.),
+];
+
+/// Every dragon, drawn with symbol `id`.
+fn dragon_uses(id: &str) -> String {
+    DRAGON_AT
+        .iter()
+        .map(|(x, y, s, r)| format!(r##"<use href="#{id}" width="200" height="200" transform="translate({x} {y}) scale({s}) rotate({r} 100 100)"/>"##))
+        .collect()
+}
+
+/// A dragon's whole outline, solid: what hides the bolts behind it.
+const SILHOUETTE: &str = r##"<symbol id="s" viewBox="0 0 200 200">
+<g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+<path id="o" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178" stroke-width="29"/>
+<use href="#o" stroke-width="9" transform="translate(-12 -11)"/>
+<path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="6"/>
+</g>
+<path fill="#000" d="M144 38 170 33 188 42 177 48 190 55 168 59 146 60 138 50zM157 37 168 16 163 37zM150 39 152 21 156 39zM140 44 132 30 145 41z"/>
+</symbol>"##;
+
+/// A page-sized drawing (`attrs` on its root) whose `content` passes behind
+/// the dragons: everything inside a dragon's outline is cut away.
+fn behind_dragons(attrs: &str, content: &str) -> String {
+    let holes = dragon_uses("s");
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" {attrs}><defs>{SILHOUETTE}<mask id="m" maskUnits="userSpaceOnUse" x="-600" y="-600" width="2800" height="2200"><rect x="-600" y="-600" width="2800" height="2200" fill="#fff" stroke="none"/>{holes}</mask></defs><g mask="url(#m)">{content}</g></svg>"##
+    )
 }
 
 /// The white between the dragons (the jersey's white ground): fine marble
@@ -163,8 +192,9 @@ fn white_marks() -> String {
         marks.push_str(&format!("M{} {}h.1M{} {}h.1", cx - 16. * k, cy + 4., cx + 90. * k, cy + 26. * k));
     }
     let vein_paths: String = veins.iter().map(|d| format!(r#"<path d="{d}"/>"#)).collect();
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round"><g stroke-width="1.5">{vein_paths}</g><path d="{marks}" stroke-width="2.2"/></svg>"##
+    behind_dragons(
+        r##"fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round""##,
+        &format!(r#"<g stroke-width="1.5">{vein_paths}</g><path d="{marks}" stroke-width="2.2"/>"#),
     )
 }
 
@@ -185,7 +215,7 @@ fn cracks() -> String {
         "M330 640 L300 520 350 430",
     ];
     let paths: String = lines.iter().map(|d| format!(r#"<path d="{d}"/>"#)).collect();
-    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">{paths}</svg>"##)
+    behind_dragons(r##"fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round""##, &paths)
 }
 
 pub struct Icons;
