@@ -133,9 +133,9 @@ fn dragon_uses(id: &str) -> String {
 /// A dragon's whole outline, solid: what hides the bolts behind it.
 const SILHOUETTE: &str = r##"<symbol id="s" viewBox="0 0 200 200">
 <g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
-<path id="o" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178" stroke-width="29"/>
-<use href="#o" stroke-width="9" transform="translate(-12 -11)"/>
-<path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="6"/>
+<path id="o" d="M148 50C120 42 94 60 100 86S142 118 150 144 112 186 80 166 40 120 70 104 122 110 116 140 70 190 28 178" stroke-width="27"/>
+<use href="#o" stroke-width="7" stroke-dasharray="1.5 8" transform="translate(-12 -11)"/>
+<path d="M100 96 84 112M84 112l-9 1m9-1-5 8m5-8 3 9M140 126l20 6m0 0 5-7m-5 7 7 4m-7-4-1 9M70 114 52 106m0 0-3-8m3 8-8 2m8-2-1 9M122 150l14 14m0 0 9-2m-9 2 2 9m-2-9-7 6" stroke-width="5"/>
 </g>
 <path fill="#000" d="M144 38 170 33 188 42 177 48 190 55 168 59 146 60 138 50zM157 37 168 16 163 37zM150 39 152 21 156 39zM140 44 132 30 145 41z"/>
 </symbol>"##;
@@ -169,11 +169,13 @@ fn white_marks() -> String {
         "M860 620 C870 690 830 740 870 800",
         "M120 640 C180 610 230 680 300 650",
     ];
-    // Scale clusters: (x, y, size); each is a few overlapping arcs.
+    // Scale clusters: (x, y, size); each is a few overlapping arcs. Placed
+    // in the open: clear of every dragon, crack and vein, and inside the page
+    // (worked out from the dragons' outlines and the lines above).
     let clusters = [
-        (210., 300., 1.0), (620., 220., 0.8), (960., 300., 1.1), (1420., 300., 0.9), (380., 560., 0.9),
-        (760., 470., 1.2), (1180., 600., 0.8), (1500., 600., 1.0), (90., 760., 0.9), (520., 740., 1.1),
-        (980., 760., 0.9), (1260., 760., 1.2), (700., 60., 0.9), (1300., 70., 0.8), (40., 220., 0.8),
+        (800., 500., 0.7), (1030., 500., 0.7), (1220., 500., 0.7), (560., 670., 0.7), (440., 370., 0.7),
+        (1070., 700., 0.8), (850., 120., 0.7), (1250., 680., 0.7), (600., 850., 0.7), (490., 190., 0.7),
+        (920., 930., 0.7), (50., 550., 0.7), (1470., 380., 0.8), (610., 40., 0.7), (1020., 50., 0.7),
     ];
     let scale = |x: f64, y: f64, k: f64| format!("M{x} {y}c{} {} {} {} {} 0", 4.5 * k, -9. * k, 16.5 * k, -9. * k, 21. * k);
     let mut marks = String::new();
