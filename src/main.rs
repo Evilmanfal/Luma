@@ -49,9 +49,9 @@ fn single_instance() -> bool {
     }
 }
 
-/// Like single_instance, but a Luma just started by an update waits for the
-/// old one to finish closing (it starts the new one, then quits) instead of
-/// giving up, so the app comes back by itself.
+/// Like single_instance, but a Luma just started by an update (or a test
+/// build's Ctrl+R restart) waits for the old one to finish closing (it starts
+/// the new one, then quits) instead of giving up, so the app comes back.
 fn single_instance_after(updated: bool) -> bool {
     if single_instance() {
         return true;
@@ -449,7 +449,7 @@ fn main() {
             }
         }
     }
-    if !single_instance_after(args.iter().any(|a| a == "--updated")) {
+    if !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
         return;
     }
     installer::refresh_version();

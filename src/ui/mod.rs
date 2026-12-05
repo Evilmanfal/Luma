@@ -269,6 +269,10 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
             };
             let v = view.clone();
             window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.on_close(window, cx)));
+            // Keys work straight away (Space, Esc, a test build's Ctrl+R),
+            // without clicking into the window first.
+            let focus = view.read(cx).focus.clone();
+            focus.focus(window);
             view
         },
     );
@@ -621,6 +625,17 @@ impl AppView {
                 }
             }
         });
+    }
+
+    /// Test builds' Ctrl+R: starts Luma again and closes this one (the new one
+    /// waits for this one to close; see main's single_instance_after).
+    pub fn restart_app(&mut self, cx: &mut Context<Self>) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        self.recorder.stop();
+        match std::process::Command::new(exe).arg("--restarted").spawn() {
+            Ok(_) => cx.quit(),
+            Err(e) => self.notify(format!("Couldn't restart Luma: {e}"), false, cx),
+        }
     }
 
     /// Installs the downloaded update and starts the new Luma.
@@ -2151,6 +2166,12 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                // Test builds: Ctrl+R restarts Luma (to try a fresh build or setting).
+                let m = &e.keystroke.modifiers;
+                if e.keystroke.key == "r" && m.control && !m.shift && !m.alt && is_test_build() {
+                    this.restart_app(cx);
+                    return;
+                }
                 // Esc closes the clip popout (or its rename box first); Space
                 // plays or pauses its clip; the arrow keys go to the clip
                 // before or after it.
@@ -2383,6 +2404,17 @@ fn local_kit_badge() -> Option<Arc<gpui::Image>> {
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
 /// faint dragons wound across the page and thin cracks through them.
+/// Running a test build: straight from the project's build folder
+/// (target/release or target/debug), not an installed or downloaded copy.
+fn is_test_build() -> bool {
+    static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TEST.get_or_init(|| {
+        std::env::current_exe()
+            .map(|p| p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target")))
+            .unwrap_or(false)
+    })
+}
+
 fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
         return None;
