@@ -176,6 +176,55 @@ fn white_marks() -> String {
     )
 }
 
+/// The Dragon Kit's background as one picture, `w`×`h` pixels: each layer
+/// (an icon above, drawn in one colour with its own see-through amount,
+/// `0xRRGGBBAA`) over the last, the 1600×1000 page scaled to cover the
+/// picture. Drawn once and kept: the window shows it stretched to cover it,
+/// which the graphics card does for free on every frame of a resize.
+pub fn decor_image(w: u32, h: u32, layers: &[(&str, u32)]) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use std::sync::{Arc, Mutex};
+    type Key = (u32, u32, Vec<(String, u32)>);
+    static KEPT: Mutex<Option<(Key, Arc<gpui::RenderImage>)>> = Mutex::new(None);
+    let key: Key = (w, h, layers.iter().map(|(n, c)| (n.to_string(), *c)).collect());
+    if let Some((k, image)) = KEPT.lock().ok()?.as_ref() {
+        if *k == key {
+            return Some(image.clone());
+        }
+    }
+    let (w, h) = (w.max(1), h.max(1));
+    let scale = (w as f32 / 1600.).max(h as f32 / 1000.);
+    let (tx, ty) = ((w as f32 - 1600. * scale) / 2., (h as f32 - 1000. * scale) / 2.);
+    let at = resvg::tiny_skia::Transform::from_row(scale, 0., 0., scale, tx, ty);
+    // Straight (not premultiplied) colour, built up layer by layer.
+    let mut out = vec![0f32; (w * h * 4) as usize];
+    for (name, color) in layers {
+        let svg = source(name)?;
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+        let mut mask = resvg::tiny_skia::Pixmap::new(w, h)?;
+        resvg::render(&tree, at, &mut mask.as_mut());
+        let (r, g, b) = (((color >> 24) & 0xff) as f32, ((color >> 16) & 0xff) as f32, ((color >> 8) & 0xff) as f32);
+        let strength = (color & 0xff) as f32 / 255.;
+        for (i, px) in mask.data().chunks_exact(4).enumerate() {
+            let a = px[3] as f32 / 255. * strength;
+            if a <= 0. {
+                continue;
+            }
+            let o = &mut out[i * 4..i * 4 + 4];
+            let oa = o[3] + a * (1. - o[3]);
+            for (k, c) in [b, g, r].into_iter().enumerate() {
+                o[k] = (c * a + o[k] * o[3] * (1. - a)) / oa;
+            }
+            o[3] = oa;
+        }
+    }
+    let bytes: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[0] as u8, p[1] as u8, p[2] as u8, (p[3] * 255.).round() as u8]).collect();
+    // GPUI's RenderImage wants BGRA (as built above).
+    let buf = image::RgbaImage::from_raw(w, h, bytes)?;
+    let image = Arc::new(gpui::RenderImage::new([image::Frame::new(buf)]));
+    *KEPT.lock().ok()? = Some((key, image.clone()));
+    Some(image)
+}
+
 /// Thin cracks running across the page, branching as they go.
 fn cracks() -> String {
     let lines = [

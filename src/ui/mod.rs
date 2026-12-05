@@ -2370,39 +2370,29 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
         return None;
     }
-    // Drawn once at the size of the monitor (the page's 16:10 shape, covering
-    // it) and cropped to the window, so resizing never redraws it: a drawing
-    // is kept per exact size, and redrawing these layers (the cut-outs
-    // especially) took up to a second, which froze a resize.
-    const STEP: f32 = 400.;
+    // One picture of the whole page, drawn once at about the monitor's size
+    // and stretched to cover the window (like the page's own "cover" fit):
+    // drawing it again at every size a resize passes through froze Luma.
     let view = window.viewport_size();
-    let (vw, vh) = (f32::from(view.width), f32::from(view.height));
     let scale = window.scale_factor().max(0.1);
-    let (mw, mh) = hwnd.map(|h| {
-        let (_, _, w, h) = crate::win::monitor_rect_of(h);
-        (w as f32 / scale, h as f32 / scale)
-    }).unwrap_or((vw, vh));
-    let (cw, ch) = (vw.max(mw), vh.max(mh));
-    let w = ((cw.max(ch * 1.6) / STEP).ceil() * STEP).max(STEP);
-    let h = w / 1.6;
-    // On whole pixels: layout rounds each edge, so a part-pixel position
-    // made the size a pixel off now and then, and that's a new drawing.
-    let (left, top) = ((((vw - w) / 2.) * scale).round() / scale, (((vh - h) / 2.) * scale).round() / scale);
-    let art = |name: &'static str, c: gpui::Rgba| gpui::svg().path(format!("icons/{name}.svg")).absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).text_color(c);
-    // White on top of the dragons, like the jersey's print (white whatever
-    // the kit's colours, as on the shirt).
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .overflow_hidden()
-            .child(art("deco-white", gpui::rgba(0xffffff30)))
-            .child(art("deco-cracks", rgba(GOLD << 8 | 0x2e)))
-            .child(art("deco-dragons", rgba(BLUE << 8 | 0x1c)))
-            .child(art("deco-dragon-lights", gpui::rgba(0xffffff2a))),
-    )
+    let (mw, mh) = hwnd
+        .map(|h| {
+            let (_, _, w, h) = crate::win::monitor_rect_of(h);
+            (w as f32, h as f32)
+        })
+        .unwrap_or((f32::from(view.width) * scale, f32::from(view.height) * scale));
+    let w = (mw.max(mh * 1.6) / 100.).ceil() * 100.;
+    // Bottom to top: white veins, gold cracks, the dragons, white on the dragons.
+    // (The kit's own colours, not the ones mid-fade, so it's drawn once.)
+    let kit = &theme::KITS[0];
+    let layers = [
+        ("deco-white", 0xffffff30),
+        ("deco-cracks", kit.gold << 8 | 0x2e),
+        ("deco-dragons", kit.blue << 8 | 0x1c),
+        ("deco-dragon-lights", 0xffffff2a),
+    ];
+    let picture = icons::decor_image(w as u32, (w / 1.6) as u32, &layers)?;
+    Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
 fn logo() -> Arc<gpui::Image> {

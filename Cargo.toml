@@ -24,6 +24,8 @@ unicode-segmentation = "1"
 raw-window-handle = "0.6"
 async-channel = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Draws the Dragon Kit's background into an image once (the same resvg GPUI uses).
+resvg = "0.45"
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 tiny_http = "0.12"
