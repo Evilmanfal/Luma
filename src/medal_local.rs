@@ -536,7 +536,8 @@ pub fn tag_fields() -> Result<Vec<String>> {
         "SELECT coalesce(video_path, image_path, '') || ' [remote ' || coalesce(remote_content_id, '-') || ']', f.fullkey, f.value
          FROM contents, json_tree(json(contents.metadata)) AS f
          WHERE lower(f.key) LIKE '%tag%' AND f.type = 'array' AND f.value <> '[]'
-         LIMIT 200",
+         ORDER BY contents.created_at DESC
+         LIMIT 2000",
     )?;
     let rows = st.query_map([], |r| Ok(format!("{} | {} | {}", r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))?;
     Ok(rows.flatten().collect())
