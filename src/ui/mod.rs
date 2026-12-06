@@ -61,6 +61,8 @@ pub struct Upload {
     pub progress: Arc<AtomicU32>,
     pub error: Option<String>,
     pub done: bool,
+    /// Still making the trimmed file (before the upload starts).
+    pub trimming: bool,
 }
 
 pub struct AppView {
@@ -124,6 +126,11 @@ pub struct AppView {
     /// The Clips grid's drag-to-select box, hovered month, and where a rename box is.
     pub clips_ui: clips::ClipsUi,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
+    /// The clip whose tag picker is open, and the picker's search box.
+    pub tag_open: Option<PathBuf>,
+    pub tag_search: Entity<TextInput>,
+    /// Clips whose tags were fetched from Medal since Luma started.
+    tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
     /// The colour being picked for the custom theme (Settings → App → Look).
@@ -178,6 +185,9 @@ pub struct AppView {
     pub popout_player: Option<PathBuf>,
     pub medal: medal_page::MedalState,
     pub uploads: Vec<Upload>,
+    /// Sharing a trimmed clip to Medal: asking whether to upload the trim
+    /// or the full clip.
+    pub trim_choice: Option<PathBuf>,
 
     // Settings page
     pub rebinding: Option<settings_page::HotkeyField>,
@@ -323,6 +333,8 @@ impl AppView {
         // The Games filter's search box (filters the game list as you type).
         let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
+        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
+        cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -381,6 +393,9 @@ impl AppView {
             tab_slide: Default::default(),
             clips_ui: Default::default(),
             rename: None,
+            tag_open: None,
+            tag_search,
+            tags_fetched: Default::default(),
             custom_edit: None,
             color_pick: None,
             vol_drag: None,
@@ -409,6 +424,7 @@ impl AppView {
             popout_player: None,
             medal: medal_page::MedalState::new(cx),
             uploads: Vec::new(),
+            trim_choice: None,
             rebinding: None,
             clips_dir_input,
             custom_game_input,
@@ -854,6 +870,17 @@ impl AppView {
             if self.library.drop_medal() {
                 self.library.save();
                 cx.notify();
+            }
+            // Luma's own clips in Medal's library still get their tags from it.
+            if self.settings.storage.add_to_medal && crate::medal_local::installed() {
+                spawn_job(cx, crate::medal_local::read_clips, |this, r, cx| {
+                    if let Ok(list) = r {
+                        if this.library.apply_medal_tags(&list) {
+                            this.library.save();
+                            cx.notify();
+                        }
+                    }
+                });
             }
             return;
         }
@@ -1519,13 +1546,114 @@ impl AppView {
         }
     }
 
+    /// "Share to Medal" from the clip: for a trimmed clip, first asks
+    /// whether to upload the trim or the full clip (see `clips::trim_choice`).
+    pub fn share_to_medal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let trimmed = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.trimmed_parts()).is_some();
+        if trimmed {
+            self.trim_choice = Some(path);
+        } else {
+            self.upload(path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Uploads only the clip's trim: makes the trimmed file, puts it in
+    /// place of the clip's file (the full one goes to the Recycle Bin), so
+    /// from then on only the trim is kept, then uploads it.
+    pub fn upload_trim(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.uploads.iter().any(|u| u.path == path && !u.done) {
+            return;
+        }
+        let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
+        let Some(keep) = clip.trimmed_parts() else {
+            self.upload(path, cx);
+            return;
+        };
+        // Nothing may hold the file open while it's replaced.
+        self.release_file(&path);
+        let progress = Arc::new(AtomicU32::new(0));
+        self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: true });
+        // Ends in ".part.mp4" so the clips-folder scan leaves it alone.
+        let out = path.with_extension("trim.part.mp4");
+        let job = crate::media::ExportJob { input: path.clone(), output: out.clone(), keep: keep.clone(), volumes: Vec::new(), height: 0, bitrate_mbps: self.settings.recording.bitrate_mbps };
+        let created = clip.created;
+        spawn_job(
+            cx,
+            move || {
+                let cancel = AtomicBool::new(false);
+                crate::media::export(&job, &progress, &cancel)?;
+                editor::keep_file_date(&out, created);
+                // The full clip to the Recycle Bin, the trim in its place.
+                if !crate::library::recycle(&job.input) {
+                    let _ = std::fs::remove_file(&out);
+                    anyhow::bail!("the full clip is in use, so it couldn't be replaced");
+                }
+                std::fs::rename(&out, &job.input).map_err(|e| anyhow::anyhow!("couldn't put the trimmed clip in place ({e}); it's saved as {}", out.display()))?;
+                let info = crate::media::info(&job.input)?;
+                let size = std::fs::metadata(&job.input).map(|m| m.len()).unwrap_or(0);
+                if crate::medal_local::installed() {
+                    if let Err(e) = crate::medal_local::set_trimmed(&job.input, &keep, info.duration, size) {
+                        crate::paths::log(format!("trim in Medal's library: {e:#}"));
+                    }
+                }
+                anyhow::Ok((info, size, keep))
+            },
+            move |this, r, cx| {
+                this.uploads.retain(|u| !(u.path == path && u.trimming));
+                match r {
+                    Ok((info, size, keep)) => {
+                        if let Some(c) = this.library.get_mut(&path) {
+                            c.duration = info.duration;
+                            c.width = info.width;
+                            c.height = info.height;
+                            c.size_bytes = size;
+                            c.trim = None;
+                            c.cuts.clear();
+                            c.events = c.events.iter().filter_map(|(t, n)| crate::library::remap_time(*t, &keep).map(|t| (t, n.clone()))).collect();
+                            // Medal's picture was of the full clip.
+                            c.thumb = None;
+                        }
+                        this.library.save();
+                        let _ = std::fs::remove_file(crate::media::thumb_path(&path));
+                        images::forget_thumb(&path, cx);
+                        this.upload(path.clone(), cx);
+                    }
+                    Err(e) => {
+                        crate::paths::log(format!("trimming for upload: {e:#}"));
+                        this.uploads.push(Upload { path: path.clone(), progress: Arc::default(), error: Some(format!("{e:#}")), done: true, trimming: false });
+                        this.notify(format!("Couldn't trim the clip: {e:#}"), false, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    /// Closes every player that has `path` open (popout, previews, editor),
+    /// so the file can be replaced.
+    fn release_file(&mut self, path: &std::path::Path) {
+        if self.popout_player.as_deref() == Some(path) {
+            self.popout_player = None;
+        }
+        if self.editor.as_ref().is_some_and(|e| e.clip.path == path && e.watch.is_none() && e.export.is_none()) {
+            self.editor = None;
+            if self.page == Page::Editor {
+                self.page = Page::Clips;
+            }
+        }
+        self.hover_preview = None;
+        self.hero_preview = None;
+    }
+
     pub fn upload(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.uploads.iter().any(|u| u.path == path && !u.done) {
             return;
         }
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let progress = Arc::new(AtomicU32::new(0));
-        self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false });
+        self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: false });
         let client = self.medal.client.clone();
         let privacy = self.settings.upload.privacy.clone();
         let public = privacy == "public";
@@ -1545,6 +1673,7 @@ impl AppView {
                     comments,
                     auto: !matches!(clip.trigger.as_str(), "hotkey" | "bookmark" | "voice" | ""),
                     thumbnail: thumb.exists().then_some(thumb),
+                    tagged: crate::library::Tagged::ids(&clip.tagged),
                 };
                 c.upload(&req, progress)
             },
@@ -1682,6 +1811,107 @@ impl AppView {
             }
         });
         cx.notify();
+    }
+
+    /// Sets who is tagged in a clip: in Luma, in the Medal app's library, and
+    /// on Medal if it's uploaded. `tagged` is the whole new list.
+    pub fn set_tagged(&mut self, path: PathBuf, tagged: Vec<crate::library::Tagged>, cx: &mut Context<Self>) {
+        let Some(c) = self.library.get_mut(&path) else { return };
+        if crate::library::Tagged::ids(&c.tagged) == crate::library::Tagged::ids(&tagged) {
+            c.tagged = tagged;
+            return;
+        }
+        let before = std::mem::replace(&mut c.tagged, tagged);
+        let ids = crate::library::Tagged::ids(&c.tagged);
+        let before_ids = crate::library::Tagged::ids(&before);
+        let id = c.medal_id.clone();
+        let list = c.tagged.clone();
+        self.library.save();
+        if crate::medal_local::installed() {
+            let (p, id) = (path.clone(), id.clone());
+            spawn_job(cx, move || crate::medal_local::set_tagged(&p, id.as_deref(), &list), |this, r, cx| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("tagging in Medal's library: {e:#}"));
+                    this.notify(format!("Couldn't save the tags in the Medal app: {e:#}"), false, cx);
+                }
+            });
+        }
+        if let Some(id) = id {
+            let client = self.medal.client.clone();
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).set_tagged(&id, &before_ids, &ids), move |this, r, cx| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("tagging on Medal: {e:#}"));
+                    // Put the old tags back, so Luma shows what Medal has.
+                    if let Some(c) = this.library.get_mut(&path) {
+                        c.tagged = before;
+                    }
+                    this.library.save();
+                    this.notify(format!("Couldn't change the tags on Medal: {e:#}"), false, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Gets an uploaded clip's tags from Medal (they may have been changed on
+    /// medal.tv), once per clip each time Luma runs.
+    pub fn refresh_tags(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(id) = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.medal_id.clone()) else { return };
+        if !self.medal.signed_in() || !self.tags_fetched.insert(path.to_path_buf()) {
+            return;
+        }
+        let client = self.medal.client.clone();
+        let path = path.to_path_buf();
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).content(&id), move |this, r, cx| match r {
+            Ok(content) => {
+                let Some(fresh) = content.tagged else { return };
+                let Some(c) = this.library.get_mut(&path) else { return };
+                if crate::library::Tagged::ids(&fresh) != crate::library::Tagged::ids(&c.tagged) {
+                    c.tagged = crate::library::Tagged::merge_names(fresh, &c.tagged);
+                    this.library.save();
+                    this.fill_tag_names(&path, cx);
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                crate::paths::log(format!("reading tags from Medal: {e:#}"));
+                this.tags_fetched.remove(&path);
+            }
+        });
+    }
+
+    /// Looks up the names and pictures of tagged people Luma knows only by id.
+    pub fn fill_tag_names(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(c) = self.library.clips.iter().find(|c| c.path == path) else { return };
+        let missing: Vec<String> = c.tagged.iter().filter(|t| t.name.is_empty()).map(|t| t.id.clone()).collect();
+        if missing.is_empty() || !self.medal.signed_in() {
+            return;
+        }
+        // Friends first: no request needed for them.
+        let friends = self.medal.friend_list();
+        let client = self.medal.client.clone();
+        let path = path.to_path_buf();
+        spawn_job(
+            cx,
+            move || {
+                let c = crate::medal::Client::snapshot(&client);
+                let found: Vec<crate::library::Tagged> = missing
+                    .iter()
+                    .filter_map(|id| {
+                        let u = friends.iter().find(|f| &f.id == id).cloned().or_else(|| c.user(id).ok())?;
+                        Some(crate::library::Tagged::from(&u))
+                    })
+                    .collect();
+                anyhow::Ok(found)
+            },
+            move |this, r, cx| {
+                let Ok(found) = r else { return };
+                let Some(c) = this.library.get_mut(&path) else { return };
+                c.tagged = crate::library::Tagged::merge_names(std::mem::take(&mut c.tagged), &found);
+                this.library.save();
+                cx.notify();
+            },
+        );
     }
 
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2244,6 +2474,7 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
+            .children(clips::trim_choice(self, cx))
             .children(toast)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))

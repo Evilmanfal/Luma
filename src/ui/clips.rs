@@ -565,6 +565,8 @@ fn show_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &m
         super::editor::pause_popout(this, &old);
     }
     this.popout = Some(path.clone());
+    this.refresh_tags(&path, cx);
+    this.fill_tag_names(&path, cx);
     super::editor::play_in_popout(this, path, window, cx);
     cx.notify();
 }
@@ -701,6 +703,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
     let (tag, hot) = tag_of(c);
     let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == RenameSpot::Big).map(|(_, i)| i.clone());
     let upload = this.upload_state(&c.path).map(|u| (u.progress.load(std::sync::atomic::Ordering::Relaxed), u.done, u.error.clone()));
+    let trimming = this.upload_state(&c.path).is_some_and(|u| u.trimming && !u.done);
 
     // Title, or the rename box.
     let title_el: AnyElement = match renaming {
@@ -818,7 +821,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         }
         (None, Some((p, false, _))) => {
             let p = *p;
-            icon_button("f-up", "upload", 44.).bg(rgba(0xff5a3c40)).tooltip(move |_, cx| cx.new(|_| Tip(format!("Making a share link… {}%", p / 10))).into()).into_any_element()
+            icon_button("f-up", "upload", 44.).bg(rgba(0xff5a3c40)).tooltip(move |_, cx| cx.new(|_| Tip(if trimming { format!("Trimming the clip… {}%", p / 10) } else { format!("Making a share link… {}%", p / 10) })).into()).into_any_element()
         }
         _ => icon_button("f-up", "upload", 44.).tooltip(|_, cx| cx.new(|_| Tip("Get a Medal share link".into())).into()).on_click(cx.listener({
             let path = path.clone();
@@ -829,7 +832,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                     this.notify("Sign in to Medal first", false, cx);
                     return;
                 }
-                this.upload(path.clone(), cx);
+                this.share_to_medal(path.clone(), cx);
                 cx.notify();
             }
         })).into_any_element(),
@@ -883,8 +886,214 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         .child(tags)
         .child(title_el)
         .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
+        .child(tag_row(this, c, cx))
         .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
     (info, actions)
+}
+
+/// The people tagged in a clip, each with an "x" over their picture on
+/// hover to untag them, and the button that opens the tag picker.
+fn tag_row(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> AnyElement {
+    let path = c.path.clone();
+    let open = this.tag_open.as_ref() == Some(&path);
+    let mut row = div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(6.));
+    for (i, t) in c.tagged.iter().enumerate() {
+        let group = SharedString::from(format!("tagged-{i}"));
+        let id = t.id.clone();
+        let path = path.clone();
+        // The picture, with an "x" over it while it's hovered: a click there untags.
+        let pic = div()
+            .id(SharedString::from(format!("untag-{}", t.id)))
+            .group(group.clone())
+            .relative()
+            .flex_none()
+            .size(px(22.))
+            .cursor_pointer()
+            .child(images::avatar(&t.avatar, 22., cx))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(22.))
+                    .rounded(px(99.))
+                    .bg(rgba(0x0a0a0bcc))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(icon("x", 12., rgb(TEXT))),
+            )
+            .tooltip(|_, cx| cx.new(|_| Tip("Untag".into())).into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
+                let rest = c.tagged.iter().filter(|t| t.id != id).cloned().collect();
+                this.set_tagged(path.clone(), rest, cx);
+            }));
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("tagged-{}", t.id)))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(3.))
+                .pr(px(10.))
+                .rounded(px(99.))
+                .bg(rgba(0x00000080))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(pic)
+                .child(if t.name.is_empty() { "Medal user".to_string() } else { t.name.clone() }),
+        );
+    }
+    let label = if c.tagged.is_empty() { "Tag friends" } else { "Tag" };
+    let button = div()
+        .id("tag-open")
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if open { ACCENT } else { BORDER_2 }))
+        .bg(rgba(0x0a0a0bb0))
+        .hover(|s| s.bg(rgba(0x0a0a0bd8)))
+        .child(icon("user-plus", 14., rgb(TEXT)))
+        .child(label)
+        .on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, window, cx| {
+                cx.stop_propagation();
+                if this.tag_open.is_none() && this.just_closed_menu() {
+                    return;
+                }
+                if this.tag_open.as_ref() == Some(&path) {
+                    this.tag_open = None;
+                } else {
+                    this.more_open = false;
+                    this.tag_open = Some(path.clone());
+                    this.tag_search.update(cx, |i, cx| i.set_text("", cx));
+                    this.tag_search.read(cx).focus_handle(cx).focus(window);
+                }
+                cx.notify();
+            }
+        }));
+    let mut holder = div().relative().child(button);
+    if open {
+        let panel = tag_picker(this, c, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.tag_open = None;
+            this.closed_menu();
+            cx.notify();
+        }));
+        // Opens upward: the details sit at the bottom of the clip.
+        holder = holder.child(div().absolute().left_0().bottom(px(36.)).child(deferred(panel).with_priority(2)));
+    }
+    row.child(holder).into_any_element()
+}
+
+/// The tag picker: your Medal friends, with a search box. A click tags or
+/// untags someone; it stays open so more people can be tagged.
+fn tag_picker(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let panel = div()
+        .id("tag-picker")
+        .w(px(320.))
+        .p(px(10.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(8.));
+    if !this.medal.signed_in() {
+        return panel.child(muted("Sign in to Medal to tag friends.")).child(primary("tag-sign-in", "Sign in").on_click(cx.listener(|this, _, _, cx| {
+            this.tag_open = None;
+            this.popout = None;
+            this.page = super::Page::Medal;
+            this.medal.on_open(cx);
+            cx.notify();
+        })));
+    }
+    let friends = match this.medal.friends_for_tags(cx) {
+        None => return panel.child(muted("Loading friends…")),
+        Some(Err(e)) => {
+            return panel.child(muted(format!("Couldn't load your friends: {e}")).text_color(rgb(RED))).child(button("tag-retry", "Try again").on_click(cx.listener(|this, _, _, cx| {
+                this.medal.reload_friends(cx);
+                cx.notify();
+            })))
+        }
+        Some(Ok(v)) => v,
+    };
+    if friends.is_empty() {
+        return panel.child(muted("No friends on Medal yet."));
+    }
+    let query = this.tag_search.read(cx).text().trim().to_lowercase();
+    let mut list = div().id("tag-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+    let mut any = false;
+    for u in friends {
+        let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+        if !query.is_empty() && !name.to_lowercase().contains(&query) && !u.name.to_lowercase().contains(&query) {
+            continue;
+        }
+        any = true;
+        let on = c.tagged.iter().any(|t| t.id == u.id);
+        let path = c.path.clone();
+        let tag = crate::library::Tagged::from(&u);
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("tag-{}", u.id)))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_2)))
+                .child(images::avatar(&u.avatar, 28., cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(14.)).truncate().child(name))
+                        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!("@{}", u.name))),
+                )
+                .child(
+                    div()
+                        .size(px(20.))
+                        .rounded(px(99.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 12., rgb(ON_ACCENT))))
+                        .when(!on, |d| d.border_color(rgb(BORDER_2))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
+                    let mut next = c.tagged.clone();
+                    match next.iter().position(|t| t.id == tag.id) {
+                        Some(i) => {
+                            next.remove(i);
+                        }
+                        None => next.push(tag.clone()),
+                    }
+                    this.set_tagged(path.clone(), next, cx);
+                })),
+        );
+    }
+    if !any {
+        list = list.child(div().px(px(8.)).child(muted("No friend matches.")));
+    }
+    panel.child(field(this.tag_search.clone())).child(list)
 }
 
 /// The "…" menu under the big clip.
@@ -974,7 +1183,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                     this.notify("Sign in to Medal first", false, cx);
                     return;
                 }
-                this.upload(path.clone(), cx);
+                this.share_to_medal(path.clone(), cx);
                 cx.notify();
             }
         }))]
@@ -1039,6 +1248,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
 
 fn close_menus(this: &mut AppView) {
     this.more_open = false;
+    this.tag_open = None;
     this.context_menu = None;
     this.confirm_delete = None;
     this.confirm_unupload = None;
@@ -1452,6 +1662,95 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
 
 /// A Select button near the bottom of the window once the filters row (and
 /// its Select) is scrolled out of sight; while picking, the select bar there.
+/// Sharing a trimmed clip to Medal: upload the trim (which then replaces
+/// the full clip) or the full clip. Drawn over everything, centered.
+pub fn trim_choice(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    let path = this.trim_choice.clone()?;
+    let Some(c) = this.library.clips.iter().find(|c| c.path == path) else {
+        this.trim_choice = None;
+        return None;
+    };
+    let trim_len = c.play_length();
+    let full_len = c.duration;
+    let option = |id: &'static str, ic: &'static str, title: String, note: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(if primary { ACCENT } else { BORDER_2 }))
+            .bg(if primary { rgba(0xff5a3c22) } else { rgba(0x00000000) })
+            .hover(|s| s.bg(rgb(BORDER)))
+            .child(icon(ic, 18., rgb(TEXT)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).child(title))
+                    .child(div().text_size(px(12.)).text_color(rgb(SOFT)).child(note)),
+            )
+    };
+    let card = div()
+        .id("trim-choice")
+        .w(px(380.))
+        .p(px(18.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .occlude()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child("Share to Medal"))
+        .child(muted("This clip is trimmed. Which one should be uploaded?"))
+        .child(option("tc-trim", "pencil", format!("Upload the trim ({})", duration(trim_len)), "Only the trim is kept from now on", true).on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, _, cx| {
+                this.trim_choice = None;
+                this.upload_trim(path.clone(), cx);
+            }
+        })))
+        .child(option("tc-full", "film", format!("Upload the full clip ({})", duration(full_len)), "The clip stays as it is", false).on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, _, cx| {
+                this.trim_choice = None;
+                this.upload(path.clone(), cx);
+                cx.notify();
+            }
+        })))
+        .child(div().flex().justify_end().child(button("tc-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+            this.trim_choice = None;
+            cx.notify();
+        }))));
+    Some(
+        div()
+            .id("trim-choice-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x0a0a0b99))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.trim_choice = None;
+                cx.notify();
+            }))
+            .child(card)
+            .into_any_element(),
+    )
+}
+
 pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     if this.popout.is_some() || this.library.clips.is_empty() {
         return None;

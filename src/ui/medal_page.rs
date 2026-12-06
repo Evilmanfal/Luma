@@ -153,6 +153,34 @@ impl MedalState {
         self.client.try_lock().map(|c| c.signed_in()).unwrap_or(true)
     }
 
+    /// Your Medal friends, if they're loaded.
+    pub fn friend_list(&self) -> Vec<User> {
+        match &self.friends {
+            Load::Ready(v) => v.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Your friends for the tag picker: `None` while loading (started here
+    /// when needed), `Err` if they couldn't be loaded.
+    pub fn friends_for_tags(&mut self, cx: &mut Context<AppView>) -> Option<Result<Vec<User>, String>> {
+        match &self.friends {
+            Load::Ready(v) => Some(Ok(v.clone())),
+            Load::Failed(e) => Some(Err(e.clone())),
+            Load::Loading => None,
+            Load::Idle => {
+                load_tab(self, Tab::Friends, cx);
+                None
+            }
+        }
+    }
+
+    /// Loads your friends again (the tag picker's "Try again").
+    pub fn reload_friends(&mut self, cx: &mut Context<AppView>) {
+        self.friends = Load::Idle;
+        load_tab(self, Tab::Friends, cx);
+    }
+
     pub fn unread(&self) -> usize {
         match &self.notes {
             Load::Ready(n) => n.iter().filter(|n| !n.read).count(),
