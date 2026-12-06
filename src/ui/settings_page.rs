@@ -945,23 +945,43 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     for c in colors {
         strip = strip.child(div().w(px(10.)).h(px(18.)).bg(raw(c)));
     }
+    // The fold's last click, while it's still moving: (opening, click number).
+    let moving = FOLD.with(|f| f.get()).filter(|f| ANIMATE.get() && f.2.elapsed() < Duration::from_millis(FOLD_MS + 60)).map(|f| (f.0, f.1));
+    // The arrow points down when folded and turns to point up when open.
+    let arrow = super::icons::icon("chevron-down", 14., rgb(MUTED));
+    let arrow: AnyElement = match moving {
+        Some((opening, n)) => arrow
+            .with_animation(SharedString::from(format!("fold-arrow-{n}")), anim(FOLD_MS), move |a, t| {
+                let p = if opening { ease_out(t) } else { 1. - ease_out(t) };
+                a.with_transformation(gpui::Transformation::rotate(gpui::radians(p * std::f32::consts::PI)))
+            })
+            .into_any_element(),
+        None if open_all => arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))).into_any_element(),
+        None => arrow.into_any_element(),
+    };
     let fold = setting_row("Colours", if open_all { "Pick any colour to change it; the whole app follows as you go" } else { "Your theme's 15 colours: click to change them" })
         .id("custom-fold")
         .cursor_pointer()
-        .child(div().flex().items_center().gap(px(10.)).child(strip).child(super::icons::icon(if open_all { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED))))
+        .child(div().flex().items_center().gap(px(10.)).child(strip).child(arrow))
         .on_click(cx.listener(|this, _, _, cx| {
             this.custom_theme_open = !this.custom_theme_open;
-            if !this.custom_theme_open && this.color_pick.take().is_some() {
+            let opening = this.custom_theme_open;
+            FOLD.with(|f| {
+                let n = f.get().map(|f| f.1 + 1).unwrap_or(0);
+                f.set(Some((opening, n, Instant::now())));
+            });
+            if !opening && this.color_pick.take().is_some() {
                 this.save_settings(cx);
             }
             cx.notify();
         }));
-    if !open_all {
+    // Folded (and not still folding shut): just the row.
+    if !open_all && !matches!(moving, Some((false, _))) {
         return div().child(fold);
     }
     let mut opts: Vec<(String, String)> = vec![("Pick a theme".to_string(), String::new())];
     opts.extend(super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
-    let mut block = div().flex().flex_col().child(fold).child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
+    let mut block = div().flex().flex_col().child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
         if let Some(th) = super::theme::THEMES.iter().find(|th| th.key == key) {
             t.settings.app.custom_theme = th.colors();
             t.color_pick = None;
@@ -992,7 +1012,29 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             block = block.child(picker(this, cx));
         }
     }
-    block
+    // Opening or shutting: the colours slide (their height grows or shrinks,
+    // clipped) and fade.
+    let editor: AnyElement = match moving {
+        Some((opening, n)) => block
+            .overflow_hidden()
+            .with_animation(SharedString::from(format!("fold-body-{n}")), anim(FOLD_MS), move |d, t| {
+                let p = if opening { ease_out(t) } else { 1. - ease_out(t) };
+                d.max_h(px(FOLD_MAX_H * p)).opacity(p)
+            })
+            .into_any_element(),
+        None => block.into_any_element(),
+    };
+    div().flex().flex_col().child(fold).child(editor)
+}
+
+/// How long the custom theme's colours take to fold open or shut, and a
+/// height taller than they ever are (what the slide grows to).
+const FOLD_MS: u64 = 280;
+const FOLD_MAX_H: f32 = 1500.;
+
+thread_local! {
+    /// The custom theme's fold: opening or not, click number, when.
+    static FOLD: Cell<Option<(bool, u32, Instant)>> = const { Cell::new(None) };
 }
 
 /// Opens the picker for role `k` (or closes it, if it's open).
