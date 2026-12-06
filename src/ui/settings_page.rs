@@ -1009,7 +1009,19 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             .on_click(cx.listener(move |this, _, window, cx| toggle_pick(this, k, window, cx)));
         block = block.child(setting_row(*label, hint).child(swatch));
         if open {
-            block = block.child(picker(this, cx));
+            let panel = picker(this, cx);
+            // Just opened: it grows open under its colour and fades in.
+            let opened = PICK_OPENED.with(|p| p.get()).filter(|p| ANIMATE.get() && p.0 == k && p.2.elapsed() < Duration::from_millis(PICK_OPEN_MS + 60));
+            block = block.child(match opened {
+                Some((_, n, _)) => panel
+                    .overflow_hidden()
+                    .with_animation(SharedString::from(format!("pick-open-{n}")), anim(PICK_OPEN_MS), |d, t| {
+                        let e = ease_out(t);
+                        d.max_h(px(PICK_MAX_H * e)).opacity(e)
+                    })
+                    .into_any_element(),
+                None => panel.into_any_element(),
+            });
         }
     }
     // Opening or shutting: the colours slide (their height grows or shrinks,
@@ -1025,6 +1037,15 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
         None => block.into_any_element(),
     };
     div().flex().flex_col().child(fold).child(editor)
+}
+
+/// How long a colour's picker takes to open, and a height taller than it.
+const PICK_OPEN_MS: u64 = 220;
+const PICK_MAX_H: f32 = 360.;
+
+thread_local! {
+    /// The colour picker last opened: its colour, open number, when.
+    static PICK_OPENED: Cell<Option<(usize, u32, Instant)>> = const { Cell::new(None) };
 }
 
 /// How long the custom theme's colours take to fold open or shut, and a
@@ -1082,6 +1103,10 @@ fn toggle_pick(this: &mut AppView, k: usize, window: &mut Window, cx: &mut Conte
     })
     .detach();
     this.color_pick = Some(ColorPick { role: k, h, s, v, hex, drag: None });
+    PICK_OPENED.with(|p| {
+        let n = p.get().map(|p| p.1 + 1).unwrap_or(0);
+        p.set(Some((k, n, Instant::now())));
+    });
     cx.notify();
 }
 
