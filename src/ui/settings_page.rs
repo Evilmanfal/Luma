@@ -525,7 +525,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             parts(a, vec![("Sharing", u), ("Medal app on this PC", m), ("Notifications", notifications(this, cx))])
         }
         Section::App => {
-            let w = windows_settings(this, cx);
+            let w = windows_settings(this, window, cx);
             parts(w, vec![("Troubleshooting", advanced(this, cx))])
         }
     };
@@ -1884,6 +1884,41 @@ fn pick_clips_dir(cx: &mut Context<AppView>) {
     .detach();
 }
 
+/// Settings → App → Look: your own picture for the icon in the top left.
+fn app_icon_row(window: &Window, cx: &mut Context<AppView>) -> Div {
+    use super::app_icon;
+    let hint = format!("Your own picture in the top left: a square PNG or JPG, at least {0}×{0} pixels (up to {1}×{1}) so it stays sharp", app_icon::MIN_SIDE, app_icon::MAX_SIDE);
+    let current = app_icon::picture((26. * window.scale_factor()).round() as u32);
+    let mut right = div().flex().items_center().gap(px(8.));
+    if let Some(picture) = current.clone() {
+        right = right.child(div().size(px(26.)).flex_none().child(gpui::img(picture).size_full()));
+    }
+    right = right.child(button("app-icon-pick", "Choose…").on_click(cx.listener(|_, _, _, cx| pick_app_icon(cx))));
+    if current.is_some() {
+        right = right.child(button("app-icon-reset", "Reset").on_click(cx.listener(|this, _, _, cx| {
+            app_icon::clear();
+            this.notify("Luma's own icon is back", true, cx);
+        })));
+    }
+    setting_row("App icon", &hint).child(right)
+}
+
+/// Opens Windows' file picker for a PNG or JPG to use as Luma's icon.
+fn pick_app_icon(cx: &mut Context<AppView>) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use as icon".into()) });
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        // Checking and copying a big picture takes a moment: not on the UI thread.
+        let result = cx.background_executor().spawn(async move { super::app_icon::set_from(&path) }).await;
+        let _ = this.update(cx, |this, cx| match result {
+            Ok(()) => this.notify("Icon changed", true, cx),
+            Err(e) => this.notify(e, false, cx),
+        });
+    })
+    .detach();
+}
+
 /// Opens Windows' file picker for the game's .exe and adds it.
 fn pick_game_exe(cx: &mut Context<AppView>) {
     let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add game".into()) });
@@ -2246,7 +2281,7 @@ fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
-fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.app.clone();
     let elevated = crate::system::is_elevated();
     page("")
@@ -2269,7 +2304,7 @@ fn windows_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement
                     |t| t.settings.app.discord_presence = !t.settings.app.discord_presence,
                 )),
         )
-        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(custom_theme(this, cx)).child(switch(
+        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(custom_theme(this, cx)).child(app_icon_row(window, cx)).child(switch(
             "animations",
             "Animations",
             if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },

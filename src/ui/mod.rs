@@ -2,6 +2,7 @@
 //! game, hotkeys and auto-clip save clips, uploads go to Medal, and the tray
 //! icon keeps Luma around when the window is closed.
 
+pub mod app_icon;
 mod clips;
 mod editor;
 mod images;
@@ -1921,9 +1922,11 @@ impl AppView {
                     .gap(px(8.))
                     .text_size(px(19.))
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .child(match theme::decor() {
-                        theme::Decor::Dragons => kit_badge(window.scale_factor()).into_any_element(),
-                        theme::Decor::None => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
+                    .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
+                        // Your own icon (Settings → App → Look) comes first.
+                        (Some(picture), _) => div().size(px(26.)).flex_none().child(gpui::img(picture).size_full()).into_any_element(),
+                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
+                        (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
                     .child("Luma"),
             )
