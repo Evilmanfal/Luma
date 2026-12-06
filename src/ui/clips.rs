@@ -645,25 +645,6 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
-        .child(
-            div().absolute().top_0().left_0().right_0().bottom(px(90.)).flex().items_center().justify_center().child(
-                div()
-                    .id("f-play")
-                    .size(px(76.))
-                    .rounded(px(99.))
-                    .bg(rgba(0xf4f1ecf2))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(TEXT)))
-                    .child(icon(if c.screenshot { "search" } else { "play" }, 28., rgb(BG)))
-                    .on_click(cx.listener({
-                        let path = path.clone();
-                        move |this, _, _, cx| this.open_editor(path.clone(), cx)
-                    })),
-            ),
-        )
         .child(bottom)
         .child(corner_mask(14.))
         // The same ring marks this clip in the Tonight list and the grid.
