@@ -364,6 +364,17 @@ fn main() {
         println!("luma clips in medal: {}", medal_local::luma_clip_count());
         return;
     }
+    // `luma --medal-tags <out.txt>`: every tag list in Medal's library (where
+    // Medal keeps tagged people, and in what shape).
+    if args.get(1).map(|s| s.as_str()) == Some("--medal-tags") {
+        let text = match medal_local::tag_fields() {
+            Ok(lines) if lines.is_empty() => "no tag lists in Medal's library".to_string(),
+            Ok(lines) => lines.join("\n"),
+            Err(e) => format!("error: {e:#}"),
+        };
+        let _ = std::fs::write(args.get(2).cloned().unwrap_or_else(|| "medal-tags.txt".into()), format!("db: {:?}\n{text}\n", medal_local::db_path()));
+        return;
+    }
     // `luma --medal-prune-test`: takes rows for Luma clips whose file is gone
     // out of Medal's library (use LUMA_MEDAL_DB=<copy> to try it on a copy).
     if args.get(1).map(|s| s.as_str()) == Some("--medal-prune-test") {

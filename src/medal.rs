@@ -158,6 +158,10 @@ impl Client {
         self.send(self.req(reqwest::Method::DELETE, path))
     }
 
+    pub fn put(&self, path: &str, body: Value) -> Result<Value> {
+        self.send(self.req(reqwest::Method::PUT, path).body(body.to_string()))
+    }
+
     // ---- signing in ----
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<LoginResult> {
@@ -384,6 +388,32 @@ impl Client {
         Ok(())
     }
 
+    /// One clip, with its details (tags included).
+    pub fn content(&self, content_id: &str) -> Result<Content> {
+        Ok(Content::from(&self.get(&format!("content/{content_id}"))?))
+    }
+
+    /// Changes who is tagged in an uploaded clip, from `before` to `after`
+    /// (user ids): one request per person added or removed.
+    ///
+    /// Mapped from Medal's desktop app (`addMention` / `removeMention` and
+    /// the `setUserTag` endpoint in its renderer): `PUT` adds and `DELETE`
+    /// removes `content/:contentId/userTags/:userId`, with an empty body.
+    /// Before upload there is no request: the tags go along in `upload`.
+    pub fn set_tagged(&self, content_id: &str, before: &[String], after: &[String]) -> Result<()> {
+        for id in after.iter().filter(|id| !before.contains(id)) {
+            let r = self.put(&format!("content/{content_id}/userTags/{id}"), json!({}))?;
+            // Medal's app treats an `errorMessage` in the reply as a failure too.
+            if let Some(e) = r["errorMessage"].as_str() {
+                bail!("{e}");
+            }
+        }
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            self.delete(&format!("content/{content_id}/userTags/{id}"))?;
+        }
+        Ok(())
+    }
+
     /// Sets a clip's title / privacy on Medal (`POST content/:id`).
     pub fn update_content(&self, content_id: &str, title: Option<&str>, privacy: Option<&str>) -> Result<()> {
         let mut body = json!({});
@@ -431,7 +461,7 @@ impl Client {
                 "contentType": 15,
                 "clientId": self.device_id,
                 "tags": [],
-                "userTags": [],
+                "userTags": u.tagged,
                 "userSaved": 0,
                 "risk": 0,
                 "metadata": { "triggerType": if u.auto { "Auto" } else { "Keyboard" } },
@@ -537,6 +567,9 @@ pub struct UploadClip {
     /// Saved by auto-clipping rather than the hotkey.
     pub auto: bool,
     pub thumbnail: Option<std::path::PathBuf>,
+    /// Medal user ids of the people tagged in it. Medal's app sends the
+    /// ids (not user objects) as `userTags` when it creates a clip.
+    pub tagged: Vec<String>,
 }
 
 /// Upload speed limit in bytes per second (0 = none). Set lower while a game
@@ -623,6 +656,21 @@ mod tests {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
         // Base64 of bytes E3 06 92 83.
         assert_eq!(super::base64_4([0xE3, 0x06, 0x92, 0x83]), "4waSgw==");
+    }
+
+    #[test]
+    fn tagged_ids_or_users() {
+        // Medal's shape: user objects with a string userId; ids also read.
+        let v = serde_json::json!([
+            {"userId": "56", "userName": "ana_1", "displayName": "Ana", "thumbnail": "a.png", "followers": 3},
+            {"userId": "78", "userName": "bo", "displayName": "", "thumbnail": ""},
+            "12", 34, {"userId": "56"}, null
+        ]);
+        let t = super::parse_tagged(&v);
+        let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["56", "78", "12", "34"]);
+        assert_eq!((t[0].name.as_str(), t[0].user_name.as_str(), t[0].avatar.as_str()), ("Ana", "ana_1", "a.png"));
+        assert_eq!(t[1].name, "bo");
     }
 }
 
@@ -716,6 +764,8 @@ pub struct Content {
     pub liked: bool,
     pub created: i64,
     pub duration: f64,
+    /// People tagged in it; `None` when Medal's reply had no tag list.
+    pub tagged: Option<Vec<Tagged>>,
 }
 
 impl From<&Value> for Content {
@@ -754,10 +804,53 @@ impl From<&Value> for Content {
             liked: v["userLiked"].as_bool().or(v["liked"].as_bool()).or(v["isLiked"].as_bool()).unwrap_or(false),
             created: n(v, &["created", "createdAt", "createdTimestamp"]) / if n(v, &["created"]) > 10_000_000_000 { 1000 } else { 1 },
             duration: v["videoLengthSeconds"].as_f64().or(v["duration"].as_f64()).unwrap_or(0.0),
+            tagged: TAG_KEYS.iter().find(|k| v[**k].is_array()).map(|k| parse_tagged(&v[*k])),
             id,
             url,
         }
     }
+}
+
+pub use crate::library::Tagged;
+
+impl From<&User> for Tagged {
+    fn from(u: &User) -> Self {
+        Tagged {
+            id: u.id.clone(),
+            name: if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() },
+            user_name: u.name.clone(),
+            avatar: u.avatar.clone(),
+        }
+    }
+}
+
+/// Where a clip's tagged people are in Medal's replies (`content/:id`).
+pub const TAG_KEYS: &[&str] = &["userTags"];
+
+/// A list of tagged people as Medal keeps it: user objects with `userId`
+/// (a string), `userName`, `displayName` and `thumbnail`. Medal's servers
+/// send the whole user; its library keeps just those four (see
+/// `medal_local::tag_object`). Bare ids, which Medal only sends when it
+/// creates a clip, are read too.
+pub fn parse_tagged(v: &Value) -> Vec<Tagged> {
+    let mut out: Vec<Tagged> = Vec::new();
+    for item in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+        let t = match item {
+            Value::String(id) => Tagged { id: id.clone(), ..Default::default() },
+            Value::Number(n) => Tagged { id: n.to_string(), ..Default::default() },
+            Value::Object(_) => Tagged {
+                id: s(item, &["userId"]),
+                name: s(item, &["displayName", "userName"]),
+                user_name: s(item, &["userName"]),
+                avatar: s(item, &["thumbnail"]),
+            },
+            _ => continue,
+        };
+        if !t.id.is_empty() && !out.iter().any(|o| o.id == t.id) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

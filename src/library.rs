@@ -47,11 +47,68 @@ pub struct Clip {
     /// added to. Its row leaving that library later means it was deleted in
     /// Medal, and Luma deletes it too.
     pub in_medal: Option<String>,
+    /// Medal users tagged in the clip.
+    pub tagged: Vec<Tagged>,
+}
+
+/// A Medal user tagged in a clip. Medal knows the user by `id`; the rest is
+/// for showing the tag, and for writing it to Medal's library the way Medal
+/// does (see `medal_local::tag_object`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tagged {
+    pub id: String,
+    /// Display name (falls back to the handle).
+    pub name: String,
+    /// Medal handle (`userName`), when known.
+    pub user_name: String,
+    pub avatar: String,
+}
+
+impl Tagged {
+    /// The ids, in order, to send to Medal.
+    pub fn ids(list: &[Tagged]) -> Vec<String> {
+        list.iter().map(|t| t.id.clone()).collect()
+    }
+
+    /// `fresh` (from Medal) with names and pictures filled in from `known`
+    /// where Medal sent only ids.
+    pub fn merge_names(fresh: Vec<Tagged>, known: &[Tagged]) -> Vec<Tagged> {
+        fresh
+            .into_iter()
+            .map(|mut t| {
+                if let Some(k) = known.iter().find(|k| k.id == t.id) {
+                    if t.name.is_empty() {
+                        t.name = k.name.clone();
+                    }
+                    if t.user_name.is_empty() {
+                        t.user_name = k.user_name.clone();
+                    }
+                    if t.avatar.is_empty() {
+                        t.avatar = k.avatar.clone();
+                    }
+                }
+                t
+            })
+            .collect()
+    }
 }
 
 impl Clip {
     pub fn file_name(&self) -> String {
         self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// The parts its saved trim and cuts keep, or `None` when they keep the
+    /// whole clip (nothing trimmed).
+    pub fn trimmed_parts(&self) -> Option<Vec<(f64, f64)>> {
+        if self.screenshot || (self.trim.is_none() && self.cuts.is_empty()) {
+            return None;
+        }
+        let (a, b) = self.trim.unwrap_or((0.0, self.duration));
+        let keep = keep_parts(a, b, &self.cuts);
+        let whole = matches!(keep.as_slice(), [(x, y)] if *x <= 0.05 && (self.duration <= 0.0 || *y >= self.duration - 0.05));
+        (!whole && !keep.is_empty()).then_some(keep)
     }
 
     /// How long it plays: the saved trim, less the cut sections.
@@ -64,6 +121,41 @@ impl Clip {
     pub fn display_title(&self) -> String {
         if self.title.is_empty() { self.file_name() } else { self.title.clone() }
     }
+}
+
+/// The parts of a clip kept by a trim (`start`..`end`) with `cuts` taken
+/// out, in order (seconds).
+pub fn keep_parts(start: f64, end: f64, cuts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cuts = cuts.to_vec();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut at = start;
+    for (a, b) in cuts {
+        if b <= at || a >= end {
+            continue;
+        }
+        if a > at {
+            out.push((at, a.min(end)));
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        out.push((at, end));
+    }
+    out
+}
+
+/// Where second `t` of the whole clip lands in a file made of only `keep`;
+/// `None` when it was trimmed or cut away.
+pub fn remap_time(t: f64, keep: &[(f64, f64)]) -> Option<f64> {
+    let mut before = 0.0;
+    for &(a, b) in keep {
+        if t >= a && t <= b {
+            return Some(before + t - a);
+        }
+        before += b - a;
+    }
+    None
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -219,10 +311,13 @@ impl Library {
     /// known ones (keeping Luma-side favourites and titles), and drops Medal
     /// clips that are gone. Returns true if anything changed.
     pub fn sync_medal(&mut self, medal: Vec<crate::medal_local::MedalClip>) -> bool {
+        let mut changed = self.apply_medal_tags(&medal);
+        // Rows for Luma's own clips only carry their tags.
+        let medal: Vec<_> = medal.into_iter().filter(|m| !m.luma_row).collect();
         let before = self.clips.len();
         let keep: std::collections::HashSet<PathBuf> = medal.iter().map(|m| m.path.clone()).collect();
         self.clips.retain(|c| c.source != "medal" || keep.contains(&c.path));
-        let mut changed = self.clips.len() != before;
+        changed |= self.clips.len() != before;
         for m in medal {
             // A file Luma already knows (e.g. Luma's own clip) stays Luma's.
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
@@ -258,6 +353,7 @@ impl Library {
                 source: "medal".into(),
                 title_from_medal: true,
                 thumb: m.thumbnail,
+                tagged: m.tagged.unwrap_or_default(),
                 path: m.path,
                 ..Default::default()
             });
@@ -265,6 +361,22 @@ impl Library {
         }
         if changed {
             self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        }
+        changed
+    }
+
+    /// Takes the tags from Medal's rows, for the clips whose row has any:
+    /// Medal's library is where both apps keep them. Returns true if any changed.
+    pub fn apply_medal_tags(&mut self, medal: &[crate::medal_local::MedalClip]) -> bool {
+        let mut changed = false;
+        for m in medal {
+            let Some(tags) = &m.tagged else { continue };
+            if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
+                if Tagged::ids(tags) != Tagged::ids(&c.tagged) {
+                    c.tagged = Tagged::merge_names(tags.clone(), &c.tagged);
+                    changed = true;
+                }
+            }
         }
         changed
     }
@@ -330,4 +442,29 @@ pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
     collect(dir, 0, &mut files);
     let set: std::collections::HashSet<&PathBuf> = known.iter().collect();
     files.iter().any(|f| !f.to_string_lossy().ends_with(".part.mp4") && !set.contains(f)) || known.iter().any(|p| !p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_parts_and_times() {
+        let keep = keep_parts(2.0, 20.0, &[(5.0, 8.0), (25.0, 30.0)]);
+        assert_eq!(keep, [(2.0, 5.0), (8.0, 20.0)]);
+        assert_eq!(remap_time(1.0, &keep), None);
+        assert_eq!(remap_time(3.0, &keep), Some(1.0));
+        assert_eq!(remap_time(6.0, &keep), None);
+        assert_eq!(remap_time(10.0, &keep), Some(5.0));
+
+        let mut c = Clip { duration: 30.0, ..Default::default() };
+        assert_eq!(c.trimmed_parts(), None);
+        c.trim = Some((0.0, 30.0));
+        assert_eq!(c.trimmed_parts(), None);
+        c.trim = Some((2.0, 20.0));
+        assert_eq!(c.trimmed_parts(), Some(vec![(2.0, 20.0)]));
+        c.trim = None;
+        c.cuts = vec![(10.0, 12.0)];
+        assert_eq!(c.trimmed_parts(), Some(vec![(0.0, 10.0), (12.0, 30.0)]));
+    }
 }
