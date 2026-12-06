@@ -4,6 +4,8 @@
 
 pub mod app_icon;
 mod clips;
+mod discord_copy;
+pub use discord_copy::self_test as discord_copy_self_test;
 mod editor;
 mod images;
 pub mod icons;
@@ -177,6 +179,10 @@ pub struct AppView {
     pub hover_preview: Option<clips::HoverPreview>,
     /// The big clip on the Clips page, playing muted while the window is focused.
     pub hero_preview: Option<clips::HoverPreview>,
+    /// The clip whose under-20 MB copy for Discord is being made, and how far along.
+    pub discord_copy: Option<(PathBuf, Arc<AtomicU32>)>,
+    /// The clip whose copy menu (without Nitro, with Nitro, original) is open.
+    pub copy_menu: Option<PathBuf>,
     /// A background check of the clips folder is running.
     folder_check_running: bool,
     /// When Medal's library was last read (its file's time).
@@ -427,6 +433,8 @@ impl AppView {
             folder_check_running: false,
             hover_preview: None,
             hero_preview: None,
+            discord_copy: None,
+            copy_menu: None,
             medal_db_seen: None,
             editor: None,
             popout_player: None,
@@ -1595,7 +1603,7 @@ impl AppView {
         self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: true });
         // Ends in ".part.mp4" so the clips-folder scan leaves it alone.
         let out = path.with_extension("trim.part.mp4");
-        let job = crate::media::ExportJob { input: path.clone(), output: out.clone(), keep: keep.clone(), volumes: Vec::new(), height: 0, bitrate_mbps: self.settings.recording.bitrate_mbps };
+        let job = crate::media::ExportJob { input: path.clone(), output: out.clone(), keep: keep.clone(), volumes: Vec::new(), height: 0, bitrate_kbps: self.settings.recording.bitrate_mbps * 1000 };
         let created = clip.created;
         spawn_job(
             cx,

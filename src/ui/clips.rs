@@ -843,13 +843,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                     move |this, _, _, cx| this.open_editor(path.clone(), cx)
                 })),
         )
-        .child(icon_button("f-copy", "copy", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy to clipboard (paste into Discord)".into())).into()).on_click(cx.listener({
-            let path = path.clone();
-            move |this, _, _, cx| {
-                let ok = crate::win::copy_file_to_clipboard(&path.to_string_lossy());
-                this.notify(if ok { "Copied — paste it anywhere" } else { "Couldn't copy the file" }, ok, cx);
-            }
-        })))
+        .child(super::discord_copy::copy_button(this, &path, c.screenshot, cx))
         .when(!c.screenshot, |d| d.child(upload_btn))
         .child(icon_button("f-more", "more", 44.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
             this.more_open = !this.more_open;
@@ -1229,6 +1223,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
 
 fn close_menus(this: &mut AppView) {
     this.more_open = false;
+    this.copy_menu = None;
     this.tag_open = None;
     this.context_menu = None;
     this.confirm_delete = None;

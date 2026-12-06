@@ -653,7 +653,8 @@ pub struct ExportJob {
     pub volumes: Vec<f32>,
     /// Output height (0 = same as the clip).
     pub height: u32,
-    pub bitrate_mbps: u32,
+    /// Video bitrate, kilobits per second.
+    pub bitrate_kbps: u32,
 }
 
 /// Re-encodes the kept parts into a new MP4. `progress` goes 0..=1000.
@@ -700,7 +701,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         let out_v = mf::media_type()?;
         out_v.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         out_v.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        out_v.SetUINT32(&MF_MT_AVG_BITRATE, job.bitrate_mbps.clamp(2, 100) * 1_000_000)?;
+        out_v.SetUINT32(&MF_MT_AVG_BITRATE, job.bitrate_kbps.clamp(100, 100_000) * 1_000)?;
         out_v.SetUINT64(&MF_MT_FRAME_SIZE, pack(rw, rh))?;
         out_v.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
         out_v.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
@@ -762,6 +763,14 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
             let mut audio_start: Vec<Option<i64>> = vec![None; streams.len()];
             let mut video_frames = 0i64;
             let mut active: Vec<u32> = streams.iter().copied().chain([FIRST_VIDEO]).collect();
+            let part_len = (end - start).min(src.duration - start).max(0.0);
+            let part_frames = (part_len * 48_000.0) as usize;
+            // Audio frames of this part already written. The audio goes out
+            // as soon as every track has it, a tenth of a second at a time:
+            // the MP4 writer won't encode video far ahead of the audio, so
+            // holding the audio back to the end of the part kept every
+            // decoded frame waiting in RAM and the encoder idle.
+            let mut audio_written = 0usize;
             while !active.is_empty() {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = writer.Finalize();
@@ -800,6 +809,24 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     sample.SetSampleDuration(frame_dur)?;
                     let sample = packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")?;
                     writer.WriteSample(vs, &sample).context("write video")?;
+                    if let Some(as_) = as_ {
+                        let ready = streams
+                            .iter()
+                            .enumerate()
+                            .map(|(k, s)| match audio_start[k] {
+                                _ if !active.contains(s) => usize::MAX,
+                                Some(t) => audio_offset(t, s0) + mix[k].len(),
+                                None => 0,
+                            })
+                            .min()
+                            .unwrap_or(usize::MAX)
+                            .min(part_frames);
+                        let upto = audio_written + ready.saturating_sub(audio_written) / AUDIO_CHUNK * AUDIO_CHUNK;
+                        if upto > audio_written {
+                            write_mixed(&writer, as_, &mix, &audio_start, s0, &job.volumes, audio_written, upto, out_t)?;
+                            audio_written = upto;
+                        }
+                    }
                     gate.wait(&writer, vs, cancel);
                     video_frames += 1;
                     done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
@@ -819,31 +846,8 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     mix[k].extend(frames);
                 }
             }
-            let part_len = (end - start).min(src.duration - start).max(0.0);
-            let part_frames = (part_len * 48_000.0) as usize;
             if let Some(as_) = as_ {
-                let mut pcm = Vec::with_capacity(part_frames * 2);
-                for i in 0..part_frames {
-                    let (mut l, mut rr) = (0f32, 0f32);
-                    for (k, tr) in mix.iter().enumerate() {
-                        let offset = audio_start[k].map(|t| (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize).unwrap_or(0);
-                        let v = job.volumes.get(k).copied().unwrap_or(1.0);
-                        if i >= offset {
-                            if let Some(s) = tr.get(i - offset) {
-                                l += s[0] * v;
-                                rr += s[1] * v;
-                            }
-                        }
-                    }
-                    pcm.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    pcm.push((rr.clamp(-1.0, 1.0) * 32767.0) as i16);
-                }
-                for (n, chunk) in pcm.chunks(48_000 / 10 * 2).enumerate() {
-                    let bytes = std::slice::from_raw_parts(chunk.as_ptr() as *const u8, chunk.len() * 2);
-                    let t = out_t + (n as i64) * SEC / 10;
-                    let d = (chunk.len() as i64 / 2) * SEC / 48_000;
-                    writer.WriteSample(as_, &mf::sample_from_bytes(bytes, t, d)?)?;
-                }
+                write_mixed(&writer, as_, &mix, &audio_start, s0, &job.volumes, audio_written, part_frames, out_t)?;
             }
             out_t += video_frames.max((part_len * fps as f64) as i64) * frame_dur;
         }
@@ -851,6 +855,44 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         std::fs::rename(&tmp, &job.output)?;
     }
     progress.store(1000, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Audio is written a tenth of a second (of 48 kHz frames) at a time.
+const AUDIO_CHUNK: usize = 48_000 / 10;
+
+/// Where a track's first sample (at `t`) lands in the part starting at `s0`, in 48 kHz frames.
+fn audio_offset(t: i64, s0: i64) -> usize {
+    (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize
+}
+
+/// Mixes the tracks' frames `from..to` of the part (at their volumes) and
+/// writes them as 16-bit PCM, a tenth of a second per sample.
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_mixed(writer: &IMFSinkWriter, stream: u32, mix: &[Vec<[f32; 2]>], audio_start: &[Option<i64>], s0: i64, volumes: &[f32], from: usize, to: usize, out_t: i64) -> Result<()> {
+    let offsets: Vec<usize> = audio_start.iter().map(|t| t.map(|t| audio_offset(t, s0)).unwrap_or(0)).collect();
+    let mut at = from;
+    while at < to {
+        let next = (at + AUDIO_CHUNK).min(to);
+        let mut pcm = Vec::with_capacity((next - at) * 2);
+        for i in at..next {
+            let (mut l, mut r) = (0f32, 0f32);
+            for (k, tr) in mix.iter().enumerate() {
+                let v = volumes.get(k).copied().unwrap_or(1.0);
+                if let Some(s) = i.checked_sub(offsets[k]).and_then(|j| tr.get(j)) {
+                    l += s[0] * v;
+                    r += s[1] * v;
+                }
+            }
+            pcm.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+            pcm.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let bytes = std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 2);
+        let t = out_t + at as i64 * SEC / 48_000;
+        let d = (next - at) as i64 * SEC / 48_000;
+        writer.WriteSample(stream, &mf::sample_from_bytes(bytes, t, d)?)?;
+        at = next;
+    }
     Ok(())
 }
 

@@ -1848,7 +1848,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     keep: ed.keep(),
                     volumes: ed.volumes.clone(),
                     height: ed.export_height,
-                    bitrate_mbps: this.settings.recording.bitrate_mbps,
+                    bitrate_kbps: this.settings.recording.bitrate_mbps * 1000,
                 };
                 ed.export = Some((media::spawn_export(job), out));
                 cx.notify();

@@ -236,7 +236,7 @@ fn probe(args: &[String]) {
     let out = p.with_extension("export.mp4");
     // The editor's three export sizes: original, 1080p, 720p.
     for height in [0u32, 1080, 720] {
-        let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height, bitrate_mbps: 10 };
+        let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height, bitrate_kbps: 10_000 };
         let (prog, cancel) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicBool::new(false));
         let label = if height == 0 { "original".to_string() } else { format!("{height}p") };
         match media::export(&job, &prog, &cancel) {
@@ -412,6 +412,12 @@ fn main() {
                 }
             }
             Err(e) => println!("read failed: {e:#}"),
+        }
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--discord-copy-test") {
+        if let Some(p) = args.get(2) {
+            ui::discord_copy_self_test(std::path::Path::new(p), args.get(3).is_some_and(|a| a == "nitro"));
         }
         return;
     }
