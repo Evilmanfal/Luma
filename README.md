@@ -20,7 +20,7 @@ Luma is not made by or affiliated with Medal. Its Medal features use Medal's
 private API with your own account, so they can break when Medal changes it.
 
 ## Roadmap
-- ~~Fledged out social features such as tagging friends in clips, clips you're in, etc. - ETA: Soon~~ **Done**
+- ~~Fledged out social features such as tagging friends in clips,~~ clips you're in, etc. - ETA: Soon
 - ~~Auto-clipping~~ - Working on this, but a lot of work required per game, might not ship.
 ## Building
 
