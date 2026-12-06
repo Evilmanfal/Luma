@@ -384,6 +384,20 @@ impl Client {
         Ok(())
     }
 
+    /// One clip, with its details (tags included).
+    pub fn content(&self, content_id: &str) -> Result<Content> {
+        Ok(Content::from(&self.get(&format!("content/{content_id}"))?))
+    }
+
+    /// Sets who is tagged in an uploaded clip: the full list, by user id.
+    /// Medal's app sends `userTags` when it creates a clip (see `upload`);
+    /// this sends the same field to `POST content/:id`, as title and privacy
+    /// changes do.
+    pub fn set_tagged(&self, content_id: &str, user_ids: &[String]) -> Result<()> {
+        self.post(&format!("content/{content_id}"), json!({ "userTags": user_ids }))?;
+        Ok(())
+    }
+
     /// Sets a clip's title / privacy on Medal (`POST content/:id`).
     pub fn update_content(&self, content_id: &str, title: Option<&str>, privacy: Option<&str>) -> Result<()> {
         let mut body = json!({});
@@ -431,7 +445,7 @@ impl Client {
                 "contentType": 15,
                 "clientId": self.device_id,
                 "tags": [],
-                "userTags": [],
+                "userTags": u.tagged,
                 "userSaved": 0,
                 "risk": 0,
                 "metadata": { "triggerType": if u.auto { "Auto" } else { "Keyboard" } },
@@ -537,6 +551,8 @@ pub struct UploadClip {
     /// Saved by auto-clipping rather than the hotkey.
     pub auto: bool,
     pub thumbnail: Option<std::path::PathBuf>,
+    /// Medal user ids of the people tagged in it.
+    pub tagged: Vec<String>,
 }
 
 /// Upload speed limit in bytes per second (0 = none). Set lower while a game
@@ -623,6 +639,16 @@ mod tests {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
         // Base64 of bytes E3 06 92 83.
         assert_eq!(super::base64_4([0xE3, 0x06, 0x92, 0x83]), "4waSgw==");
+    }
+
+    #[test]
+    fn tagged_ids_or_users() {
+        let v = serde_json::json!(["12", 34, {"userId": 56, "displayName": "Ana", "thumbnail": "a.png"}, {"user": {"id": "78", "userName": "bo"}}, "12", null]);
+        let t = super::parse_tagged(&v);
+        let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["12", "34", "56", "78"]);
+        assert_eq!((t[2].name.as_str(), t[2].avatar.as_str()), ("Ana", "a.png"));
+        assert_eq!(t[3].name, "bo");
     }
 }
 
@@ -716,6 +742,8 @@ pub struct Content {
     pub liked: bool,
     pub created: i64,
     pub duration: f64,
+    /// People tagged in it; `None` when Medal's reply had no tag list.
+    pub tagged: Option<Vec<Tagged>>,
 }
 
 impl From<&Value> for Content {
@@ -754,10 +782,37 @@ impl From<&Value> for Content {
             liked: v["userLiked"].as_bool().or(v["liked"].as_bool()).or(v["isLiked"].as_bool()).unwrap_or(false),
             created: n(v, &["created", "createdAt", "createdTimestamp"]) / if n(v, &["created"]) > 10_000_000_000 { 1000 } else { 1 },
             duration: v["videoLengthSeconds"].as_f64().or(v["duration"].as_f64()).unwrap_or(0.0),
+            tagged: TAG_KEYS.iter().find(|k| v[**k].is_array()).map(|k| parse_tagged(&v[*k])),
             id,
             url,
         }
     }
+}
+
+pub use crate::library::Tagged;
+
+/// Where a clip's tagged people may be, in Medal's replies and its library.
+pub const TAG_KEYS: &[&str] = &["userTags", "taggedUsers"];
+
+/// A list of tagged people, as Medal may send it: bare user ids, or user
+/// objects (`{userId, displayName, thumbnail}`, or the same inside `user`).
+pub fn parse_tagged(v: &Value) -> Vec<Tagged> {
+    let mut out: Vec<Tagged> = Vec::new();
+    for item in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+        let t = match item {
+            Value::String(id) => Tagged { id: id.clone(), ..Default::default() },
+            Value::Number(n) => Tagged { id: n.to_string(), ..Default::default() },
+            Value::Object(_) => {
+                let u = if item["user"].is_object() { &item["user"] } else { item };
+                Tagged { id: s(u, &["userId", "id"]), name: s(u, &["displayName", "userName", "username"]), avatar: s(u, &["thumbnail", "avatar", "avatarUrl"]) }
+            }
+            _ => continue,
+        };
+        if !t.id.is_empty() && !out.iter().any(|o| o.id == t.id) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -12,7 +12,8 @@
 //! - Medal's own rows are only changed to follow what the user did in Luma:
 //!   a rename sets the title, and an upload (or taking it off Medal) links
 //!   the clip's row to the upload (or unlinks it), so Medal doesn't show the
-//!   uploaded clip twice.
+//!   uploaded clip twice. Tagging people sets the row's `userTags` (their
+//!   Medal user ids), the field Medal's app sends when it creates a clip.
 //!   Medal's database is backed up once before Luma writes to it.
 
 use std::path::{Path, PathBuf};
@@ -84,6 +85,10 @@ pub struct MedalClip {
     pub remote_id: Option<String>,
     /// Medal's highlights (kills, deaths, multi-kills...): seconds into the clip, name.
     pub events: Vec<(f64, String)>,
+    /// People tagged in it; `None` when the row has no tag list.
+    pub tagged: Option<Vec<crate::library::Tagged>>,
+    /// A row Luma added for one of its own clips: read only for its tags.
+    pub luma_row: bool,
 }
 
 /// Medal keeps a clip's highlights in two places: `bookmarks` (seconds into
@@ -121,7 +126,14 @@ fn medal_events(bookmarks: Option<&str>, layers: Option<&str>, trim_a: Option<f6
     out
 }
 
-/// Every clip in Medal's library whose file still exists (not the ones Luma added).
+/// A row's tag list: its own (`$.userTags`, what Medal's app and Luma set),
+/// else the uploaded clip's (`$.remoteContent.userTags`, from Medal's servers).
+fn row_tags(own: Option<&str>, remote: Option<&str>) -> Option<Vec<crate::library::Tagged>> {
+    [own, remote].into_iter().flatten().find_map(|j| serde_json::from_str::<serde_json::Value>(j).ok().filter(|v| v.is_array())).map(|v| crate::medal::parse_tagged(&v))
+}
+
+/// Every clip in Medal's library whose file still exists. Rows Luma added
+/// come with `luma_row` set, for their tags only.
 pub fn read_clips() -> Result<Vec<MedalClip>> {
     let c = open(true)?;
     let mut st = c.prepare(
@@ -138,7 +150,9 @@ pub fn read_clips() -> Result<Vec<MedalClip>> {
                 json_extract(metadata, '$.bookmarks'),
                 json_extract(metadata, '$.remoteContent.layers'),
                 json_extract(metadata, '$.remoteContent.cloudTrim.startSeconds'),
-                json_extract(metadata, '$.remoteContent.cloudTrim.endSeconds')
+                json_extract(metadata, '$.remoteContent.cloudTrim.endSeconds'),
+                json_extract(metadata, '$.userTags'),
+                json_extract(metadata, '$.remoteContent.userTags')
          FROM contents
          WHERE video_path IS NOT NULL OR image_path IS NOT NULL",
     )?;
@@ -158,12 +172,13 @@ pub fn read_clips() -> Result<Vec<MedalClip>> {
             r.get::<_, Option<i64>>(11)?,
             r.get::<_, Option<i64>>(12)?,
             (r.get::<_, Option<String>>(13)?, r.get::<_, Option<String>>(14)?, r.get::<_, Option<f64>>(15)?, r.get::<_, Option<f64>>(16)?),
+            (r.get::<_, Option<String>>(17)?, r.get::<_, Option<String>>(18)?),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows.flatten() {
-        let (video, image, thumb, created, title, dur, w, h, fav, remote, category, luma, placeholder, (bookmarks, layers, trim_a, trim_b)) = row;
-        if luma == Some(1) || placeholder == Some(1) {
+        let (video, image, thumb, created, title, dur, w, h, fav, remote, category, luma, placeholder, (bookmarks, layers, trim_a, trim_b), (tags, remote_tags)) = row;
+        if placeholder == Some(1) {
             continue;
         }
         let screenshot = video.is_none();
@@ -185,6 +200,8 @@ pub fn read_clips() -> Result<Vec<MedalClip>> {
             favorite: fav == Some(1),
             remote_id: remote,
             events: medal_events(bookmarks.as_deref(), layers.as_deref(), trim_a, trim_b, dur.unwrap_or(0.0)),
+            tagged: row_tags(tags.as_deref(), remote_tags.as_deref()),
+            luma_row: luma == Some(1),
             screenshot,
             game,
             path,
@@ -319,6 +336,7 @@ pub fn add_clips(clips: &[Clip]) -> Result<(usize, Vec<PathBuf>)> {
             // From the file when Luma's list doesn't have them (clips it found in the folder).
             "clipDuration": if clip.duration > 0.0 { clip.duration } else { info.as_ref().map(|i| i.duration).unwrap_or(0.0) },
             "tags": [],
+            "userTags": crate::library::Tagged::ids(&clip.tagged),
             "width": if clip.width > 0 { clip.width } else { info.as_ref().map(|i| i.width).unwrap_or(0) },
             "height": if clip.height > 0 { clip.height } else { info.as_ref().map(|i| i.height).unwrap_or(0) },
             "codecName": codec,
@@ -458,6 +476,45 @@ pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<us
         params![p, remote_id, title],
     )?;
     Ok(n)
+}
+
+/// Sets who is tagged in a clip in Medal's library (user ids): the row for
+/// its file and, once uploaded, the row for the upload. Returns how many
+/// rows changed.
+pub fn set_tagged(path: &Path, remote_id: Option<&str>, user_ids: &[String]) -> Result<usize> {
+    let p = path.to_string_lossy().to_string();
+    let c = open(true)?;
+    let any: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2)",
+        params![p, remote_id],
+        |r| r.get(0),
+    )?;
+    drop(c);
+    if !any {
+        return Ok(0);
+    }
+    backup_once()?;
+    let ids = serde_json::to_string(user_ids)?;
+    let n = open(false)?.execute(
+        "UPDATE contents SET metadata = jsonb_set(metadata, '$.userTags', jsonb(?3)) WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
+        params![p, remote_id, ids],
+    )?;
+    Ok(n)
+}
+
+/// Every non-empty field with "tag" in its name in Medal's library, top
+/// level and under `remoteContent`: one line per field, for checking where
+/// and how Medal keeps tagged people (`luma --medal-tags`).
+pub fn tag_fields() -> Result<Vec<String>> {
+    let c = open(true)?;
+    let mut st = c.prepare(
+        "SELECT coalesce(video_path, image_path, 'remote ' || remote_content_id), f.fullkey, f.value
+         FROM contents, json_tree(json(contents.metadata)) AS f
+         WHERE lower(f.key) LIKE '%tag%' AND f.type = 'array' AND f.value <> '[]'
+         LIMIT 200",
+    )?;
+    let rows = st.query_map([], |r| Ok(format!("{} | {} | {}", r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))?;
+    Ok(rows.flatten().collect())
 }
 
 /// Clips deleted in Luma: takes their rows out of Medal's library, so Medal

@@ -47,6 +47,44 @@ pub struct Clip {
     /// added to. Its row leaving that library later means it was deleted in
     /// Medal, and Luma deletes it too.
     pub in_medal: Option<String>,
+    /// Medal users tagged in the clip.
+    pub tagged: Vec<Tagged>,
+}
+
+/// A Medal user tagged in a clip. `name` and `avatar` are only for showing
+/// the tag; Medal knows the user by `id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tagged {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+impl Tagged {
+    /// The ids, in order, to send to Medal.
+    pub fn ids(list: &[Tagged]) -> Vec<String> {
+        list.iter().map(|t| t.id.clone()).collect()
+    }
+
+    /// `fresh` (from Medal) with names and pictures filled in from `known`
+    /// where Medal sent only ids.
+    pub fn merge_names(fresh: Vec<Tagged>, known: &[Tagged]) -> Vec<Tagged> {
+        fresh
+            .into_iter()
+            .map(|mut t| {
+                if let Some(k) = known.iter().find(|k| k.id == t.id) {
+                    if t.name.is_empty() {
+                        t.name = k.name.clone();
+                    }
+                    if t.avatar.is_empty() {
+                        t.avatar = k.avatar.clone();
+                    }
+                }
+                t
+            })
+            .collect()
+    }
 }
 
 impl Clip {
@@ -219,10 +257,13 @@ impl Library {
     /// known ones (keeping Luma-side favourites and titles), and drops Medal
     /// clips that are gone. Returns true if anything changed.
     pub fn sync_medal(&mut self, medal: Vec<crate::medal_local::MedalClip>) -> bool {
+        let mut changed = self.apply_medal_tags(&medal);
+        // Rows for Luma's own clips only carry their tags.
+        let medal: Vec<_> = medal.into_iter().filter(|m| !m.luma_row).collect();
         let before = self.clips.len();
         let keep: std::collections::HashSet<PathBuf> = medal.iter().map(|m| m.path.clone()).collect();
         self.clips.retain(|c| c.source != "medal" || keep.contains(&c.path));
-        let mut changed = self.clips.len() != before;
+        changed |= self.clips.len() != before;
         for m in medal {
             // A file Luma already knows (e.g. Luma's own clip) stays Luma's.
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
@@ -258,6 +299,7 @@ impl Library {
                 source: "medal".into(),
                 title_from_medal: true,
                 thumb: m.thumbnail,
+                tagged: m.tagged.unwrap_or_default(),
                 path: m.path,
                 ..Default::default()
             });
@@ -265,6 +307,22 @@ impl Library {
         }
         if changed {
             self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        }
+        changed
+    }
+
+    /// Takes the tags from Medal's rows, for the clips whose row has any:
+    /// Medal's library is where both apps keep them. Returns true if any changed.
+    pub fn apply_medal_tags(&mut self, medal: &[crate::medal_local::MedalClip]) -> bool {
+        let mut changed = false;
+        for m in medal {
+            let Some(tags) = &m.tagged else { continue };
+            if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
+                if Tagged::ids(tags) != Tagged::ids(&c.tagged) {
+                    c.tagged = Tagged::merge_names(tags.clone(), &c.tagged);
+                    changed = true;
+                }
+            }
         }
         changed
     }

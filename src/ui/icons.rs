@@ -56,6 +56,7 @@ fn source(name: &str) -> Option<String> {
         "window-max" => stroke(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
         "window-restore" => stroke(r#"<rect x="5" y="8" width="11" height="11" rx="1"/><path d="M8 8V5h11v11h-3"/>"#),
         "window-close" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
+        "user-plus" => stroke(r#"<circle cx="9" cy="8" r="4"/><path d="M2 20a7 7 0 0 1 14 0M19 8v6M16 11h6"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "deco-dragons" => dragons(DRAGON),
         "deco-dragon-lights" => dragons(DRAGON_LIGHTS),

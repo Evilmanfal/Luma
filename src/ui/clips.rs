@@ -565,6 +565,8 @@ fn show_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &m
         super::editor::pause_popout(this, &old);
     }
     this.popout = Some(path.clone());
+    this.refresh_tags(&path, cx);
+    this.fill_tag_names(&path, cx);
     super::editor::play_in_popout(this, path, window, cx);
     cx.notify();
 }
@@ -883,8 +885,193 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         .child(tags)
         .child(title_el)
         .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
+        .child(tag_row(this, c, cx))
         .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
     (info, actions)
+}
+
+/// The people tagged in a clip, each with an "x" on hover to untag them,
+/// and the button that opens the tag picker.
+fn tag_row(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> AnyElement {
+    let path = c.path.clone();
+    let open = this.tag_open.as_ref() == Some(&path);
+    let mut row = div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(6.));
+    for (i, t) in c.tagged.iter().enumerate() {
+        let group = SharedString::from(format!("tagged-{i}"));
+        let id = t.id.clone();
+        let path = path.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("tagged-{}", t.id)))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(3.))
+                .pr(px(8.))
+                .rounded(px(99.))
+                .bg(rgba(0x00000080))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .child(images::avatar(&t.avatar, 22., cx))
+                .child(if t.name.is_empty() { "Medal user".to_string() } else { t.name.clone() })
+                .child(div().flex_none().invisible().group_hover(group, |s| s.visible()).child(icon("x", 12., rgb(SOFT))))
+                .tooltip(|_, cx| cx.new(|_| Tip("Untag".into())).into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
+                    let rest = c.tagged.iter().filter(|t| t.id != id).cloned().collect();
+                    this.set_tagged(path.clone(), rest, cx);
+                })),
+        );
+    }
+    let label = if c.tagged.is_empty() { "Tag friends" } else { "Tag" };
+    let button = div()
+        .id("tag-open")
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if open { ACCENT } else { BORDER_2 }))
+        .bg(rgba(0x0a0a0bb0))
+        .hover(|s| s.bg(rgba(0x0a0a0bd8)))
+        .child(icon("user-plus", 14., rgb(TEXT)))
+        .child(label)
+        .on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, window, cx| {
+                cx.stop_propagation();
+                if this.tag_open.is_none() && this.just_closed_menu() {
+                    return;
+                }
+                if this.tag_open.as_ref() == Some(&path) {
+                    this.tag_open = None;
+                } else {
+                    this.more_open = false;
+                    this.tag_open = Some(path.clone());
+                    this.tag_search.update(cx, |i, cx| i.set_text("", cx));
+                    this.tag_search.read(cx).focus_handle(cx).focus(window);
+                }
+                cx.notify();
+            }
+        }));
+    let mut holder = div().relative().child(button);
+    if open {
+        let panel = tag_picker(this, c, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.tag_open = None;
+            this.closed_menu();
+            cx.notify();
+        }));
+        // Opens upward: the details sit at the bottom of the clip.
+        holder = holder.child(div().absolute().left_0().bottom(px(36.)).child(deferred(panel).with_priority(2)));
+    }
+    row.child(holder).into_any_element()
+}
+
+/// The tag picker: your Medal friends, with a search box. A click tags or
+/// untags someone; it stays open so more people can be tagged.
+fn tag_picker(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let panel = div()
+        .id("tag-picker")
+        .w(px(320.))
+        .p(px(10.))
+        .rounded(px(14.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(8.));
+    if !this.medal.signed_in() {
+        return panel.child(muted("Sign in to Medal to tag friends.")).child(primary("tag-sign-in", "Sign in").on_click(cx.listener(|this, _, _, cx| {
+            this.tag_open = None;
+            this.popout = None;
+            this.page = super::Page::Medal;
+            this.medal.on_open(cx);
+            cx.notify();
+        })));
+    }
+    let friends = match this.medal.friends_for_tags(cx) {
+        None => return panel.child(muted("Loading friends…")),
+        Some(Err(e)) => {
+            return panel.child(muted(format!("Couldn't load your friends: {e}")).text_color(rgb(RED))).child(button("tag-retry", "Try again").on_click(cx.listener(|this, _, _, cx| {
+                this.medal.reload_friends(cx);
+                cx.notify();
+            })))
+        }
+        Some(Ok(v)) => v,
+    };
+    if friends.is_empty() {
+        return panel.child(muted("No friends on Medal yet."));
+    }
+    let query = this.tag_search.read(cx).text().trim().to_lowercase();
+    let mut list = div().id("tag-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
+    let mut any = false;
+    for u in friends {
+        let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+        if !query.is_empty() && !name.to_lowercase().contains(&query) && !u.name.to_lowercase().contains(&query) {
+            continue;
+        }
+        any = true;
+        let on = c.tagged.iter().any(|t| t.id == u.id);
+        let path = c.path.clone();
+        let tag = crate::library::Tagged { id: u.id.clone(), name: name.clone(), avatar: u.avatar.clone() };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("tag-{}", u.id)))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_2)))
+                .child(images::avatar(&u.avatar, 28., cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(14.)).truncate().child(name))
+                        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!("@{}", u.name))),
+                )
+                .child(
+                    div()
+                        .size(px(20.))
+                        .rounded(px(99.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 12., rgb(ON_ACCENT))))
+                        .when(!on, |d| d.border_color(rgb(BORDER_2))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
+                    let mut next = c.tagged.clone();
+                    match next.iter().position(|t| t.id == tag.id) {
+                        Some(i) => {
+                            next.remove(i);
+                        }
+                        None => next.push(tag.clone()),
+                    }
+                    this.set_tagged(path.clone(), next, cx);
+                })),
+        );
+    }
+    if !any {
+        list = list.child(div().px(px(8.)).child(muted("No friend matches.")));
+    }
+    panel.child(field(this.tag_search.clone())).child(list)
 }
 
 /// The "…" menu under the big clip.
@@ -1039,6 +1226,7 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
 
 fn close_menus(this: &mut AppView) {
     this.more_open = false;
+    this.tag_open = None;
     this.context_menu = None;
     this.confirm_delete = None;
     this.confirm_unupload = None;

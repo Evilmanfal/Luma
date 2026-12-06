@@ -124,6 +124,11 @@ pub struct AppView {
     /// The Clips grid's drag-to-select box, hovered month, and where a rename box is.
     pub clips_ui: clips::ClipsUi,
     pub rename: Option<(PathBuf, Entity<TextInput>)>,
+    /// The clip whose tag picker is open, and the picker's search box.
+    pub tag_open: Option<PathBuf>,
+    pub tag_search: Entity<TextInput>,
+    /// Clips whose tags were fetched from Medal since Luma started.
+    tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
     /// The colour being picked for the custom theme (Settings → App → Look).
@@ -323,6 +328,8 @@ impl AppView {
         // The Games filter's search box (filters the game list as you type).
         let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
+        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
+        cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -381,6 +388,9 @@ impl AppView {
             tab_slide: Default::default(),
             clips_ui: Default::default(),
             rename: None,
+            tag_open: None,
+            tag_search,
+            tags_fetched: Default::default(),
             custom_edit: None,
             color_pick: None,
             vol_drag: None,
@@ -854,6 +864,17 @@ impl AppView {
             if self.library.drop_medal() {
                 self.library.save();
                 cx.notify();
+            }
+            // Luma's own clips in Medal's library still get their tags from it.
+            if self.settings.storage.add_to_medal && crate::medal_local::installed() {
+                spawn_job(cx, crate::medal_local::read_clips, |this, r, cx| {
+                    if let Ok(list) = r {
+                        if this.library.apply_medal_tags(&list) {
+                            this.library.save();
+                            cx.notify();
+                        }
+                    }
+                });
             }
             return;
         }
@@ -1545,6 +1566,7 @@ impl AppView {
                     comments,
                     auto: !matches!(clip.trigger.as_str(), "hotkey" | "bookmark" | "voice" | ""),
                     thumbnail: thumb.exists().then_some(thumb),
+                    tagged: crate::library::Tagged::ids(&clip.tagged),
                 };
                 c.upload(&req, progress)
             },
@@ -1682,6 +1704,105 @@ impl AppView {
             }
         });
         cx.notify();
+    }
+
+    /// Sets who is tagged in a clip: in Luma, in the Medal app's library, and
+    /// on Medal if it's uploaded. `tagged` is the whole new list.
+    pub fn set_tagged(&mut self, path: PathBuf, tagged: Vec<crate::library::Tagged>, cx: &mut Context<Self>) {
+        let Some(c) = self.library.get_mut(&path) else { return };
+        if crate::library::Tagged::ids(&c.tagged) == crate::library::Tagged::ids(&tagged) {
+            c.tagged = tagged;
+            return;
+        }
+        let before = std::mem::replace(&mut c.tagged, tagged);
+        let ids = crate::library::Tagged::ids(&c.tagged);
+        let id = c.medal_id.clone();
+        self.library.save();
+        if crate::medal_local::installed() {
+            let (p, id, ids) = (path.clone(), id.clone(), ids.clone());
+            spawn_job(cx, move || crate::medal_local::set_tagged(&p, id.as_deref(), &ids), |this, r, cx| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("tagging in Medal's library: {e:#}"));
+                    this.notify(format!("Couldn't save the tags in the Medal app: {e:#}"), false, cx);
+                }
+            });
+        }
+        if let Some(id) = id {
+            let client = self.medal.client.clone();
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).set_tagged(&id, &ids), move |this, r, cx| {
+                if let Err(e) = r {
+                    crate::paths::log(format!("tagging on Medal: {e:#}"));
+                    // Put the old tags back, so Luma shows what Medal has.
+                    if let Some(c) = this.library.get_mut(&path) {
+                        c.tagged = before;
+                    }
+                    this.library.save();
+                    this.notify(format!("Couldn't change the tags on Medal: {e:#}"), false, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Gets an uploaded clip's tags from Medal (they may have been changed on
+    /// medal.tv), once per clip each time Luma runs.
+    pub fn refresh_tags(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(id) = self.library.clips.iter().find(|c| c.path == path).and_then(|c| c.medal_id.clone()) else { return };
+        if !self.medal.signed_in() || !self.tags_fetched.insert(path.to_path_buf()) {
+            return;
+        }
+        let client = self.medal.client.clone();
+        let path = path.to_path_buf();
+        spawn_job(cx, move || crate::medal::Client::snapshot(&client).content(&id), move |this, r, cx| match r {
+            Ok(content) => {
+                let Some(fresh) = content.tagged else { return };
+                let Some(c) = this.library.get_mut(&path) else { return };
+                if crate::library::Tagged::ids(&fresh) != crate::library::Tagged::ids(&c.tagged) {
+                    c.tagged = crate::library::Tagged::merge_names(fresh, &c.tagged);
+                    this.library.save();
+                    this.fill_tag_names(&path, cx);
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                crate::paths::log(format!("reading tags from Medal: {e:#}"));
+                this.tags_fetched.remove(&path);
+            }
+        });
+    }
+
+    /// Looks up the names and pictures of tagged people Luma knows only by id.
+    pub fn fill_tag_names(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(c) = self.library.clips.iter().find(|c| c.path == path) else { return };
+        let missing: Vec<String> = c.tagged.iter().filter(|t| t.name.is_empty()).map(|t| t.id.clone()).collect();
+        if missing.is_empty() || !self.medal.signed_in() {
+            return;
+        }
+        // Friends first: no request needed for them.
+        let friends = self.medal.friend_list();
+        let client = self.medal.client.clone();
+        let path = path.to_path_buf();
+        spawn_job(
+            cx,
+            move || {
+                let c = crate::medal::Client::snapshot(&client);
+                let found: Vec<crate::library::Tagged> = missing
+                    .iter()
+                    .filter_map(|id| {
+                        let u = friends.iter().find(|f| &f.id == id).cloned().or_else(|| c.user(id).ok())?;
+                        Some(crate::library::Tagged { id: id.clone(), name: if u.display_name.is_empty() { u.name } else { u.display_name }, avatar: u.avatar })
+                    })
+                    .collect();
+                anyhow::Ok(found)
+            },
+            move |this, r, cx| {
+                let Ok(found) = r else { return };
+                let Some(c) = this.library.get_mut(&path) else { return };
+                c.tagged = crate::library::Tagged::merge_names(std::mem::take(&mut c.tagged), &found);
+                this.library.save();
+                cx.notify();
+            },
+        );
     }
 
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
