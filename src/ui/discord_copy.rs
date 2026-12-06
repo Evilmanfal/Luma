@@ -259,31 +259,81 @@ impl AppView {
     }
 }
 
+thread_local! {
+    /// The popout over which clip's copy button a mouse-down outside it just
+    /// closed, and when: that mouse-down may be on the button itself, whose
+    /// click would open it again straight away.
+    static JUST_CLOSED: std::cell::RefCell<Option<(PathBuf, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Closes the popouts over the copy buttons (a mouse-down outside them).
+fn close_popouts(this: &mut AppView, path: &Path) {
+    this.copy_menu = None;
+    this.copy_ask = None;
+    JUST_CLOSED.with(|c| *c.borrow_mut() = Some((path.to_path_buf(), std::time::Instant::now())));
+}
+
+/// Whether the popout over `path`'s copy button was closed by the
+/// mouse-down of the click being handled.
+fn just_closed(path: &Path) -> bool {
+    JUST_CLOSED.with(|c| c.borrow_mut().take()).is_some_and(|(p, at)| p == path && at.elapsed() < std::time::Duration::from_millis(500))
+}
+
 /// The copy button: shows how far along a copy is while it's being made;
 /// otherwise opens the menu of ways to copy (a screenshot just copies).
 pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, cx: &mut Context<AppView>) -> AnyElement {
     let making = this.discord_copy_progress(path);
     let open = this.copy_menu.as_deref() == Some(path);
     let btn: Stateful<Div> = match making {
+        // How far along; hovered, an X and "Cancel?" instead.
         Some(p) => div()
             .id("f-copy")
-            .flex()
+            .group("f-copy-making")
+            .relative()
             .flex_none()
-            .items_center()
-            .justify_center()
             .size(px(44.))
             .rounded(px(10.))
             .bg(rgba(0xf4f1ec24))
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::BOLD)
-            .child(format!("{:.0}%", p * 100.)),
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(0xf4f1ec3a)))
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .group_hover("f-copy-making", |s| s.opacity(0.))
+                    .child(format!("{:.0}%", p * 100.)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.))
+                    .opacity(0.)
+                    .group_hover("f-copy-making", |s| s.opacity(1.))
+                    .child(icon("x", 14., rgb(TEXT)))
+                    .child(div().text_size(px(9.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Cancel?")),
+            ),
         None => icon_button("f-copy", "copy", 44.).when(open, |d| d.bg(rgba(0xf4f1ec3a))),
     };
     let tip = if screenshot { "Copy to clipboard (paste into Discord)" } else { "Copy for Discord" };
-    let btn = btn.tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into()).on_click(cx.listener({
+    // No tooltip while it shows "Cancel?" (or a popout is open over it).
+    let btn = if making.is_none() && !open { btn.tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into()) } else { btn };
+    let btn = btn.on_click(cx.listener({
         let path = path.to_path_buf();
         move |this, _, _, cx| {
-            if this.discord_copy.is_some() {
+            if just_closed(&path) {
+                // This click's mouse-down closed the popout over this button.
+                cx.notify();
+            } else if this.discord_copy.is_some() {
                 // One is being made: ask whether to cancel it.
                 this.copy_menu = None;
                 this.copy_ask = if this.copy_ask.as_ref() == Some(&path) { None } else { Some(path.clone()) };
@@ -354,9 +404,12 @@ fn cancel_ask(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyElem
                 }))),
         )
         .occlude()
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.copy_ask = None;
-            cx.notify();
+        .on_mouse_down_out(cx.listener({
+            let path = path.to_path_buf();
+            move |this, _, _, cx| {
+                close_popouts(this, &path);
+                cx.notify();
+            }
         }));
     float_over_button(this, panel, &format!("copy-ask-{}", path.display()))
 }
@@ -425,9 +478,12 @@ fn copy_menu(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyEleme
         .child(item("copy-nitro", "sparkle", "With Nitro", "Under 1 GB, full resolution".into(), CopyKind::Nitro))
         .child(item("copy-original", "film", "Original", format!("The file as it is, {}", mb(size)), CopyKind::Original))
         .occlude()
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.copy_menu = None;
-            cx.notify();
+        .on_mouse_down_out(cx.listener({
+            let path = path.to_path_buf();
+            move |this, _, _, cx| {
+                close_popouts(this, &path);
+                cx.notify();
+            }
         }));
     float_over_button(this, panel, &format!("copy-menu-{}", path.display()))
 }
