@@ -99,6 +99,18 @@ impl Clip {
         self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
+    /// The parts its saved trim and cuts keep, or `None` when they keep the
+    /// whole clip (nothing trimmed).
+    pub fn trimmed_parts(&self) -> Option<Vec<(f64, f64)>> {
+        if self.screenshot || (self.trim.is_none() && self.cuts.is_empty()) {
+            return None;
+        }
+        let (a, b) = self.trim.unwrap_or((0.0, self.duration));
+        let keep = keep_parts(a, b, &self.cuts);
+        let whole = matches!(keep.as_slice(), [(x, y)] if *x <= 0.05 && (self.duration <= 0.0 || *y >= self.duration - 0.05));
+        (!whole && !keep.is_empty()).then_some(keep)
+    }
+
     /// How long it plays: the saved trim, less the cut sections.
     pub fn play_length(&self) -> f64 {
         let (a, b) = self.trim.unwrap_or((0.0, self.duration));
@@ -109,6 +121,41 @@ impl Clip {
     pub fn display_title(&self) -> String {
         if self.title.is_empty() { self.file_name() } else { self.title.clone() }
     }
+}
+
+/// The parts of a clip kept by a trim (`start`..`end`) with `cuts` taken
+/// out, in order (seconds).
+pub fn keep_parts(start: f64, end: f64, cuts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut cuts = cuts.to_vec();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut at = start;
+    for (a, b) in cuts {
+        if b <= at || a >= end {
+            continue;
+        }
+        if a > at {
+            out.push((at, a.min(end)));
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        out.push((at, end));
+    }
+    out
+}
+
+/// Where second `t` of the whole clip lands in a file made of only `keep`;
+/// `None` when it was trimmed or cut away.
+pub fn remap_time(t: f64, keep: &[(f64, f64)]) -> Option<f64> {
+    let mut before = 0.0;
+    for &(a, b) in keep {
+        if t >= a && t <= b {
+            return Some(before + t - a);
+        }
+        before += b - a;
+    }
+    None
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -395,4 +442,29 @@ pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
     collect(dir, 0, &mut files);
     let set: std::collections::HashSet<&PathBuf> = known.iter().collect();
     files.iter().any(|f| !f.to_string_lossy().ends_with(".part.mp4") && !set.contains(f)) || known.iter().any(|p| !p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_parts_and_times() {
+        let keep = keep_parts(2.0, 20.0, &[(5.0, 8.0), (25.0, 30.0)]);
+        assert_eq!(keep, [(2.0, 5.0), (8.0, 20.0)]);
+        assert_eq!(remap_time(1.0, &keep), None);
+        assert_eq!(remap_time(3.0, &keep), Some(1.0));
+        assert_eq!(remap_time(6.0, &keep), None);
+        assert_eq!(remap_time(10.0, &keep), Some(5.0));
+
+        let mut c = Clip { duration: 30.0, ..Default::default() };
+        assert_eq!(c.trimmed_parts(), None);
+        c.trim = Some((0.0, 30.0));
+        assert_eq!(c.trimmed_parts(), None);
+        c.trim = Some((2.0, 20.0));
+        assert_eq!(c.trimmed_parts(), Some(vec![(2.0, 20.0)]));
+        c.trim = None;
+        c.cuts = vec![(10.0, 12.0)];
+        assert_eq!(c.trimmed_parts(), Some(vec![(0.0, 10.0), (12.0, 30.0)]));
+    }
 }

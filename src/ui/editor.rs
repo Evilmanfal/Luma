@@ -539,23 +539,7 @@ impl Editor {
 
     /// The parts that will be exported.
     pub fn keep(&self) -> Vec<(f64, f64)> {
-        let mut cuts = self.cuts.clone();
-        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut out = Vec::new();
-        let mut at = self.start;
-        for (a, b) in cuts {
-            if b <= at || a >= self.end {
-                continue;
-            }
-            if a > at {
-                out.push((at, a.min(self.end)));
-            }
-            at = at.max(b);
-        }
-        if at < self.end {
-            out.push((at, self.end));
-        }
-        out
+        crate::library::keep_parts(self.start, self.end, &self.cuts)
     }
 
     pub fn kept_length(&self) -> f64 {
@@ -1409,7 +1393,7 @@ fn save_trim(this: &mut AppView) {
 
 /// Gives an exported file the source clip's date (created and modified), so
 /// it keeps it even if the library is rebuilt from the folder.
-fn keep_file_date(path: &std::path::Path, unix: i64) {
+pub(crate) fn keep_file_date(path: &std::path::Path, unix: i64) {
     if unix <= 0 {
         return;
     }

@@ -496,6 +496,41 @@ pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<us
     Ok(n)
 }
 
+/// The clip's file was replaced by its trim (only `keep` of it is left, now
+/// `duration` long and `size` bytes): updates the rows for the file to
+/// match, moving the highlights (`bookmarks`) to their new times and
+/// dropping the ones trimmed away. Returns how many rows changed.
+pub fn set_trimmed(path: &Path, keep: &[(f64, f64)], duration: f64, size: u64) -> Result<usize> {
+    let p = path.to_string_lossy().to_string();
+    let c = open(true)?;
+    let mut st = c.prepare("SELECT rowid, json_extract(metadata, '$.bookmarks') FROM contents WHERE video_path = ?1")?;
+    let rows: Vec<(i64, Option<String>)> = st.query_map(params![p], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+    drop(st);
+    drop(c);
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    backup_once()?;
+    let w = open(false)?;
+    let mut n = 0;
+    for (rowid, bookmarks) in rows {
+        let marks: Vec<serde_json::Value> = bookmarks.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
+        let marks: Vec<serde_json::Value> = marks
+            .into_iter()
+            .filter_map(|mut m| {
+                let t = crate::library::remap_time(m["time"].as_f64()?, keep)?;
+                m["time"] = serde_json::json!(t);
+                Some(m)
+            })
+            .collect();
+        n += w.execute(
+            "UPDATE contents SET metadata = jsonb_set(metadata, '$.clipDuration', ?2, '$.contentSize', ?3, '$.bookmarks', jsonb(?4)) WHERE rowid = ?1",
+            params![rowid, duration, size as i64, serde_json::to_string(&marks)?],
+        )?;
+    }
+    Ok(n)
+}
+
 /// Sets who is tagged in a clip in Medal's library: the row for its file
 /// and, once uploaded, the row for the upload. People already tagged keep
 /// the object Medal wrote for them; new ones get `tag_object`. Returns how
