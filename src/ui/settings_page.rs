@@ -1024,7 +1024,7 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
                     .child(panel)
                     .with_animation(SharedString::from(format!("pick-close-{n}")), anim(PICK_OPEN_MS), |d, t| {
                         let p = 1. - ease_out(t);
-                        d.max_h(px(PICK_MAX_H * p)).opacity(p)
+                        d.max_h(px(PICK_REAL_H.get() * p)).opacity(p)
                     }),
             );
         }
@@ -1037,8 +1037,12 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
                     .overflow_hidden()
                     .child(panel)
                     .with_animation(SharedString::from(format!("pick-open-{n}")), anim(PICK_OPEN_MS), |d, t| {
+                        // Open: no limit at all, so nothing is clipped or moves after.
+                        if t >= 1. {
+                            return d;
+                        }
                         let e = ease_out(t);
-                        d.max_h(px(PICK_MAX_H * e)).opacity(e)
+                        d.max_h(px(PICK_REAL_H.get() * e)).opacity(e)
                     })
                     .into_any_element(),
                 None => panel.into_any_element(),
@@ -1060,13 +1064,14 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     div().flex().flex_col().child(fold).child(editor)
 }
 
-/// How long a colour's picker takes to open, and a height taller than it.
+/// How long a colour's picker takes to open or close.
 const PICK_OPEN_MS: u64 = 220;
-/// The open picker's height: the square, the gap, the hue bar, the padding,
-/// border and margins (so the slide moves all the way, not idling past its end).
-const PICK_MAX_H: f32 = PICK_H + 12. + 14. + 32. + 2. + 14.;
 
 thread_local! {
+    /// The open picker's height with its margins, as last drawn (measured,
+    /// so the slide moves all the way and ends exactly at it); a close guess
+    /// before then.
+    static PICK_REAL_H: Cell<f32> = const { Cell::new(244.) };
     /// The colour picker last opened: its colour, open number, when.
     static PICK_OPENED: Cell<Option<(usize, u32, Instant)>> = const { Cell::new(None) };
     /// The picker drawn last frame, to notice when it closes.
@@ -1275,6 +1280,8 @@ fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
         .border_1()
         .border_color(rgb(BORDER))
         .child(watcher)
+        // Its real height (plus its margins), for the open and close slide.
+        .child(canvas(|b, _, _| PICK_REAL_H.set(f32::from(b.size.height) + 14.), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(div().flex().flex_col().gap(px(12.)).child(square).child(bar))
         .child(
             div()
