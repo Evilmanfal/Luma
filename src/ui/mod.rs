@@ -1716,11 +1716,13 @@ impl AppView {
         }
         let before = std::mem::replace(&mut c.tagged, tagged);
         let ids = crate::library::Tagged::ids(&c.tagged);
+        let before_ids = crate::library::Tagged::ids(&before);
         let id = c.medal_id.clone();
+        let list = c.tagged.clone();
         self.library.save();
         if crate::medal_local::installed() {
-            let (p, id, ids) = (path.clone(), id.clone(), ids.clone());
-            spawn_job(cx, move || crate::medal_local::set_tagged(&p, id.as_deref(), &ids), |this, r, cx| {
+            let (p, id) = (path.clone(), id.clone());
+            spawn_job(cx, move || crate::medal_local::set_tagged(&p, id.as_deref(), &list), |this, r, cx| {
                 if let Err(e) = r {
                     crate::paths::log(format!("tagging in Medal's library: {e:#}"));
                     this.notify(format!("Couldn't save the tags in the Medal app: {e:#}"), false, cx);
@@ -1729,7 +1731,7 @@ impl AppView {
         }
         if let Some(id) = id {
             let client = self.medal.client.clone();
-            spawn_job(cx, move || crate::medal::Client::snapshot(&client).set_tagged(&id, &ids), move |this, r, cx| {
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).set_tagged(&id, &before_ids, &ids), move |this, r, cx| {
                 if let Err(e) = r {
                     crate::paths::log(format!("tagging on Medal: {e:#}"));
                     // Put the old tags back, so Luma shows what Medal has.
@@ -1790,7 +1792,7 @@ impl AppView {
                     .iter()
                     .filter_map(|id| {
                         let u = friends.iter().find(|f| &f.id == id).cloned().or_else(|| c.user(id).ok())?;
-                        Some(crate::library::Tagged { id: id.clone(), name: if u.display_name.is_empty() { u.name } else { u.display_name }, avatar: u.avatar })
+                        Some(crate::library::Tagged::from(&u))
                     })
                     .collect();
                 anyhow::Ok(found)

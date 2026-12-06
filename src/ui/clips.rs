@@ -1024,7 +1024,7 @@ fn tag_picker(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> Statef
         any = true;
         let on = c.tagged.iter().any(|t| t.id == u.id);
         let path = c.path.clone();
-        let tag = crate::library::Tagged { id: u.id.clone(), name: name.clone(), avatar: u.avatar.clone() };
+        let tag = crate::library::Tagged::from(&u);
         list = list.child(
             div()
                 .id(SharedString::from(format!("tag-{}", u.id)))

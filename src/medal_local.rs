@@ -12,8 +12,8 @@
 //! - Medal's own rows are only changed to follow what the user did in Luma:
 //!   a rename sets the title, and an upload (or taking it off Medal) links
 //!   the clip's row to the upload (or unlinks it), so Medal doesn't show the
-//!   uploaded clip twice. Tagging people sets the row's `userTags` (their
-//!   Medal user ids), the field Medal's app sends when it creates a clip.
+//!   uploaded clip twice. Tagging people sets the row's `userTags` (see
+//!   `tag_object`), as Medal's app does.
 //!   Medal's database is backed up once before Luma writes to it.
 
 use std::path::{Path, PathBuf};
@@ -126,8 +126,26 @@ fn medal_events(bookmarks: Option<&str>, layers: Option<&str>, trim_a: Option<f6
     out
 }
 
+/// One tagged person as Medal's library keeps them in a row's
+/// `metadata.userTags` (an array of these): `{userId, userName, displayName,
+/// thumbnail}`, all strings. Mapped from Medal's desktop app, which builds
+/// this object when it tags someone (`addMention`), and checked against
+/// real rows. Its library search and "tagged" filter read `userId` and
+/// `userName` from it.
+pub fn tag_object(t: &crate::library::Tagged) -> serde_json::Value {
+    let user_name = if t.user_name.is_empty() { &t.name } else { &t.user_name };
+    serde_json::json!({ "thumbnail": t.avatar, "userId": t.id, "userName": user_name, "displayName": t.name })
+}
+
+/// The row's new `userTags` for `tagged`: the object already in the row
+/// (`own`) for each person it has, else a new `tag_object`.
+fn merged_tags(own: &[serde_json::Value], tagged: &[crate::library::Tagged]) -> Vec<serde_json::Value> {
+    tagged.iter().map(|t| own.iter().find(|o| o["userId"].as_str() == Some(t.id.as_str())).cloned().unwrap_or_else(|| tag_object(t))).collect()
+}
+
 /// A row's tag list: its own (`$.userTags`, what Medal's app and Luma set),
-/// else the uploaded clip's (`$.remoteContent.userTags`, from Medal's servers).
+/// else the uploaded clip's (`$.remoteContent.userTags`, full user objects
+/// from Medal's servers, which Medal keeps in step with its own list).
 fn row_tags(own: Option<&str>, remote: Option<&str>) -> Option<Vec<crate::library::Tagged>> {
     [own, remote].into_iter().flatten().find_map(|j| serde_json::from_str::<serde_json::Value>(j).ok().filter(|v| v.is_array())).map(|v| crate::medal::parse_tagged(&v))
 }
@@ -336,7 +354,7 @@ pub fn add_clips(clips: &[Clip]) -> Result<(usize, Vec<PathBuf>)> {
             // From the file when Luma's list doesn't have them (clips it found in the folder).
             "clipDuration": if clip.duration > 0.0 { clip.duration } else { info.as_ref().map(|i| i.duration).unwrap_or(0.0) },
             "tags": [],
-            "userTags": crate::library::Tagged::ids(&clip.tagged),
+            "userTags": clip.tagged.iter().map(tag_object).collect::<Vec<_>>(),
             "width": if clip.width > 0 { clip.width } else { info.as_ref().map(|i| i.width).unwrap_or(0) },
             "height": if clip.height > 0 { clip.height } else { info.as_ref().map(|i| i.height).unwrap_or(0) },
             "codecName": codec,
@@ -478,27 +496,34 @@ pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<us
     Ok(n)
 }
 
-/// Sets who is tagged in a clip in Medal's library (user ids): the row for
-/// its file and, once uploaded, the row for the upload. Returns how many
-/// rows changed.
-pub fn set_tagged(path: &Path, remote_id: Option<&str>, user_ids: &[String]) -> Result<usize> {
+/// Sets who is tagged in a clip in Medal's library: the row for its file
+/// and, once uploaded, the row for the upload. People already tagged keep
+/// the object Medal wrote for them; new ones get `tag_object`. Returns how
+/// many rows changed.
+pub fn set_tagged(path: &Path, remote_id: Option<&str>, tagged: &[crate::library::Tagged]) -> Result<usize> {
     let p = path.to_string_lossy().to_string();
     let c = open(true)?;
-    let any: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2)",
-        params![p, remote_id],
-        |r| r.get(0),
+    let mut st = c.prepare(
+        "SELECT rowid, json_extract(metadata, '$.userTags') FROM contents
+         WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
     )?;
+    let rows: Vec<(i64, Option<String>)> = st.query_map(params![p, remote_id], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+    drop(st);
     drop(c);
-    if !any {
+    if rows.is_empty() {
         return Ok(0);
     }
     backup_once()?;
-    let ids = serde_json::to_string(user_ids)?;
-    let n = open(false)?.execute(
-        "UPDATE contents SET metadata = jsonb_set(metadata, '$.userTags', jsonb(?3)) WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
-        params![p, remote_id, ids],
-    )?;
+    let w = open(false)?;
+    let mut n = 0;
+    for (rowid, own) in rows {
+        let own: Vec<serde_json::Value> = own.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let list = merged_tags(&own, tagged);
+        n += w.execute(
+            "UPDATE contents SET metadata = jsonb_set(metadata, '$.userTags', jsonb(?2)) WHERE rowid = ?1",
+            params![rowid, serde_json::to_string(&list)?],
+        )?;
+    }
     Ok(n)
 }
 
@@ -508,7 +533,7 @@ pub fn set_tagged(path: &Path, remote_id: Option<&str>, user_ids: &[String]) -> 
 pub fn tag_fields() -> Result<Vec<String>> {
     let c = open(true)?;
     let mut st = c.prepare(
-        "SELECT coalesce(video_path, image_path, 'remote ' || remote_content_id), f.fullkey, f.value
+        "SELECT coalesce(video_path, image_path, '') || ' [remote ' || coalesce(remote_content_id, '-') || ']', f.fullkey, f.value
          FROM contents, json_tree(json(contents.metadata)) AS f
          WHERE lower(f.key) LIKE '%tag%' AND f.type = 'array' AND f.value <> '[]'
          LIMIT 200",
@@ -610,4 +635,28 @@ pub fn luma_clip_count() -> usize {
         .and_then(|c| Ok(c.query_row("SELECT count(*) FROM contents WHERE json_extract(metadata, '$.reelClip') = 1", [], |r| r.get::<_, i64>(0))?))
         .map(|n| n as usize)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::library::Tagged;
+    use serde_json::json;
+
+    #[test]
+    fn tags_keep_medal_objects() {
+        let own = vec![json!({"userId": "1", "userName": "a_1", "displayName": "A", "thumbnail": "a.png", "extra": true})];
+        let tagged = [
+            Tagged { id: "1".into(), name: "changed".into(), ..Default::default() },
+            Tagged { id: "2".into(), name: "Bee".into(), user_name: "bee".into(), avatar: "b.png".into() },
+            Tagged { id: "3".into(), name: "Cee".into(), ..Default::default() },
+        ];
+        let out = super::merged_tags(&own, &tagged);
+        assert_eq!(out[0], own[0]);
+        assert_eq!(out[1], json!({"userId": "2", "userName": "bee", "displayName": "Bee", "thumbnail": "b.png"}));
+        assert_eq!(out[2]["userName"], "Cee");
+        // Read back the same way Medal's rows are read.
+        let back = super::row_tags(Some(&serde_json::to_string(&out).unwrap()), None).unwrap();
+        assert_eq!(Tagged::ids(&back), ["1", "2", "3"]);
+        assert_eq!((back[1].name.as_str(), back[1].user_name.as_str(), back[1].avatar.as_str()), ("Bee", "bee", "b.png"));
+    }
 }

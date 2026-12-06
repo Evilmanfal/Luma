@@ -51,13 +51,17 @@ pub struct Clip {
     pub tagged: Vec<Tagged>,
 }
 
-/// A Medal user tagged in a clip. `name` and `avatar` are only for showing
-/// the tag; Medal knows the user by `id`.
+/// A Medal user tagged in a clip. Medal knows the user by `id`; the rest is
+/// for showing the tag, and for writing it to Medal's library the way Medal
+/// does (see `medal_local::tag_object`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tagged {
     pub id: String,
+    /// Display name (falls back to the handle).
     pub name: String,
+    /// Medal handle (`userName`), when known.
+    pub user_name: String,
     pub avatar: String,
 }
 
@@ -76,6 +80,9 @@ impl Tagged {
                 if let Some(k) = known.iter().find(|k| k.id == t.id) {
                     if t.name.is_empty() {
                         t.name = k.name.clone();
+                    }
+                    if t.user_name.is_empty() {
+                        t.user_name = k.user_name.clone();
                     }
                     if t.avatar.is_empty() {
                         t.avatar = k.avatar.clone();

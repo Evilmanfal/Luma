@@ -158,6 +158,10 @@ impl Client {
         self.send(self.req(reqwest::Method::DELETE, path))
     }
 
+    pub fn put(&self, path: &str, body: Value) -> Result<Value> {
+        self.send(self.req(reqwest::Method::PUT, path).body(body.to_string()))
+    }
+
     // ---- signing in ----
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<LoginResult> {
@@ -389,12 +393,24 @@ impl Client {
         Ok(Content::from(&self.get(&format!("content/{content_id}"))?))
     }
 
-    /// Sets who is tagged in an uploaded clip: the full list, by user id.
-    /// Medal's app sends `userTags` when it creates a clip (see `upload`);
-    /// this sends the same field to `POST content/:id`, as title and privacy
-    /// changes do.
-    pub fn set_tagged(&self, content_id: &str, user_ids: &[String]) -> Result<()> {
-        self.post(&format!("content/{content_id}"), json!({ "userTags": user_ids }))?;
+    /// Changes who is tagged in an uploaded clip, from `before` to `after`
+    /// (user ids): one request per person added or removed.
+    ///
+    /// Mapped from Medal's desktop app (`addMention` / `removeMention` and
+    /// the `setUserTag` endpoint in its renderer): `PUT` adds and `DELETE`
+    /// removes `content/:contentId/userTags/:userId`, with an empty body.
+    /// Before upload there is no request: the tags go along in `upload`.
+    pub fn set_tagged(&self, content_id: &str, before: &[String], after: &[String]) -> Result<()> {
+        for id in after.iter().filter(|id| !before.contains(id)) {
+            let r = self.put(&format!("content/{content_id}/userTags/{id}"), json!({}))?;
+            // Medal's app treats an `errorMessage` in the reply as a failure too.
+            if let Some(e) = r["errorMessage"].as_str() {
+                bail!("{e}");
+            }
+        }
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            self.delete(&format!("content/{content_id}/userTags/{id}"))?;
+        }
         Ok(())
     }
 
@@ -551,7 +567,8 @@ pub struct UploadClip {
     /// Saved by auto-clipping rather than the hotkey.
     pub auto: bool,
     pub thumbnail: Option<std::path::PathBuf>,
-    /// Medal user ids of the people tagged in it.
+    /// Medal user ids of the people tagged in it. Medal's app sends the
+    /// ids (not user objects) as `userTags` when it creates a clip.
     pub tagged: Vec<String>,
 }
 
@@ -643,12 +660,17 @@ mod tests {
 
     #[test]
     fn tagged_ids_or_users() {
-        let v = serde_json::json!(["12", 34, {"userId": 56, "displayName": "Ana", "thumbnail": "a.png"}, {"user": {"id": "78", "userName": "bo"}}, "12", null]);
+        // Medal's shape: user objects with a string userId; ids also read.
+        let v = serde_json::json!([
+            {"userId": "56", "userName": "ana_1", "displayName": "Ana", "thumbnail": "a.png", "followers": 3},
+            {"userId": "78", "userName": "bo", "displayName": "", "thumbnail": ""},
+            "12", 34, {"userId": "56"}, null
+        ]);
         let t = super::parse_tagged(&v);
         let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["12", "34", "56", "78"]);
-        assert_eq!((t[2].name.as_str(), t[2].avatar.as_str()), ("Ana", "a.png"));
-        assert_eq!(t[3].name, "bo");
+        assert_eq!(ids, ["56", "78", "12", "34"]);
+        assert_eq!((t[0].name.as_str(), t[0].user_name.as_str(), t[0].avatar.as_str()), ("Ana", "ana_1", "a.png"));
+        assert_eq!(t[1].name, "bo");
     }
 }
 
@@ -791,21 +813,37 @@ impl From<&Value> for Content {
 
 pub use crate::library::Tagged;
 
-/// Where a clip's tagged people may be, in Medal's replies and its library.
-pub const TAG_KEYS: &[&str] = &["userTags", "taggedUsers"];
+impl From<&User> for Tagged {
+    fn from(u: &User) -> Self {
+        Tagged {
+            id: u.id.clone(),
+            name: if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() },
+            user_name: u.name.clone(),
+            avatar: u.avatar.clone(),
+        }
+    }
+}
 
-/// A list of tagged people, as Medal may send it: bare user ids, or user
-/// objects (`{userId, displayName, thumbnail}`, or the same inside `user`).
+/// Where a clip's tagged people are in Medal's replies (`content/:id`).
+pub const TAG_KEYS: &[&str] = &["userTags"];
+
+/// A list of tagged people as Medal keeps it: user objects with `userId`
+/// (a string), `userName`, `displayName` and `thumbnail`. Medal's servers
+/// send the whole user; its library keeps just those four (see
+/// `medal_local::tag_object`). Bare ids, which Medal only sends when it
+/// creates a clip, are read too.
 pub fn parse_tagged(v: &Value) -> Vec<Tagged> {
     let mut out: Vec<Tagged> = Vec::new();
     for item in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
         let t = match item {
             Value::String(id) => Tagged { id: id.clone(), ..Default::default() },
             Value::Number(n) => Tagged { id: n.to_string(), ..Default::default() },
-            Value::Object(_) => {
-                let u = if item["user"].is_object() { &item["user"] } else { item };
-                Tagged { id: s(u, &["userId", "id"]), name: s(u, &["displayName", "userName", "username"]), avatar: s(u, &["thumbnail", "avatar", "avatarUrl"]) }
-            }
+            Value::Object(_) => Tagged {
+                id: s(item, &["userId"]),
+                name: s(item, &["displayName", "userName"]),
+                user_name: s(item, &["userName"]),
+                avatar: s(item, &["thumbnail"]),
+            },
             _ => continue,
         };
         if !t.id.is_empty() && !out.iter().any(|o| o.id == t.id) {
