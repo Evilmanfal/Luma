@@ -2970,10 +2970,14 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
 }
 
 /// The big clip plays by itself, muted and looping, while Luma's window is
-/// the focused one and nothing is open over the page; it stops otherwise.
+/// the focused one, nothing is open over the page and it isn't scrolled out
+/// of view; it stops otherwise (and starts over when it's back).
 fn hero_autoplay(this: &mut AppView, hero: Option<&Clip>, window: &mut Window, cx: &mut Context<AppView>) {
+    // The big clip sits 24 px below the top of the page; it's out of view
+    // once the page has scrolled past its bottom edge.
+    let in_view = -f32::from(this.scroll.handle.offset().y) < 24. + this.hero_h;
     let want = hero
-        .filter(|c| this.settings.clips.autoplay_big && !super::perf_mode() && !c.screenshot && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
+        .filter(|c| this.settings.clips.autoplay_big && !super::perf_mode() && !c.screenshot && in_view && window.is_window_active() && this.popout.is_none() && (this.rename.is_none() || this.clips_ui.rename_spot != RenameSpot::Big))
         .map(|c| c.path.clone());
     if this.hero_preview.as_ref().map(|h| &h.path) == want.as_ref() {
         return;
