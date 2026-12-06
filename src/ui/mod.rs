@@ -180,7 +180,9 @@ pub struct AppView {
     /// The big clip on the Clips page, playing muted while the window is focused.
     pub hero_preview: Option<clips::HoverPreview>,
     /// The clip whose under-20 MB copy for Discord is being made, and how far along.
-    pub discord_copy: Option<(PathBuf, Arc<AtomicU32>)>,
+    pub discord_copy: Option<discord_copy::CopyJob>,
+    /// The copy button asking whether to cancel the copy being made.
+    pub copy_ask: Option<PathBuf>,
     /// The clip whose copy menu (without Nitro, with Nitro, original) is open.
     pub copy_menu: Option<PathBuf>,
     /// A background check of the clips folder is running.
@@ -435,6 +437,7 @@ impl AppView {
             hero_preview: None,
             discord_copy: None,
             copy_menu: None,
+            copy_ask: None,
             medal_db_seen: None,
             editor: None,
             popout_player: None,

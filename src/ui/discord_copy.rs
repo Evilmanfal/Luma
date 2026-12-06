@@ -1,5 +1,5 @@
 //! The copy button (paste into Discord) opens a small menu of three ways to
-//! copy a clip: under 20 MB (Discord without Nitro), under 200 MB (Nitro,
+//! copy a clip: under 20 MB (Discord without Nitro), under 1 GB (Nitro,
 //! full resolution), or the original file. A clip over the size is first
 //! re-encoded at a lower bitrate.
 
@@ -20,7 +20,7 @@ const MIN_VIDEO_KBPS: u32 = 150;
 /// pass, so such clips go straight to 720p.
 const FLOOR_KBPS_1080: u32 = 1200;
 /// Nitro copies are good enough at this; more only makes the file bigger.
-const NITRO_MAX_KBPS: u32 = 50_000;
+const NITRO_MAX_KBPS: u32 = 80_000;
 /// Copies kept in the data folder (older ones are deleted).
 const KEEP_COPIES: usize = 8;
 
@@ -30,7 +30,7 @@ pub enum CopyKind {
     /// Under 20 MB, for Discord without Nitro: the clip's own size if it
     /// fits, else 720p (for 1080p and up), else "trim it".
     Free,
-    /// Under 200 MB, for Nitro: always the clip's own size, at up to 50 Mbps.
+    /// Under 1 GB, for Nitro: always the clip's own size, at up to 80 Mbps.
     Nitro,
     /// The clip's file as it is.
     Original,
@@ -41,7 +41,7 @@ impl CopyKind {
     pub fn limit(self) -> u64 {
         match self {
             CopyKind::Free => 20_000_000,
-            CopyKind::Nitro => 200_000_000,
+            CopyKind::Nitro => 1_000_000_000,
             CopyKind::Original => u64::MAX,
         }
     }
@@ -54,7 +54,7 @@ impl CopyKind {
     fn label(self) -> &'static str {
         match self {
             CopyKind::Free => "20 MB",
-            CopyKind::Nitro => "200 MB",
+            CopyKind::Nitro => "1 GB",
             CopyKind::Original => "",
         }
     }
@@ -84,8 +84,7 @@ fn heights(kind: CopyKind, seconds: f64, src_h: u32) -> Vec<u32> {
 
 /// Re-encodes `keep` of `input` into `out` until it's under the kind's
 /// limit. Returns its size and height.
-fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u32, kind: CopyKind, progress: &AtomicU32) -> anyhow::Result<(u64, u32)> {
-    let cancel = AtomicBool::new(false);
+fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u32, kind: CopyKind, progress: &AtomicU32, cancel: &AtomicBool) -> anyhow::Result<(u64, u32)> {
     for height in heights(kind, seconds, src_h) {
         let Some(mut kbps) = video_kbps(seconds, kind.aim()) else { break };
         if kind == CopyKind::Nitro {
@@ -94,7 +93,7 @@ fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u3
         for _ in 0..2 {
             progress.store(0, Ordering::Relaxed);
             let job = crate::media::ExportJob { input: input.to_path_buf(), output: out.to_path_buf(), keep: keep.clone(), volumes: Vec::new(), height, bitrate_kbps: kbps };
-            crate::media::export(&job, progress, &cancel)?;
+            crate::media::export(&job, progress, cancel)?;
             let size = std::fs::metadata(out)?.len();
             if size < kind.limit() {
                 let made = crate::media::info(out).map(|i| i.height).unwrap_or(0);
@@ -148,10 +147,34 @@ fn put_on_clipboard(this: &mut AppView, path: &Path, msg: String, cx: &mut Conte
     this.notify(if ok { msg } else { "Couldn't copy the file".to_string() }, ok, cx);
 }
 
+/// A copy being made.
+pub struct CopyJob {
+    pub path: PathBuf,
+    /// 0..=1000.
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    name: String,
+    kind: CopyKind,
+}
+
+impl CopyJob {
+    fn done(&self) -> f32 {
+        self.progress.load(Ordering::Relaxed) as f32 / 1000.
+    }
+}
+
 impl AppView {
     /// How far along the clip at `path`'s copy is (0..=1), while it's being made.
     pub fn discord_copy_progress(&self, path: &Path) -> Option<f32> {
-        self.discord_copy.as_ref().filter(|(p, _)| p == path).map(|(_, pr)| pr.load(Ordering::Relaxed) as f32 / 1000.)
+        self.discord_copy.as_ref().filter(|j| j.path == path).map(CopyJob::done)
+    }
+
+    /// Stops the copy being made (it ends with "Copy cancelled").
+    fn cancel_copy(&mut self) {
+        if let Some(j) = &self.discord_copy {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        self.copy_ask = None;
     }
 
     /// Puts the clip on the clipboard as a file, first made under the
@@ -159,7 +182,8 @@ impl AppView {
     pub fn copy_clip(&mut self, path: PathBuf, kind: CopyKind, cx: &mut Context<AppView>) {
         self.copy_menu = None;
         if self.discord_copy.is_some() {
-            self.notify("Still making the last copy. Try again when it's done", false, cx);
+            self.copy_ask = Some(path);
+            cx.notify();
             return;
         }
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
@@ -186,7 +210,8 @@ impl AppView {
             return;
         }
         let progress = Arc::new(AtomicU32::new(0));
-        self.discord_copy = Some((path.clone(), progress.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.discord_copy = Some(CopyJob { path: path.clone(), progress: progress.clone(), cancel: cancel.clone(), name: clip.display_title(), kind });
         self.notify(format!("Making it under {} for Discord…", kind.label()), true, cx);
         // Redraw the button's progress while it works.
         cx.spawn(async move |this, cx| loop {
@@ -209,13 +234,21 @@ impl AppView {
                     std::fs::create_dir_all(dir)?;
                 }
                 tidy();
-                let (size, height) = make(&path, &out, keep, seconds, src_h, kind, &progress)?;
+                let made = make(&path, &out, keep, seconds, src_h, kind, &progress, &cancel);
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&out);
+                    anyhow::bail!("cancelled");
+                }
+                let (size, height) = made?;
                 anyhow::Ok((out, size, height))
             },
             move |this, r, cx| {
                 this.discord_copy = None;
+                // "One is in progress, cancel it?" has nothing left to ask.
+                this.copy_ask = None;
                 match r {
                     Ok((out, size, height)) => put_on_clipboard(this, &out, done_msg(size, height), cx),
+                    Err(e) if e.to_string() == "cancelled" => this.notify("Copy cancelled", true, cx),
                     Err(e) => {
                         crate::paths::log(format!("discord copy: {e:#}"));
                         this.notify(format!("This clip is {e:#}"), false, cx);
@@ -250,17 +283,103 @@ pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, cx: &mut C
     let btn = btn.tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into()).on_click(cx.listener({
         let path = path.to_path_buf();
         move |this, _, _, cx| {
-            if screenshot {
+            if this.discord_copy.is_some() {
+                // One is being made: ask whether to cancel it.
+                this.copy_menu = None;
+                this.copy_ask = if this.copy_ask.as_ref() == Some(&path) { None } else { Some(path.clone()) };
+                cx.notify();
+            } else if screenshot {
                 this.copy_clip(path.clone(), CopyKind::Original, cx);
-            } else if this.discord_copy.is_none() {
+            } else {
                 this.copy_menu = if this.copy_menu.as_ref() == Some(&path) { None } else { Some(path.clone()) };
                 this.more_open = false;
                 cx.notify();
             }
         }
     }));
-    let menu = (open && making.is_none()).then(|| copy_menu(this, path, cx));
+    let menu = if this.copy_ask.as_deref() == Some(path) && this.discord_copy.is_some() {
+        Some(cancel_ask(this, path, cx))
+    } else {
+        (open && making.is_none()).then(|| copy_menu(this, path, cx))
+    };
     div().relative().flex_none().child(btn).children(menu).into_any_element()
+}
+
+/// Over a copy button clicked while a copy is being made: says which, and
+/// asks whether to cancel it. Closes by itself when the copy ends.
+fn cancel_ask(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyElement {
+    let Some(job) = this.discord_copy.as_ref() else { return div().into_any_element() };
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(36.))
+            .rounded(px(8.))
+            .text_size(px(14.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .when(primary, |d| d.bg(rgb(RED)).text_color(rgb(TEXT)).hover(|s| s.opacity(0.9)))
+            .when(!primary, |d| d.bg(rgba(0xf4f1ec24)).hover(|s| s.bg(rgba(0xf4f1ec3a))))
+            .child(label)
+    };
+    let panel = div()
+        .id("copy-ask")
+        .w(px(290.))
+        .p(px(14.))
+        .rounded(px(12.))
+        .bg(rgb(PANEL_2))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child("A copy is in progress"))
+        .child(div().text_size(px(13.)).text_color(rgb(SOFT)).child(format!("\u{201c}{}\u{201d}, under {}: {:.0}% done. Cancel it?", job.name, job.kind.label(), job.done() * 100.)))
+        .child(
+            div()
+                .mt(px(6.))
+                .flex()
+                .gap(px(8.))
+                .child(button("copy-ask-no", "No", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.copy_ask = None;
+                    cx.notify();
+                })))
+                .child(button("copy-ask-yes", "Yes, cancel", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_copy();
+                    cx.notify();
+                }))),
+        )
+        .occlude()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.copy_ask = None;
+            cx.notify();
+        }));
+    float_over_button(this, panel, &format!("copy-ask-{}", path.display()))
+}
+
+/// `panel` above the copy button (its bottom-right at the button's
+/// top-right), drawn over everything, rising in as it opens.
+fn float_over_button(this: &AppView, panel: Stateful<Div>, key: &str) -> AnyElement {
+    let panel: AnyElement = if this.settings.app.animate() {
+        panel
+            .with_animation(SharedString::from(key.to_string()), Animation::new(std::time::Duration::from_millis(160)), |d, t| {
+                let e = 1. - (1. - t).powi(3);
+                d.opacity(e).mb(px(8. + 6. * (1. - e)))
+            })
+            .into_any_element()
+    } else {
+        panel.mb(px(8.)).into_any_element()
+    };
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .child(deferred(anchored().anchor(gpui::Corner::BottomRight).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1))
+        .into_any_element()
 }
 
 /// The menu over the copy button: its bottom-right corner at the button's
@@ -303,30 +422,14 @@ fn copy_menu(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyEleme
         .flex_col()
         .child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(12.)).text_color(rgb(SOFT)).child("Copy for Discord"))
         .child(item("copy-free", "copy", "Without Nitro", "Under 20 MB, smaller if it has to be".into(), CopyKind::Free))
-        .child(item("copy-nitro", "sparkle", "With Nitro", "Under 200 MB, full resolution".into(), CopyKind::Nitro))
+        .child(item("copy-nitro", "sparkle", "With Nitro", "Under 1 GB, full resolution".into(), CopyKind::Nitro))
         .child(item("copy-original", "film", "Original", format!("The file as it is, {}", mb(size)), CopyKind::Original))
         .occlude()
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.copy_menu = None;
             cx.notify();
         }));
-    let key = SharedString::from(format!("copy-menu-{}", path.display()));
-    let panel: AnyElement = if this.settings.app.animate() {
-        panel
-            .with_animation(key, Animation::new(std::time::Duration::from_millis(160)), |d, t| {
-                let e = 1. - (1. - t).powi(3);
-                d.opacity(e).mb(px(8. + 6. * (1. - e)))
-            })
-            .into_any_element()
-    } else {
-        panel.mb(px(8.)).into_any_element()
-    };
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .child(deferred(anchored().anchor(gpui::Corner::BottomRight).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1))
-        .into_any_element()
+    float_over_button(this, panel, &format!("copy-menu-{}", path.display()))
 }
 
 /// `luma.exe --discord-copy-test <clip> [nitro]`: makes the copy of a clip
@@ -341,7 +444,7 @@ pub fn self_test(input: &Path, nitro: bool) {
     let progress = AtomicU32::new(0);
     let t = std::time::Instant::now();
     println!("source {}x{} {:.1} fps {:.1}s {} bytes ({kind:?})", src.width, src.height, src.fps, src.duration, std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
-    match make(input, &out, vec![(0.0, src.duration)], src.duration, src.height, kind, &progress).and_then(|(size, _)| Ok((size, crate::media::info(&out)?))) {
+    match make(input, &out, vec![(0.0, src.duration)], src.duration, src.height, kind, &progress, &AtomicBool::new(false)).and_then(|(size, _)| Ok((size, crate::media::info(&out)?))) {
         Ok((size, made)) => println!("copy   {}x{} {:.1} fps {:.1}s {} bytes in {:.1}s", made.width, made.height, made.fps, made.duration, size, t.elapsed().as_secs_f64()),
         Err(e) => println!("failed after {:.1}s: {e:#}", t.elapsed().as_secs_f64()),
     }
