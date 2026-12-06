@@ -845,6 +845,7 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
 // mouse is let go, on a valid hex code, and when the picker closes).
 
 /// The colour picker open under one role of the custom theme.
+#[derive(Clone)]
 pub struct ColorPick {
     role: usize,
     /// Hue, saturation and brightness, 0 to 1.
@@ -937,6 +938,7 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             this.save_settings(cx);
         }))));
     }
+    note_pick_closed(this);
     let colors = this.settings.app.custom_theme;
     // One row that folds the editor away: a strip of the 15 colours, and a
     // chevron. Click it to show or hide the colours.
@@ -1008,6 +1010,21 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             .child(div().w(px(64.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("#{c:06X}")))
             .on_click(cx.listener(move |this, _, window, cx| toggle_pick(this, k, window, cx)));
         block = block.child(setting_row(*label, hint).child(swatch));
+        // Just closed: drawn once more, shrinking shut and fading out.
+        let closing = PICK_CLOSING.with(|c| c.borrow().clone()).filter(|c| ANIMATE.get() && c.0.role == k && c.2.elapsed() < Duration::from_millis(PICK_OPEN_MS + 60));
+        if let (false, Some((ghost, n, _))) = (open, closing) {
+            let live = std::mem::replace(&mut this.color_pick, Some(ghost));
+            let panel = picker(this, cx);
+            this.color_pick = live;
+            block = block.child(
+                panel
+                    .overflow_hidden()
+                    .with_animation(SharedString::from(format!("pick-close-{n}")), anim(PICK_OPEN_MS), |d, t| {
+                        let p = 1. - ease_out(t);
+                        d.max_h(px(PICK_MAX_H * p)).opacity(p)
+                    }),
+            );
+        }
         if open {
             let panel = picker(this, cx);
             // Just opened: it grows open under its colour and fades in.
@@ -1041,11 +1058,33 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
 
 /// How long a colour's picker takes to open, and a height taller than it.
 const PICK_OPEN_MS: u64 = 220;
-const PICK_MAX_H: f32 = 360.;
+/// The open picker's height: the square, the gap, the hue bar, the padding
+/// and border (so the slide moves all the way, not idling past its end).
+const PICK_MAX_H: f32 = PICK_H + 12. + 14. + 32. + 2.;
 
 thread_local! {
     /// The colour picker last opened: its colour, open number, when.
     static PICK_OPENED: Cell<Option<(usize, u32, Instant)>> = const { Cell::new(None) };
+    /// The picker drawn last frame, to notice when it closes.
+    static PICK_SHOWN: RefCell<Option<ColorPick>> = const { RefCell::new(None) };
+    /// A picker that just closed: as it was, close number, when.
+    static PICK_CLOSING: RefCell<Option<(ColorPick, u32, Instant)>> = const { RefCell::new(None) };
+}
+
+/// Notices a picker closing since the last frame (however it closed: its
+/// colour clicked again, Done, Enter, another colour, Start from), so it's
+/// drawn shrinking shut.
+fn note_pick_closed(this: &AppView) {
+    let now = this.color_pick.clone();
+    let before = PICK_SHOWN.with(|p| p.replace(now.clone()));
+    if let Some(before) = before {
+        if now.as_ref().map(|p| p.role) != Some(before.role) {
+            PICK_CLOSING.with(|c| {
+                let n = c.borrow().as_ref().map(|c| c.1 + 1).unwrap_or(0);
+                *c.borrow_mut() = Some((before, n, Instant::now()));
+            });
+        }
+    }
 }
 
 /// How long the custom theme's colours take to fold open or shut, and a
