@@ -932,13 +932,36 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             }
             this.settings.app.theme = super::theme::CUSTOM_KEY.to_string();
             this.color_pick = None;
+            // Just made: open, ready to change.
+            this.custom_theme_open = true;
             this.save_settings(cx);
         }))));
     }
     let colors = this.settings.app.custom_theme;
+    // One row that folds the editor away: a strip of the 15 colours, and a
+    // chevron. Click it to show or hide the colours.
+    let open_all = this.custom_theme_open;
+    let mut strip = div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(rgba(0xf4f1ec26));
+    for c in colors {
+        strip = strip.child(div().w(px(10.)).h(px(18.)).bg(raw(c)));
+    }
+    let fold = setting_row("Colours", if open_all { "Pick any colour to change it; the whole app follows as you go" } else { "Your theme's 15 colours: click to change them" })
+        .id("custom-fold")
+        .cursor_pointer()
+        .child(div().flex().items_center().gap(px(10.)).child(strip).child(super::icons::icon(if open_all { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED))))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.custom_theme_open = !this.custom_theme_open;
+            if !this.custom_theme_open && this.color_pick.take().is_some() {
+                this.save_settings(cx);
+            }
+            cx.notify();
+        }));
+    if !open_all {
+        return div().child(fold);
+    }
     let mut opts: Vec<(String, String)> = vec![("Pick a theme".to_string(), String::new())];
     opts.extend(super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
-    let mut block = div().flex().flex_col().child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
+    let mut block = div().flex().flex_col().child(fold).child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
         if let Some(th) = super::theme::THEMES.iter().find(|th| th.key == key) {
             t.settings.app.custom_theme = th.colors();
             t.color_pick = None;

@@ -129,6 +129,8 @@ pub struct AppView {
     pub custom_edit: Option<(String, Entity<TextInput>)>,
     /// The colour being picked for the custom theme (Settings → App → Look).
     pub color_pick: Option<settings_page::ColorPick>,
+    /// The custom theme's colours are shown to edit (else folded into one row).
+    pub custom_theme_open: bool,
     /// Audio settings volume sliders (0 = game & system, 1 = mic): which is
     /// being dragged, and where each is on screen.
     pub vol_drag: Option<usize>,
@@ -388,6 +390,7 @@ impl AppView {
             rename: None,
             custom_edit: None,
             color_pick: None,
+            custom_theme_open: false,
             vol_drag: None,
             vol_bounds: Default::default(),
             scroll: Default::default(),
