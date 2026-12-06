@@ -1016,9 +1016,12 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             let live = std::mem::replace(&mut this.color_pick, Some(ghost));
             let panel = picker(this, cx);
             this.color_pick = live;
+            // A plain wrapper is what shrinks: the panel's own padding and
+            // margins couldn't shrink below themselves, which left a gap.
             block = block.child(
-                panel
+                div()
                     .overflow_hidden()
+                    .child(panel)
                     .with_animation(SharedString::from(format!("pick-close-{n}")), anim(PICK_OPEN_MS), |d, t| {
                         let p = 1. - ease_out(t);
                         d.max_h(px(PICK_MAX_H * p)).opacity(p)
@@ -1030,8 +1033,9 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             // Just opened: it grows open under its colour and fades in.
             let opened = PICK_OPENED.with(|p| p.get()).filter(|p| ANIMATE.get() && p.0 == k && p.2.elapsed() < Duration::from_millis(PICK_OPEN_MS + 60));
             block = block.child(match opened {
-                Some((_, n, _)) => panel
+                Some((_, n, _)) => div()
                     .overflow_hidden()
+                    .child(panel)
                     .with_animation(SharedString::from(format!("pick-open-{n}")), anim(PICK_OPEN_MS), |d, t| {
                         let e = ease_out(t);
                         d.max_h(px(PICK_MAX_H * e)).opacity(e)
@@ -1058,9 +1062,9 @@ fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
 
 /// How long a colour's picker takes to open, and a height taller than it.
 const PICK_OPEN_MS: u64 = 220;
-/// The open picker's height: the square, the gap, the hue bar, the padding
-/// and border (so the slide moves all the way, not idling past its end).
-const PICK_MAX_H: f32 = PICK_H + 12. + 14. + 32. + 2.;
+/// The open picker's height: the square, the gap, the hue bar, the padding,
+/// border and margins (so the slide moves all the way, not idling past its end).
+const PICK_MAX_H: f32 = PICK_H + 12. + 14. + 32. + 2. + 14.;
 
 thread_local! {
     /// The colour picker last opened: its colour, open number, when.
