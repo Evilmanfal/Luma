@@ -276,11 +276,7 @@ impl Editor {
             std::thread::spawn(move || audio_feed(path, feed_rx, track, stop));
         }
         let tracks = info.audio_tracks.max(1) as usize;
-        let all_audio = track_names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
-        let volumes: Vec<f32> = (0..tracks).map(|k| match all_audio {
-            Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
-            _ => 1.0,
-        }).collect();
+        let volumes = media::default_volumes(&track_names, tracks);
         let uid = NEXT_EDITOR_UID.fetch_add(1, Ordering::Relaxed);
         Editor::start_ticker(uid, cx);
         let end = info.duration.max(0.1);

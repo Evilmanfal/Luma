@@ -130,6 +130,9 @@ fn copy_path(clip: &crate::library::Clip, keep: &[(f64, f64)], kind: CopyKind) -
     clip.path.hash(&mut h);
     clip.size_bytes.hash(&mut h);
     kind.hash(&mut h);
+    // Raised when copies come out differently, so older ones aren't reused
+    // (2: only "All Audio" of Medal's tracks; 1 had every sound twice).
+    2u32.hash(&mut h);
     std::fs::metadata(&clip.path).and_then(|m| m.modified()).ok().hash(&mut h);
     for (a, b) in keep {
         a.to_bits().hash(&mut h);

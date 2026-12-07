@@ -133,6 +133,20 @@ pub fn audio_track_names(path: &Path) -> Vec<String> {
     names
 }
 
+/// Each track's volume when nothing else is chosen: a clip with an "All
+/// Audio" track (Medal's, beside the mic, game and voice-chat tracks it
+/// already contains) plays just that one, so nothing is heard twice; any
+/// other clip plays all its tracks (Luma's game and mic tracks).
+pub fn default_volumes(names: &[String], tracks: usize) -> Vec<f32> {
+    let all = names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
+    (0..tracks)
+        .map(|k| match all {
+            Some(a) if tracks > 1 => if k == a { 1.0 } else { 0.0 },
+            _ => 1.0,
+        })
+        .collect()
+}
+
 /// Streams a clip's audio from a web address as 48 kHz stereo float, starting
 /// at `from` seconds: `out(time, samples)` gets each piece as it arrives and
 /// returns false to stop. Plays "All Audio" when the clip has several tracks
@@ -694,6 +708,8 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         }
     };
     let streams = audio_streams(&r);
+    // No volumes given (copies, trims for upload): the editor's defaults.
+    let volumes = if job.volumes.is_empty() { default_volumes(&audio_track_names(&job.input), streams.len()) } else { job.volumes.clone() };
     unsafe {
         for &s in &streams {
             r.SetStreamSelection(s, true)?;
@@ -851,7 +867,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                             .min(part_frames);
                         let upto = audio_written + ready.saturating_sub(audio_written) / AUDIO_CHUNK * AUDIO_CHUNK;
                         if upto > audio_written {
-                            write_mixed(&writer, as_, &mix, &audio_start, s0, &job.volumes, audio_written, upto, out_t)?;
+                            write_mixed(&writer, as_, &mix, &audio_start, s0, &volumes, audio_written, upto, out_t)?;
                             audio_written = upto;
                         }
                     }
@@ -876,7 +892,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                 }
             }
             if let Some(as_) = as_ {
-                write_mixed(&writer, as_, &mix, &audio_start, s0, &job.volumes, audio_written, part_frames, out_t)?;
+                write_mixed(&writer, as_, &mix, &audio_start, s0, &volumes, audio_written, part_frames, out_t)?;
             }
             out_t += video_frames.max((part_len * fps as f64) as i64) * frame_dur;
         }
@@ -1050,4 +1066,21 @@ fn _assert_send() {
     fn is_send<T: Send>() {}
     is_send::<ExportJob>();
     let _ = IMFSample::IID;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_volumes;
+
+    #[test]
+    fn default_track_volumes() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Medal: "All Audio" already holds the others, so only it plays.
+        assert_eq!(default_volumes(&names(&["Discord", "VALORANT", "Microphone", "All Audio"]), 4), vec![0.0, 0.0, 0.0, 1.0]);
+        // Luma: game and mic are separate, both play.
+        assert_eq!(default_volumes(&names(&["Game", "Mic"]), 2), vec![1.0, 1.0]);
+        // One track, or names unknown: everything plays.
+        assert_eq!(default_volumes(&names(&["All Audio"]), 1), vec![1.0]);
+        assert_eq!(default_volumes(&[], 3), vec![1.0, 1.0, 1.0]);
+    }
 }
