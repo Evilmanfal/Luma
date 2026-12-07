@@ -84,12 +84,23 @@ fn heights(kind: CopyKind, seconds: f64, src_h: u32) -> Vec<u32> {
 
 /// Re-encodes `keep` of `input` into `out` until it's under the kind's
 /// limit. Returns its size and height.
+/// The clip's own video bitrate (kbps), from its file size and length.
+fn source_kbps(bytes: u64, seconds: f64) -> u32 {
+    ((bytes as f64 * 8.0 / 1000.0 / seconds.max(0.5)) - AUDIO_KBPS).max(MIN_VIDEO_KBPS as f64) as u32
+}
+
 fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u32, kind: CopyKind, progress: &AtomicU32, cancel: &AtomicBool) -> anyhow::Result<(u64, u32)> {
+    // Above the clip's own bitrate a copy only gets bigger and slower: the
+    // detail isn't there to keep (a 23 Mbps clip came out 75% bigger at 80).
+    let src_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let src_seconds = crate::media::info(input).map(|i| i.duration).unwrap_or(seconds);
+    let ceiling = (source_kbps(src_bytes, src_seconds) as f64 * 1.25) as u32;
     for height in heights(kind, seconds, src_h) {
         let Some(mut kbps) = video_kbps(seconds, kind.aim()) else { break };
         if kind == CopyKind::Nitro {
             kbps = kbps.min(NITRO_MAX_KBPS);
         }
+        kbps = kbps.min(ceiling.max(MIN_VIDEO_KBPS));
         for _ in 0..2 {
             progress.store(0, Ordering::Relaxed);
             let job = crate::media::ExportJob { input: input.to_path_buf(), output: out.to_path_buf(), keep: keep.clone(), volumes: Vec::new(), height, bitrate_kbps: kbps };

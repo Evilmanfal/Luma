@@ -657,29 +657,44 @@ pub struct ExportJob {
     pub bitrate_kbps: u32,
 }
 
+/// Sets `r` to hand out the video as NV12 frames of exactly `w`x`h`.
+unsafe fn export_reader(r: IMFSourceReader, w: u32, h: u32, fps: u32) -> Result<IMFSourceReader> {
+    r.SetStreamSelection(ANY_STREAM, false)?;
+    r.SetStreamSelection(FIRST_VIDEO, true)?;
+    let vt = mf::media_type()?;
+    vt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    vt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+    // Always ask for the exact size, even when it's the clip's own: then
+    // the frames come out plain and tightly packed. Left to itself, the
+    // decoder hands over Medal's clips with its padding, which the encoder
+    // refuses ("The parameter is incorrect").
+    vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+    vt.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+    vt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    r.SetCurrentMediaType(FIRST_VIDEO, None, &vt).context("decode video as NV12")?;
+    Ok(r)
+}
+
 /// Re-encodes the kept parts into a new MP4. `progress` goes 0..=1000.
 pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
     mf::init_thread();
     let src = info(&job.input)?;
-    let r = reader(&job.input, false)?;
-    let streams = audio_streams(&r);
     let (w, h) = crate::capture::d3d::output_size((src.width, src.height), job.height, "original");
     let fps = if src.fps > 1.0 { src.fps.round() as u32 } else { 60 };
     let frame_dur = SEC / fps as i64;
+    // Decoded (and resized) on the graphics card when it can: on the CPU,
+    // resizing 1080p to 720p made decoding 6x slower than encoding.
+    // LUMA_EXPORT_CPU: the CPU path, for comparing.
+    let gpu = if std::env::var_os("LUMA_EXPORT_CPU").is_some() { Err(anyhow!("turned off")) } else { unsafe { gpu_reader(&job.input) } };
+    let (r, _gpu) = match unsafe { gpu.and_then(|(r, gpu, mgr)| export_reader(r, w, h, fps).map(|r| (r, Some((gpu, mgr))))) } {
+        Ok(v) => v,
+        Err(e) => {
+            crate::paths::log(format!("export: GPU decoding unavailable, using the CPU: {e:#}"));
+            (unsafe { export_reader(reader(&job.input, false)?, w, h, fps)? }, None)
+        }
+    };
+    let streams = audio_streams(&r);
     unsafe {
-        r.SetStreamSelection(ANY_STREAM, false)?;
-        r.SetStreamSelection(FIRST_VIDEO, true)?;
-        let vt = mf::media_type()?;
-        vt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        vt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        // Always ask for the exact size, even when it's the clip's own: then
-        // the frames come out plain and tightly packed. Left to itself, the
-        // decoder hands over Medal's clips with its padding, which the encoder
-        // refuses ("The parameter is incorrect").
-        vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-        vt.SetUINT64(&MF_MT_FRAME_RATE, pack(if src.fps > 1.0 { src.fps.round() as u32 } else { 60 }, 1))?;
-        vt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        r.SetCurrentMediaType(FIRST_VIDEO, None, &vt).context("decode video as NV12")?;
         for &s in &streams {
             r.SetStreamSelection(s, true)?;
             r.SetCurrentMediaType(s, None, &pcm_type()?).context("decode audio as PCM")?;
@@ -696,6 +711,11 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         // Audio for each part is mixed and written after its video, so the
         // writer must not hold video back waiting for it (it blocks for good).
         a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        // Frames decoded on the graphics card go to its encoder as they are:
+        // reading each one back into memory took 7 ms a frame.
+        if let Some((_, mgr)) = &_gpu {
+            a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, mgr)?;
+        }
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create writer")?;
 
         let out_v = mf::media_type()?;
@@ -746,6 +766,8 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         let total: f64 = job.keep.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>().max(0.001);
         let mut out_t: i64 = 0; // where the current part starts in the output
         let mut done = 0.0;
+        // Seconds spent reading (decoding), copying frames, and encoding.
+        let mut perf = (0f64, 0f64, 0f64);
         for &(start, end) in &job.keep {
             let end = end.min(src.duration);
             if end <= start + 0.01 {
@@ -781,7 +803,10 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample = None;
-                if let Err(e) = r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample)) {
+                let t_read = std::time::Instant::now();
+                let read = r.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample));
+                perf.0 += t_read.elapsed().as_secs_f64();
+                if let Err(e) = read {
                     // Medal clips can report an error at their very end instead of
                     // "end of stream" (see read_audio): treat it as the end.
                     if video_frames > 0 {
@@ -807,7 +832,10 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     let t = out_t + video_frames * frame_dur;
                     sample.SetSampleTime(t)?;
                     sample.SetSampleDuration(frame_dur)?;
-                    let sample = packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")?;
+                    let t_copy = std::time::Instant::now();
+                    let sample = if _gpu.is_some() { sample } else { packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")? };
+                    perf.1 += t_copy.elapsed().as_secs_f64();
+                    let t_write = std::time::Instant::now();
                     writer.WriteSample(vs, &sample).context("write video")?;
                     if let Some(as_) = as_ {
                         let ready = streams
@@ -828,6 +856,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                         }
                     }
                     gate.wait(&writer, vs, cancel);
+                    perf.2 += t_write.elapsed().as_secs_f64();
                     video_frames += 1;
                     done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
                     progress.store(((done / total) * 1000.0).min(999.0) as u32, Ordering::Relaxed);
@@ -851,7 +880,11 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
             }
             out_t += video_frames.max((part_len * fps as f64) as i64) * frame_dur;
         }
+        let t_fin = std::time::Instant::now();
         writer.Finalize().context("finish file")?;
+        if std::env::var_os("LUMA_PERF").is_some() {
+            crate::paths::log(format!("perf export: read/decode {:.1}s, copy {:.1}s, encode/write {:.1}s, finish {:.1}s", perf.0, perf.1, perf.2, t_fin.elapsed().as_secs_f64()));
+        }
         std::fs::rename(&tmp, &job.output)?;
     }
     progress.store(1000, Ordering::Relaxed);
@@ -950,23 +983,39 @@ impl EncoderGate {
 /// encoder refuses both with "The parameter is incorrect".
 unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64) -> Result<IMFSample> {
     let size = (w * h * 3 / 2) as usize;
-    let mut data = vec![0u8; size];
+    // Straight into the sample the encoder gets: one copy per frame.
+    let out = MFCreateMemoryBuffer(size as u32)?;
+    let mut dst = std::ptr::null_mut();
+    out.Lock(&mut dst, None, None)?;
+    let dst = std::slice::from_raw_parts_mut(dst, size);
     let buf = sample.GetBufferByIndex(0)?;
     let mut copied = false;
     if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-        // The buffer knows its own plane layout: let it pack the frame.
+        // The buffer knows its own plane layout (and reads GPU frames back).
         if b2.GetContiguousLength().map(|n| n as usize == size).unwrap_or(false) {
-            copied = b2.ContiguousCopyTo(&mut data).is_ok();
+            copied = b2.ContiguousCopyTo(dst).is_ok();
         }
     }
-    if !copied {
-        let bytes = mf::sample_bytes(sample)?;
-        if bytes.len() < size {
-            return Err(anyhow!("frame is {} bytes, expected {size}", bytes.len()));
+    let r = if copied {
+        Ok(())
+    } else {
+        match mf::sample_bytes(sample) {
+            Ok(bytes) if bytes.len() >= size => {
+                dst.copy_from_slice(&bytes[..size]);
+                Ok(())
+            }
+            Ok(bytes) => Err(anyhow!("frame is {} bytes, expected {size}", bytes.len())),
+            Err(e) => Err(e),
         }
-        data.copy_from_slice(&bytes[..size]);
-    }
-    mf::sample_from_bytes(&data, time, dur)
+    };
+    out.Unlock()?;
+    r?;
+    out.SetCurrentLength(size as u32)?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&out)?;
+    s.SetSampleTime(time)?;
+    s.SetSampleDuration(dur)?;
+    Ok(s)
 }
 
 /// A background export the UI can watch.
