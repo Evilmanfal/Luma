@@ -4,6 +4,7 @@
 
 pub mod app_icon;
 mod clips;
+mod coin;
 mod editor;
 mod images;
 pub mod icons;
@@ -2216,21 +2217,24 @@ impl AppView {
             // occludes too: otherwise the root view takes the click for keyboard focus,
             // and Windows never gets it to start the drag.
             .child(div().absolute().top(px(4.)).left_0().right_0().bottom_0().occlude().window_control_area(WindowControlArea::Drag))
+            // The logo, or on the Medal page back and forward in its place.
+            // Both get the same width, so the tabs after them never shift.
             .child(if self.page == Page::Medal && self.medal.signed_in() {
-                // On the Medal page the logo makes way for back and forward.
                 let arrow = |id: &'static str, name: &'static str, on: bool| {
                     div()
                         .id(id)
                         .occlude()
-                        .size(px(32.))
+                        .size(px(36.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.))
+                        .rounded(px(99.))
                         .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgb(PANEL_2))))
                         .child(icons::icon(name, 18., rgb(if on { TEXT } else { BORDER_2 })))
                 };
                 div()
+                    .w(px(LOGO_W))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2239,10 +2243,13 @@ impl AppView {
                     .into_any_element()
             } else {
                 div()
+                    .w(px(LOGO_W))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(19.))
+                    .whitespace_nowrap()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
                         // Your own icon (Settings → App → Look) comes first.
@@ -2741,6 +2748,10 @@ pub type Shared<T> = Arc<Mutex<T>>;
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
 /// with an accent edge and the letters in it (or your own picture, see
 /// `local_kit_badge`).
+/// The top bar's first slot: the logo (icon and "Luma"), or the Medal
+/// page's back and forward arrows.
+const LOGO_W: f32 = 88.;
+
 fn kit_badge(scale: f32) -> gpui::Div {
     if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {
         return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full());

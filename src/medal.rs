@@ -278,6 +278,15 @@ impl Client {
         Ok(list(&v).iter().map(Content::from).collect())
     }
 
+    /// Clips other people posted with you tagged in them, newest first
+    /// (what medal.tv's Tagged tab shows). `include` asks for the poster
+    /// and the tag list with each clip.
+    pub fn tagged_clips(&self, limit: u32, offset: u32) -> Result<Vec<Content>> {
+        let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
+        let v = self.get(&format!("content?taggedUserIds={id}&limit={limit}&offset={offset}&include=content_poster%2Ccontent_category%2Ccontent_user_tags&sortDirection=DESC"))?;
+        Ok(list(&v).iter().map(Content::from).collect())
+    }
+
     pub fn my_id(&self) -> Option<String> {
         self.session.as_ref().map(|s| s.user_id.clone())
     }

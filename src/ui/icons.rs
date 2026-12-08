@@ -48,6 +48,13 @@ fn source(name: &str) -> Option<String> {
         "handshake" => stroke(r#"<path d="M3 11l4-4 5 3 5-3 4 4M7 7v6l5 4 5-4V7"/>"#),
         "trophy" => stroke(r#"<path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4a3 3 0 0 0 3 4M17 6h3a3 3 0 0 1-3 4M12 14v4M8 20h8"/>"#),
         "flag" => stroke(r#"<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>"#),
+        // The Medal dashboard's tiles.
+        "tag" => stroke(r#"<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8zM7 7h.01"/>"#),
+        "globe" => stroke(r#"<path d="M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20zM2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/>"#),
+        "link-2" => stroke(r#"<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>"#),
+        "film-strip" => stroke(r#"<path d="M4 4h16v16H4zM8 4v16M16 4v16M4 9h4M4 15h4M16 9h4M16 15h4"/>"#),
+        "users" => stroke(r#"<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8a4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>"#),
+        "bell-2" => stroke(r#"<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/>"#),
         "bell" => stroke(r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/>"#),
         "check-circle" => stroke(r#"<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>"#),
         "sidebar" => stroke(r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#),

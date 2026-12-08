@@ -22,6 +22,8 @@ pub enum Tab {
     Notifications,
     /// The feed: your clips and those of people you follow, newest first.
     Home,
+    /// Clips you're tagged in.
+    Tagged,
 }
 
 /// What the Medal page shows. The page keeps a history of these for the
@@ -30,6 +32,8 @@ pub enum Tab {
 pub enum View {
     /// Your profile card and a tile for each of the views below.
     Dashboard,
+    /// Clips other people posted with you tagged in them.
+    Tagged,
     /// Your clips anyone can find.
     Public,
     /// Your clips only people with the link can see (unlisted).
@@ -113,6 +117,12 @@ pub struct MedalState {
     /// The game picked on a clip view; `None` = every game.
     game: Option<String>,
     spin: Spin,
+    /// The coin's face pictures, and what they were made from (picture,
+    /// whether it was downloaded yet, clip count).
+    coin_faces: Option<Arc<super::coin::Faces>>,
+    coin_key: String,
+    /// The coin as last drawn: (angle, size in pixels, picture).
+    coin_img: Option<(f32, u32, Arc<gpui::RenderImage>)>,
     user_input: Entity<TextInput>,
     pass_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
@@ -133,6 +143,7 @@ pub struct MedalState {
     error: Option<String>,
     feed: Load<Vec<Content>>,
     mine: Load<Vec<Content>>,
+    tagged: Load<Vec<Content>>,
     friends: Load<Vec<User>>,
     notes: Load<Vec<Notification>>,
     /// The notifications dropdown is open.
@@ -190,6 +201,9 @@ impl MedalState {
             at: 0,
             game: None,
             spin: Spin::default(),
+            coin_faces: None,
+            coin_key: String::new(),
+            coin_img: None,
             user_input,
             pass_input,
             code_input,
@@ -205,6 +219,7 @@ impl MedalState {
             error: None,
             feed: Load::Idle,
             mine: Load::Idle,
+            tagged: Load::Idle,
             friends: Load::Idle,
             notes: Load::Idle,
             notes_open: false,
@@ -321,7 +336,8 @@ impl MedalState {
     /// last minute.
     fn load_view(&mut self, cx: &mut Context<AppView>) {
         let tabs: &[Tab] = match self.view() {
-            View::Dashboard => &[Tab::Mine, Tab::Friends, Tab::Notifications],
+            View::Dashboard => &[Tab::Mine, Tab::Tagged, Tab::Friends, Tab::Notifications],
+            View::Tagged => &[Tab::Tagged],
             View::Public | View::LinkOnly => &[Tab::Mine],
             View::Feed => &[Tab::Home],
             View::Friends => &[Tab::Friends],
@@ -425,6 +441,12 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 m.mine = Load::Loading;
             }
             spawn_job(cx, move || crate::medal::Client::snapshot(&client).my_clips(MINE_LIMIT, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+        }
+        Tab::Tagged => {
+            if !matches!(m.tagged, Load::Ready(_)) {
+                m.tagged = Load::Loading;
+            }
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).tagged_clips(MINE_LIMIT, 0), move |this, r, _| this.medal.tagged = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
         Tab::Friends => {
             if !matches!(m.friends, Load::Ready(_)) {
@@ -640,8 +662,7 @@ pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
     // above the scrolling page.)
     let body: AnyElement = match view {
         View::Dashboard => dashboard(this, window, cx),
-        View::Public => clip_view(this, 0, cx),
-        View::LinkOnly => clip_view(this, 1, cx),
+        View::Tagged | View::Public | View::LinkOnly => clip_view(this, cx),
         View::Feed => feed_view(this, window, cx),
         View::Friends => friends(this, cx),
         View::Notifications => notes_page(this, cx),
@@ -657,37 +678,59 @@ pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
         .into_any_element()
 }
 
-/// The Medal page's home: your profile card, then a tile for each view.
+/// The Medal page's home: your profile card with the coin, and a tile for
+/// each view.
 fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     let streamer = this.settings.app.streamer_mode;
     let profile: AnyElement = match this.medal.user.clone() {
         None => muted("Loading your profile…").into_any_element(),
         Some(u) => {
             let name = if streamer { "Your profile".to_string() } else if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
-            let stat = |n: i64, label: &'static str| div().flex().items_baseline().gap(px(5.)).child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child(count(n))).child(muted(label));
+            let stat = |n: i64, label: &'static str| div().flex().items_baseline().gap(px(5.)).child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child(count(n))).child(label);
             let handle = u.name.clone();
             div()
+                .w(px(340.))
+                .flex_none()
+                .px(px(24.))
+                .py(px(28.))
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(px(24.))
-                .p(px(24.))
-                .rounded(px(16.))
+                .gap(px(14.))
+                .rounded(px(18.))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(BORDER))
-                .child(coin(this, &u, 128., window, cx))
+                .child(coin(this, &u, 168., window, cx))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .child(div().text_size(px(28.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(name))
-                        .when(!streamer, |d| d.child(muted(format!("@{}", u.name))))
-                        .child(div().mt(px(8.)).flex().gap(px(20.)).child(stat(u.followers, "followers")).child(stat(u.following, "following"))),
+                        .items_center()
+                        .child(div().max_w_full().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(name))
+                        .when(!streamer, |d| d.child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(format!("@{}", u.name)))),
                 )
-                .child(button("dash-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))))
+                .child(div().flex().gap(px(24.)).text_size(px(13.)).text_color(rgb(MUTED)).child(stat(u.followers, "followers")).child(stat(u.following, "following")))
+                .child(
+                    div()
+                        .id("dash-web")
+                        .mt(px(4.))
+                        .h(px(40.))
+                        .px(px(18.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(99.))
+                        .bg(rgb(PANEL_2))
+                        .border_1()
+                        .border_color(rgb(BORDER_2))
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BORDER_2)))
+                        .child("Open on medal.tv")
+                        .on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))),
+                )
                 .into_any_element()
         }
     };
@@ -708,50 +751,98 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         Load::Ready(v) => Some(v.len().to_string()),
         _ => None,
     };
-    let unread = this.medal.unread();
-    let notes = matches!(this.medal.notes, Load::Ready(_)).then(|| unread.to_string());
+    let tagged = match &this.medal.tagged {
+        Load::Ready(v) => Some(v.clone()),
+        _ => None,
+    };
+    let tagged_n = tagged.as_ref().map(|v| if v.len() as u32 >= MINE_LIMIT { format!("{}+", v.len()) } else { v.len().to_string() });
+    let notes = matches!(this.medal.notes, Load::Ready(_)).then(|| this.medal.unread().to_string());
+    // (id, icon, its tile's colours (background, icon), title, count, view)
     let tiles = [
-        ("tile-public", "film", "Public clips", of_privacy(0), false, View::Public),
-        ("tile-link", "link", "Link only", of_privacy(1), false, View::LinkOnly),
-        ("tile-feed", "play", "Feed", None, false, View::Feed),
-        ("tile-friends", "handshake", "Friends", friends, false, View::Friends),
-        ("tile-notes", "bell", "Notifications", notes, unread > 0, View::Notifications),
+        ("tile-tagged", "tag", (ACCENT, BG), "Clips you're in", tagged_n, View::Tagged),
+        ("tile-public", "globe", (0x1d2a36, BLUE), "Public clips", of_privacy(0), View::Public),
+        ("tile-link", "link-2", (BORDER_2, SOFT), "Link only", of_privacy(1), View::LinkOnly),
+        ("tile-feed", "film-strip", (BORDER_2, SOFT), "Feed", None, View::Feed),
+        ("tile-friends", "users", (BORDER_2, SOFT), "Friends", friends, View::Friends),
+        ("tile-notes", "bell-2", (0x352c12, GOLD), "Notifications", notes, View::Notifications),
     ];
-    let mut grid = div().flex().flex_wrap().gap(px(14.));
-    for (id, icon_name, label, n, hot, view) in tiles {
-        grid = grid.child(
-            div()
-                .id(id)
-                .w(px(220.))
-                .h(px(112.))
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .rounded(px(14.))
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(PANEL_2)).border_color(rgb(BORDER_2)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(icon(icon_name, 20., rgb(if hot { ACCENT } else { SOFT })))
-                        .children(n.map(|n| div().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).text_color(rgb(if hot { ACCENT } else { TEXT })).child(n))),
-                )
-                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label))
-                .on_click(cx.listener(move |this, _, _, cx| this.medal_go(view.clone(), cx))),
-        );
+    let mut rows = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(12.));
+    let mut tiles = tiles.into_iter().peekable();
+    while tiles.peek().is_some() {
+        let mut row = div().flex().gap(px(12.));
+        for slot in 0..3 {
+            let Some((id, icon_name, (bg, fg), label, n, view)) = tiles.next() else {
+                // Keeps the last row's tiles as wide as the others.
+                row = row.child(div().id(SharedString::from(format!("tile-pad-{slot}"))).flex_1());
+                continue;
+            };
+            row = row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(150.))
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .rounded(px(16.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(PANEL_2)).border_color(rgb(BORDER_2)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().size(px(36.)).flex_none().rounded(px(10.)).bg(rgb(bg)).flex().items_center().justify_center().child(icon(icon_name, 18., rgb(fg))))
+                            .children(n.map(|n| div().text_size(px(24.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(n))),
+                    )
+                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).truncate().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.medal_go(view.clone(), cx))),
+            );
+        }
+        rows = rows.child(row);
     }
-    div().flex().flex_col().gap(px(18.)).child(profile).child(grid).into_any_element()
+    // The newest clips you're tagged in, under the tiles.
+    let preview = tagged.filter(|v| !v.is_empty()).map(|v| {
+        let head = div()
+            .flex()
+            .items_baseline()
+            .gap(px(10.))
+            .child(div().text_size(px(20.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child("Clips you're in"))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("tagged-all")
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(ACCENT_HOVER))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .child("See all")
+                    .on_click(cx.listener(|this, _, _, cx| this.medal_go(View::Tagged, cx))),
+            );
+        let cards = clip_cards(this, v.into_iter().take(4).collect(), true, cx);
+        div().flex().flex_col().gap(px(14.)).child(head).child(cards)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .child(div().flex().flex_wrap().items_start().gap(px(20.)).child(profile).child(rows))
+        .children(preview)
+        .into_any_element()
 }
 
-/// Your picture as a coin you can spin: drag it sideways (or click it to
-/// flip it). Its back shows how many clips you've posted. GPUI draws flat,
-/// so the turn is drawn by narrowing the face as it goes edge-on.
+/// Inter Tight, for the clip count on the coin's back.
+const COIN_FONTS: [&[u8]; 2] = [include_bytes!("../../assets/fonts/InterTight-Bold.ttf"), include_bytes!("../../assets/fonts/InterTight-ExtraBold.ttf")];
+
+/// Your picture as a 3D coin you can spin: drag it sideways (or click it to
+/// flip it). Its back shows how many clips you've posted. Drawn by
+/// `coin::draw` again each frame it turns.
 fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     let sp = &mut this.medal.spin;
     if sp.moving() {
@@ -759,38 +850,49 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
         window.request_animation_frame();
     }
     let dragging = sp.drag.is_some();
-    let cos = sp.angle.to_radians().cos();
-    let w = (size * cos.abs()).max(3.);
-    let face: AnyElement = if cos < 0. {
-        div()
-            .size_full()
-            .rounded(px(size))
-            .bg(rgb(ACCENT))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(ON_ACCENT))
-            .when(cos.abs() > 0.45, |d| {
-                d.child(div().text_size(px(size * 0.26)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(count(u.clips)))
-                    .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child("clips"))
-            })
-            .into_any_element()
-    } else {
-        match images::remote(&u.avatar, cx) {
-            Some(p) => img(p).size_full().object_fit(gpui::ObjectFit::Fill).rounded(px(size)).into_any_element(),
-            None => div().size_full().rounded(px(size)).bg(rgb(PANEL_2)).into_any_element(),
+    let angle = sp.angle;
+
+    // The face pictures, made in the background; again when your picture
+    // arrives or the count changes.
+    let pic = images::remote(&u.avatar, cx);
+    let n = count(u.clips);
+    let key = format!("{}|{}|{n}", u.avatar, pic.is_some());
+    if this.medal.coin_key != key {
+        this.medal.coin_key = key.clone();
+        spawn_job(
+            cx,
+            move || {
+                use super::coin;
+                let front = pic.as_deref().and_then(coin::front_face).unwrap_or_else(coin::blank_face);
+                let back = coin::back_face(&n, &COIN_FONTS).unwrap_or_else(|| image::RgbaImage::from_pixel(coin::TEX, coin::TEX, image::Rgba([0xff, 0x5a, 0x3c, 255])));
+                Ok(Arc::new(coin::Faces { front, back }))
+            },
+            move |this, r: anyhow::Result<Arc<super::coin::Faces>>, cx| {
+                if let (true, Ok(faces)) = (this.medal.coin_key == key, r) {
+                    this.medal.coin_faces = Some(faces);
+                    // Drawn again with the new faces.
+                    if let Some(drawn) = this.medal.coin_img.as_mut() {
+                        drawn.0 = f32::NAN;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+    let px_n = (size * window.scale_factor()).round().max(1.) as u32;
+    if let Some(faces) = this.medal.coin_faces.clone() {
+        let stale = this.medal.coin_img.as_ref().map(|(a, p, _)| *a != angle || *p != px_n).unwrap_or(true);
+        if stale {
+            let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(super::coin::draw(&faces, angle, px_n))]));
+            if let Some((_, _, old)) = this.medal.coin_img.replace((angle, px_n, picture)) {
+                let _ = window.drop_image(old);
+            }
         }
+    }
+    let drawn: AnyElement = match &this.medal.coin_img {
+        Some((_, _, picture)) => img(picture.clone()).size(px(size)).into_any_element(),
+        None => div().size(px(size)).rounded(px(size)).bg(rgb(PANEL_2)).into_any_element(),
     };
-    // Darker as it turns edge-on.
-    let shade = ((1. - cos.abs()) * 140.) as u32;
-    let disc = div()
-        .relative()
-        .w(px(w))
-        .h(px(size))
-        .child(face)
-        .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(size)).bg(rgba(shade.min(255))));
     // While dragging, follow the mouse anywhere in the window.
     let watcher = dragging.then(|| {
         let entity = cx.entity();
@@ -826,12 +928,9 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
         .relative()
         .size(px(size))
         .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
         .when(dragging, |d| d.cursor_grabbing())
         .when(!dragging, |d| d.cursor_grab())
-        .child(disc)
+        .child(drawn)
         .children(watcher)
         .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
             let sp = &mut this.medal.spin;
@@ -878,15 +977,23 @@ fn coin_up(this: &mut AppView, cx: &mut Context<AppView>) {
     cx.notify();
 }
 
-/// Your public or link-only clips (`privacy` 0 or 1), with a chip per game.
-fn clip_view(this: &mut AppView, privacy: u32, cx: &mut Context<AppView>) -> AnyElement {
-    let list: Vec<Content> = match &this.medal.mine {
+/// The clips you're tagged in, or your public or link-only clips, with a
+/// chip per game.
+fn clip_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let (source, keep, empty): (&Load<Vec<Content>>, Option<u32>, &str) = match this.medal.view() {
+        View::Tagged => (&this.medal.tagged, None, "Nobody has tagged you in a clip yet."),
+        View::LinkOnly => (&this.medal.mine, Some(1), "No link-only clips yet."),
+        _ => (&this.medal.mine, Some(0), "No public clips yet."),
+    };
+    // Someone else's clips show who posted them.
+    let show_author = keep.is_none();
+    let list: Vec<Content> = match source {
         Load::Idle | Load::Loading => return muted("Loading…").into_any_element(),
         Load::Failed(e) => return muted(format!("Couldn't load: {e}")).text_color(rgb(RED)).into_any_element(),
-        Load::Ready(v) => v.iter().filter(|c| c.privacy.unwrap_or(0) == privacy).cloned().collect(),
+        Load::Ready(v) => v.iter().filter(|c| keep.map(|p| c.privacy.unwrap_or(0) == p).unwrap_or(true)).cloned().collect(),
     };
     if list.is_empty() {
-        return muted(if privacy == 0 { "No public clips yet." } else { "No link-only clips yet." }).into_any_element();
+        return muted(empty).into_any_element();
     }
     // Games, the one with most clips first.
     let mut games: Vec<(String, usize)> = Vec::new();
@@ -913,7 +1020,7 @@ fn clip_view(this: &mut AppView, privacy: u32, cx: &mut Context<AppView>) -> Any
         }
         row
     });
-    div().flex().flex_col().gap(px(14.)).children(chips).child(clip_cards(this, shown, false, cx)).into_any_element()
+    div().flex().flex_col().gap(px(14.)).children(chips).child(clip_cards(this, shown, show_author, cx)).into_any_element()
 }
 
 /// Notifications as a page of their own (the bell's list, full size).
@@ -947,6 +1054,7 @@ pub fn top_bar(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyEleme
     }
     let title = match this.medal.view() {
         View::Dashboard => "Home",
+        View::Tagged => "Clips you're in",
         View::Public => "Public clips",
         View::LinkOnly => "Link only",
         View::Feed => "Feed",
@@ -2117,6 +2225,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 this.medal.user = None;
                 this.medal.feed = Load::Idle;
                 this.medal.mine = Load::Idle;
+                this.medal.tagged = Load::Idle;
                 this.medal.friends = Load::Idle;
                 this.medal.notes = Load::Idle;
                 this.medal.profile = None;
