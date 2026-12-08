@@ -33,11 +33,28 @@ the key can't sign, and nobody can recover it.
    ```powershell
    .\release.ps1 -EncryptKey "$env:USERPROFILE\.luma\release-signing.key"
    ```
+   Both ask whether to remember the passphrase on this PC (see below).
 3. Send the public key (the line of numbers in `release-signing.pub.txt`) to
    Evilmanfal. It's safe to share; the `.key` file and the passphrase are not.
 4. Evilmanfal adds it to `PUBLIC_KEYS` in `src/updater.rs` and releases that
    build. Luma accepts your releases from then on, once people have updated
    to a build with your key in it.
+
+## Not typing the passphrase every release
+
+```powershell
+.\release.ps1 -RememberPassphrase "$env:USERPROFILE\.luma\release-signing.key"
+```
+
+This checks the passphrase opens your key, then saves it next to the key as
+`release-signing.passphrase`, encrypted by Windows (DPAPI) so that only your
+Windows account on this PC can open it. Releases then don't ask. The key file
+copied anywhere else is still locked; the trade-off is that anything running
+as you on this PC could sign. To go back to typing it:
+
+```powershell
+.\release.ps1 -ForgetPassphrase "$env:USERPROFILE\.luma\release-signing.key"
+```
 
 ## Each release
 
@@ -51,7 +68,7 @@ the key can't sign, and nobody can recover it.
    .\release.ps1 -Version 0.2.19 -Key "$env:USERPROFILE\.luma\release-signing.key" -Notes my-notes.md
    ```
 
-   It asks for your key's passphrase first. Everything ends up in `dist\` (ignored by git). Try `dist\luma.exe` if you
+   It asks for your key's passphrase first (unless it's remembered). Everything ends up in `dist\` (ignored by git). Try `dist\luma.exe` if you
    want to see it first.
 4. Publish:
 

@@ -6,11 +6,15 @@
 #   .\release.ps1 -Version 0.2.19 -Key ... -Notes notes.md -Publish
 #   .\release.ps1 -NewKey C:\Users\you\.luma\release-signing.key      (once: a new signing key)
 #   .\release.ps1 -EncryptKey C:\Users\you\.luma\release-signing.key  (once: encrypt an older key)
+#   .\release.ps1 -RememberPassphrase C:\Users\you\.luma\release-signing.key  (releases stop asking)
+#   .\release.ps1 -ForgetPassphrase C:\Users\you\.luma\release-signing.key    (they ask again)
 #
 # -Notes is a Markdown file with just the "what's new" bullets; the install
 # and known-limits text around them is added here, the same for every release.
 # Signing keys are stored encrypted; the passphrase is asked for here and
-# handed to luma.exe for that one step only.
+# handed to luma.exe for that one step only. A remembered passphrase is kept
+# next to the key, encrypted by Windows for your account on this PC (DPAPI),
+# so it only opens for you, here.
 [CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Version,
@@ -18,7 +22,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Notes,
     [Parameter(ParameterSetName = 'Release')][switch]$Publish,
     [Parameter(Mandatory, ParameterSetName = 'NewKey')][string]$NewKey,
-    [Parameter(Mandatory, ParameterSetName = 'EncryptKey')][string]$EncryptKey
+    [Parameter(Mandatory, ParameterSetName = 'EncryptKey')][string]$EncryptKey,
+    [Parameter(Mandatory, ParameterSetName = 'Remember')][string]$RememberPassphrase,
+    [Parameter(Mandatory, ParameterSetName = 'Forget')][string]$ForgetPassphrase
 )
 # Each step's result is checked below. (No ErrorActionPreference 'Stop':
 # cargo writes its progress to stderr, which that turns into a failure.)
@@ -46,7 +52,49 @@ function Invoke-WithPassphrase([string]$pass, [string[]]$arguments) {
     finally { Remove-Item Env:LUMA_KEY_PASSPHRASE -ErrorAction SilentlyContinue }
 }
 
+# Where a key's remembered passphrase is kept.
+function Get-SavedPath([string]$keyPath) { [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($keyPath), 'passphrase') }
+
+# The remembered passphrase for a key, or $null.
+function Get-SavedPassphrase([string]$keyPath) {
+    $saved = Get-SavedPath $keyPath
+    if (-not (Test-Path $saved)) { return $null }
+    try {
+        $secure = (Get-Content $saved -Raw).Trim() | ConvertTo-SecureString
+        $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+    } catch { Fail "the remembered passphrase can't be opened (another Windows account or PC?): .\release.ps1 -ForgetPassphrase $keyPath" }
+}
+
+# Whether $pass opens the key and the key is one Luma takes, by signing a
+# scratch file with it. Returns luma.exe's answer ("Ok(())" or the reason).
+function Test-Passphrase([string]$keyPath, [string]$pass) {
+    $probe = Join-Path $env:TEMP "luma-key-check-$PID.bin"
+    Set-Content $probe 'luma'
+    Invoke-WithPassphrase $pass @('--sign-release', "`"$keyPath`"", "`"$probe`"")
+    Remove-Item "$probe*" -ErrorAction SilentlyContinue
+    $result = [IO.Path]::ChangeExtension($keyPath, 'sign.txt')
+    $out = Get-Content $result -Raw
+    Remove-Item $result -ErrorAction SilentlyContinue
+    return $out
+}
+
+# Saves the passphrase, encrypted for this Windows account on this PC.
+function Save-Passphrase([string]$keyPath, [string]$pass) {
+    ConvertTo-SecureString $pass -AsPlainText -Force | ConvertFrom-SecureString | Set-Content (Get-SavedPath $keyPath)
+    Step "Passphrase remembered for your Windows account on this PC. Releases won't ask for it now ('-ForgetPassphrase' undoes this)."
+}
+
+function Ask-Remember([string]$keyPath, [string]$pass) {
+    if ((Read-Host 'Remember the passphrase on this PC, so releases do not ask for it? (y/n)') -match '^y') { Save-Passphrase $keyPath $pass }
+}
+
 if ($PSCmdlet.ParameterSetName -ne 'Release') {
+    if ($ForgetPassphrase) {
+        $saved = Get-SavedPath $ForgetPassphrase
+        if (Test-Path $saved) { Remove-Item $saved; Step "Forgotten: releases will ask for the passphrase again." } else { Step "No passphrase was remembered for that key." }
+        exit 0
+    }
     if (-not (Test-Path target\release\luma.exe)) { Fail "build Luma first: .\build.ps1 build -Release" }
     if ($NewKey) {
         $path = [IO.Path]::GetFullPath($NewKey)
@@ -59,6 +107,14 @@ if ($PSCmdlet.ParameterSetName -ne 'Release') {
         Step "Encrypted key written to $path"
         Write-Host "Your public key (send this line to Evilmanfal; never the .key file):"
         Write-Host $out
+        Ask-Remember $path $pass
+    } elseif ($RememberPassphrase) {
+        $path = (Resolve-Path $RememberPassphrase).Path
+        $pass = Read-Passphrase "Passphrase for $path"
+        $out = Test-Passphrase $path $pass
+        # A key Luma doesn't list yet still proves the passphrase opens it.
+        if ($out -notmatch "^Ok|isn't one of the release keys") { Fail $out }
+        Save-Passphrase $path $pass
     } else {
         $path = (Resolve-Path $EncryptKey).Path
         $pass = Read-Passphrase 'Choose a passphrase for this signing key (12+ characters, keep it somewhere safe)' -Confirm
@@ -68,6 +124,7 @@ if ($PSCmdlet.ParameterSetName -ne 'Release') {
         Remove-Item $result -ErrorAction SilentlyContinue
         if ($out -notmatch '^Ok') { Fail $out }
         Step "$path is now encrypted. Replace any backup copies of the old file with this one."
+        Ask-Remember $path $pass
     }
     exit 0
 }
@@ -76,8 +133,10 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "version must look like 0.2.19"
 if (-not (Test-Path $Key)) { Fail "no key file at $Key" }
 if (-not (Test-Path $Notes)) { Fail "no notes file at $Notes" }
 $tag = "v$Version"
-# Asked first, so the build doesn't stop halfway to wait for it.
-$pass = Read-Passphrase "Passphrase for $Key"
+# Remembered, or asked first so the build doesn't stop halfway to wait for it.
+$pass = Get-SavedPassphrase $Key
+$typed = -not $pass
+if ($typed) { $pass = Read-Passphrase "Passphrase for $Key" }
 if ($Publish) {
     if (git status --porcelain --untracked-files=no) { Fail "commit or stash your changes first (git status)" }
     git fetch origin main --quiet
@@ -114,7 +173,9 @@ $keyPath = (Resolve-Path $Key).Path
 Invoke-WithPassphrase $pass @('--sign-release', "`"$keyPath`"", "`"$PSScriptRoot\dist\luma.exe`"", "`"$PSScriptRoot\dist\luma_hook.dll`"")
 $pass = $null
 $signed = Get-Content ([IO.Path]::ChangeExtension($keyPath, 'sign.txt')) -Raw
+if ($signed -match 'wrong passphrase' -and -not $typed) { Fail "the remembered passphrase no longer opens this key: .\release.ps1 -ForgetPassphrase $Key, then run this again" }
 if ($signed -notmatch '^Ok') { Fail "signing failed: $signed" }
+if ($typed) { Write-Host "Tip: .\release.ps1 -RememberPassphrase $Key and releases won't ask for it." }
 if (-not (Test-Path dist\luma.exe.sig) -or -not (Test-Path dist\luma_hook.dll.sig)) { Fail "signatures are missing" }
 
 $files = 'luma.exe', 'Luma-Setup.exe', 'luma_hook.dll', 'luma.exe.sig', 'luma_hook.dll.sig'

@@ -6,3 +6,4 @@ target/
 /dist/
 /scratch/
 *.part.mp4
+*.passphrase
