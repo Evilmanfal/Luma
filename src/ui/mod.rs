@@ -2216,7 +2216,28 @@ impl AppView {
             // occludes too: otherwise the root view takes the click for keyboard focus,
             // and Windows never gets it to start the drag.
             .child(div().absolute().top(px(4.)).left_0().right_0().bottom_0().occlude().window_control_area(WindowControlArea::Drag))
-            .child(
+            .child(if self.page == Page::Medal && self.medal.signed_in() {
+                // On the Medal page the logo makes way for back and forward.
+                let arrow = |id: &'static str, name: &'static str, on: bool| {
+                    div()
+                        .id(id)
+                        .occlude()
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgb(PANEL_2))))
+                        .child(icons::icon(name, 18., rgb(if on { TEXT } else { BORDER_2 })))
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(arrow("medal-back", "chevron-left", self.medal.can_back()).on_click(cx.listener(|this, _, _, cx| this.medal_back(cx))))
+                    .child(arrow("medal-forward", "chevron-right", self.medal.can_forward()).on_click(cx.listener(|this, _, _, cx| this.medal_forward(cx))))
+                    .into_any_element()
+            } else {
                 div()
                     .flex()
                     .items_center()
@@ -2229,8 +2250,9 @@ impl AppView {
                         (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
                         (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
-                    .child("Luma"),
-            )
+                    .child("Luma")
+                    .into_any_element()
+            })
             .child(
                 div()
                     .occlude()
@@ -2483,6 +2505,17 @@ impl Render for AppView {
             .font_family(FONT)
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            // The mouse's back and forward buttons move through the Medal page's views.
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                if this.page == Page::Medal {
+                    this.medal_back(cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), cx.listener(|this, _, _, cx| {
+                if this.page == Page::Medal {
+                    this.medal_forward(cx);
+                }
+            }))
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 // Test builds: Ctrl+R restarts Luma (to try a fresh build or setting).
@@ -2490,6 +2523,14 @@ impl Render for AppView {
                 if e.keystroke.key == "r" && m.control && !m.shift && !m.alt && is_test_build() {
                     this.restart_app(cx);
                     return;
+                }
+                // Alt+Left / Alt+Right: back and forward on the Medal page.
+                if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
+                    match e.keystroke.key.as_str() {
+                        "left" => return this.medal_back(cx),
+                        "right" => return this.medal_forward(cx),
+                        _ => {}
+                    }
                 }
                 // Esc closes the clip popout (or its rename box first); Space
                 // plays or pauses its clip; the arrow keys go to the clip

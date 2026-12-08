@@ -1,5 +1,6 @@
-//! The Medal page: sign in to your Medal account, then see the clips of
-//! people you follow, your own uploads, your friends and notifications.
+//! The Medal page: sign in to your Medal account, then a dashboard (your
+//! profile and a tile per view: public clips, link-only clips, the feed,
+//! friends and notifications), with back and forward through the views.
 //! (No Discover, Quests or Premium.)
 
 use std::sync::Arc;
@@ -16,12 +17,82 @@ use crate::text_input::{Submitted, TextInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Following,
     Mine,
     Friends,
     Notifications,
     /// The feed: your clips and those of people you follow, newest first.
     Home,
+}
+
+/// What the Medal page shows. The page keeps a history of these for the
+/// back and forward arrows in the top bar.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum View {
+    /// Your profile card and a tile for each of the views below.
+    Dashboard,
+    /// Your clips anyone can find.
+    Public,
+    /// Your clips only people with the link can see (unlisted).
+    LinkOnly,
+    Feed,
+    Friends,
+    Notifications,
+    /// Someone's profile (their Medal user id).
+    Profile(String),
+}
+
+/// How many of your own clips are fetched for the dashboard and its views.
+const MINE_LIMIT: u32 = 50;
+
+/// Your picture on the dashboard, turned like a coin: drag it sideways to
+/// spin it; let go and it keeps turning, slows down and settles face up or
+/// face down.
+#[derive(Default)]
+struct Spin {
+    /// Degrees around the upright axis. 0 = your picture, 180 = the back.
+    angle: f32,
+    /// Degrees a second.
+    vel: f32,
+    /// Being dragged: where the mouse was last (x), and when.
+    drag: Option<(f32, std::time::Instant)>,
+    /// How far this drag has moved, to tell a click from a drag.
+    dragged: f32,
+    /// Where it's settling (a multiple of 180), once it's slow enough.
+    target: Option<f32>,
+    /// The last animation step.
+    last: Option<std::time::Instant>,
+}
+
+impl Spin {
+    fn moving(&self) -> bool {
+        self.drag.is_none() && (self.vel != 0. || self.angle % 180. != 0.)
+    }
+
+    /// One animation step: friction while fast, then a spring to the
+    /// nearest face.
+    fn step(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(1. / 60.).min(0.05);
+        self.last = Some(now);
+        match self.target {
+            None if self.vel.abs() > 240. => {
+                self.vel *= (-1.6 * dt).exp();
+                self.angle += self.vel * dt;
+            }
+            _ => {
+                let target = *self.target.get_or_insert_with(|| (self.angle / 180.).round() * 180.);
+                let acc = 140. * (target - self.angle) - 22. * self.vel;
+                self.vel += acc * dt;
+                self.angle += self.vel * dt;
+                if (target - self.angle).abs() < 0.4 && self.vel.abs() < 8. {
+                    self.angle = target.rem_euclid(360.);
+                    self.vel = 0.;
+                    self.target = None;
+                    self.last = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -36,6 +107,12 @@ pub struct MedalState {
     pub client: Arc<Mutex<Client>>,
     pub user: Option<User>,
     pub tab: Tab,
+    /// Views visited, oldest first, and which one is showing.
+    hist: Vec<View>,
+    at: usize,
+    /// The game picked on a clip view; `None` = every game.
+    game: Option<String>,
+    spin: Spin,
     user_input: Entity<TextInput>,
     pass_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
@@ -108,7 +185,11 @@ impl MedalState {
         MedalState {
             client: Arc::new(Mutex::new(Client::new())),
             user: None,
-            tab: Tab::Home,
+            tab: Tab::Mine,
+            hist: vec![View::Dashboard],
+            at: 0,
+            game: None,
+            spin: Spin::default(),
             user_input,
             pass_input,
             code_input,
@@ -207,9 +288,8 @@ impl MedalState {
     }
 
     pub fn on_open(&mut self, cx: &mut Context<AppView>) {
-        if self.signed_in() && matches!(self.feed, Load::Idle) {
-            let tab = self.tab;
-            load_tab(self, tab, cx);
+        if self.signed_in() {
+            self.load_view(cx);
         }
         if !self.signed_in() && !self.providers_loaded {
             self.providers_loaded = true;
@@ -221,6 +301,42 @@ impl MedalState {
                     }
                 }
             });
+        }
+    }
+
+    /// The view showing.
+    pub fn view(&self) -> &View {
+        &self.hist[self.at]
+    }
+
+    pub fn can_back(&self) -> bool {
+        self.at > 0
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.at + 1 < self.hist.len()
+    }
+
+    /// Fetches what the view showing needs, unless it was fetched in the
+    /// last minute.
+    fn load_view(&mut self, cx: &mut Context<AppView>) {
+        let tabs: &[Tab] = match self.view() {
+            View::Dashboard => &[Tab::Mine, Tab::Friends, Tab::Notifications],
+            View::Public | View::LinkOnly => &[Tab::Mine],
+            View::Feed => &[Tab::Home],
+            View::Friends => &[Tab::Friends],
+            View::Notifications => &[Tab::Notifications],
+            View::Profile(_) => &[],
+        };
+        if let Some(&t) = tabs.first() {
+            // What refresh_shown() fetches again while the page is open.
+            self.tab = t;
+        }
+        for &t in tabs {
+            let fresh = self.loaded_at[t as usize].map(|at| at.elapsed().as_secs() < 60).unwrap_or(false);
+            if !fresh {
+                load_tab(self, t, cx);
+            }
         }
     }
 
@@ -281,7 +397,7 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 cx,
                 move || {
                     let c = crate::medal::Client::snapshot(&client);
-                    Ok((c.following_feed(30)?, c.my_clips(30, 0).unwrap_or_default()))
+                    Ok((c.following_feed(30)?, c.my_clips(MINE_LIMIT, 0).unwrap_or_default()))
                 },
                 move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>)>, cx| {
                     this.medal.busy_refresh = false;
@@ -304,17 +420,11 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 },
             );
         }
-        Tab::Following => {
-            if !matches!(m.feed, Load::Ready(_)) {
-                m.feed = Load::Loading;
-            }
-            spawn_job(cx, move || crate::medal::Client::snapshot(&client).following_feed(30), move |this, r, _| this.medal.feed = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
-        }
         Tab::Mine => {
             if !matches!(m.mine, Load::Ready(_)) {
                 m.mine = Load::Loading;
             }
-            spawn_job(cx, move || crate::medal::Client::snapshot(&client).my_clips(50, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
+            spawn_job(cx, move || crate::medal::Client::snapshot(&client).my_clips(MINE_LIMIT, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
         }
         Tab::Friends => {
             if !matches!(m.friends, Load::Ready(_)) {
@@ -449,8 +559,8 @@ impl AppView {
                 self.medal.challenge_callback = None;
                 self.medal.error = None;
                 load_profile(&self.medal, cx);
-                let tab = self.medal.tab;
-                load_tab(&mut self.medal, tab, cx);
+                self.medal.loaded_at = [None; 5];
+                self.medal.load_view(cx);
                 load_tab(&mut self.medal, Tab::Notifications, cx);
                 self.notify("Signed in to Medal", true, cx);
             }
@@ -467,13 +577,51 @@ impl AppView {
         }
     }
 
-    fn medal_set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.medal.tab = tab;
-        self.medal.profile = None;
-        // Switch right away; only fetch again if it's been a minute.
-        let fresh = self.medal.loaded_at[tab as usize].map(|t| t.elapsed().as_secs() < 60).unwrap_or(false);
-        if !fresh {
-            load_tab(&mut self.medal, tab, cx);
+    /// Opens a view; the ones after the current one in the history are dropped.
+    pub fn medal_go(&mut self, view: View, cx: &mut Context<Self>) {
+        let m = &mut self.medal;
+        if *m.view() != view {
+            m.hist.truncate(m.at + 1);
+            m.hist.push(view);
+            if m.hist.len() > 50 {
+                m.hist.remove(0);
+            }
+            m.at = m.hist.len() - 1;
+        }
+        self.medal_show(cx);
+    }
+
+    pub fn medal_back(&mut self, cx: &mut Context<Self>) {
+        if self.medal.can_back() {
+            self.medal.at -= 1;
+            self.medal_show(cx);
+        }
+    }
+
+    pub fn medal_forward(&mut self, cx: &mut Context<Self>) {
+        if self.medal.can_forward() {
+            self.medal.at += 1;
+            self.medal_show(cx);
+        }
+    }
+
+    /// Shows the view `at` points to. Switches right away; data is only
+    /// fetched again if it's been a minute.
+    fn medal_show(&mut self, cx: &mut Context<Self>) {
+        let m = &mut self.medal;
+        m.menu_open = false;
+        m.notes_open = false;
+        m.game = None;
+        match m.view().clone() {
+            View::Profile(id) => {
+                if m.profile.as_ref().map(|p| p.id != id).unwrap_or(true) {
+                    load_profile_view(self, id, cx);
+                }
+            }
+            _ => {
+                m.profile = None;
+                m.load_view(cx);
+            }
         }
         cx.notify();
     }
@@ -483,57 +631,21 @@ pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
     if !this.medal.signed_in() {
         return sign_in(this, cx);
     }
-    let streamer = this.settings.app.streamer_mode;
-    let m = &this.medal;
-    let profile = match &m.user {
-        Some(u) => div()
-            .id("my-profile")
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .cursor_pointer()
-            .rounded(px(10.))
-            .hover(|s| s.opacity(0.85))
-            .on_click(cx.listener({
-                let id = u.id.clone();
-                move |this, _, _, cx| open_profile(this, id.clone(), cx)
-            }))
-            .child(images::avatar(&u.avatar, 44., cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child(if streamer { "Your profile".to_string() } else if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() }))
-                    .child(muted(if streamer { format!("{} followers · {} following", count(u.followers), count(u.following)) } else { format!("@{} · {} followers · {} following", u.name, count(u.followers), count(u.following)) })),
-            )
-            .into_any_element(),
-        None => muted("Loading your profile…").into_any_element(),
-    };
-    let on_feed = m.tab == Tab::Home && this.medal.profile.is_none();
-    if !on_feed {
+    let view = this.medal.view().clone();
+    if view != View::Feed {
         // Not on the feed: the clip opened ahead for it isn't needed.
         drop_preloaded(this, window);
     }
-
     // (The title, bell and your picture are in top_bar(), which stays put
     // above the scrolling page.)
-    // Someone's profile is open: it takes the place of the tabs.
-    if this.medal.profile.is_some() {
-        let view = profile_view(this, cx);
-        return div()
-            .px(px(28.)).pt(px(8.)).pb(px(24.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(view)
-            .into_any_element();
-    }
-    let body: AnyElement = match this.medal.tab {
-        Tab::Home | Tab::Notifications => feed_view(this, window, cx),
-        Tab::Following => content_grid(this, true, cx),
-        // Your profile card, then your uploads.
-        Tab::Mine => div().flex().flex_col().gap(px(18.)).child(card().child(profile)).child(content_grid(this, false, cx)).into_any_element(),
-        Tab::Friends => friends(this, cx),
+    let body: AnyElement = match view {
+        View::Dashboard => dashboard(this, window, cx),
+        View::Public => clip_view(this, 0, cx),
+        View::LinkOnly => clip_view(this, 1, cx),
+        View::Feed => feed_view(this, window, cx),
+        View::Friends => friends(this, cx),
+        View::Notifications => notes_page(this, cx),
+        View::Profile(_) => profile_view(this, cx),
     };
     div()
         .px(px(28.)).pt(px(8.)).pb(px(24.))
@@ -545,6 +657,287 @@ pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
         .into_any_element()
 }
 
+/// The Medal page's home: your profile card, then a tile for each view.
+fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    let streamer = this.settings.app.streamer_mode;
+    let profile: AnyElement = match this.medal.user.clone() {
+        None => muted("Loading your profile…").into_any_element(),
+        Some(u) => {
+            let name = if streamer { "Your profile".to_string() } else if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+            let stat = |n: i64, label: &'static str| div().flex().items_baseline().gap(px(5.)).child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).child(count(n))).child(muted(label));
+            let handle = u.name.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(24.))
+                .p(px(24.))
+                .rounded(px(16.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(coin(this, &u, 128., window, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(28.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(name))
+                        .when(!streamer, |d| d.child(muted(format!("@{}", u.name))))
+                        .child(div().mt(px(8.)).flex().gap(px(20.)).child(stat(u.followers, "followers")).child(stat(u.following, "following"))),
+                )
+                .child(button("dash-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))))
+                .into_any_element()
+        }
+    };
+
+    // Counts on the tiles, once their lists are loaded.
+    let mine = match &this.medal.mine {
+        Load::Ready(v) => Some(v.clone()),
+        _ => None,
+    };
+    let of_privacy = |p: u32| {
+        mine.as_ref().map(|v| {
+            let n = v.iter().filter(|c| c.privacy.unwrap_or(0) == p).count();
+            // Only the newest MINE_LIMIT are fetched.
+            if v.len() as u32 >= MINE_LIMIT { format!("{n}+") } else { n.to_string() }
+        })
+    };
+    let friends = match &this.medal.friends {
+        Load::Ready(v) => Some(v.len().to_string()),
+        _ => None,
+    };
+    let unread = this.medal.unread();
+    let notes = matches!(this.medal.notes, Load::Ready(_)).then(|| unread.to_string());
+    let tiles = [
+        ("tile-public", "film", "Public clips", of_privacy(0), false, View::Public),
+        ("tile-link", "link", "Link only", of_privacy(1), false, View::LinkOnly),
+        ("tile-feed", "play", "Feed", None, false, View::Feed),
+        ("tile-friends", "handshake", "Friends", friends, false, View::Friends),
+        ("tile-notes", "bell", "Notifications", notes, unread > 0, View::Notifications),
+    ];
+    let mut grid = div().flex().flex_wrap().gap(px(14.));
+    for (id, icon_name, label, n, hot, view) in tiles {
+        grid = grid.child(
+            div()
+                .id(id)
+                .w(px(220.))
+                .h(px(112.))
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .rounded(px(14.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_2)).border_color(rgb(BORDER_2)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(icon(icon_name, 20., rgb(if hot { ACCENT } else { SOFT })))
+                        .children(n.map(|n| div().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).text_color(rgb(if hot { ACCENT } else { TEXT })).child(n))),
+                )
+                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label))
+                .on_click(cx.listener(move |this, _, _, cx| this.medal_go(view.clone(), cx))),
+        );
+    }
+    div().flex().flex_col().gap(px(18.)).child(profile).child(grid).into_any_element()
+}
+
+/// Your picture as a coin you can spin: drag it sideways (or click it to
+/// flip it). Its back shows how many clips you've posted. GPUI draws flat,
+/// so the turn is drawn by narrowing the face as it goes edge-on.
+fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    let sp = &mut this.medal.spin;
+    if sp.moving() {
+        sp.step();
+        window.request_animation_frame();
+    }
+    let dragging = sp.drag.is_some();
+    let cos = sp.angle.to_radians().cos();
+    let w = (size * cos.abs()).max(3.);
+    let face: AnyElement = if cos < 0. {
+        div()
+            .size_full()
+            .rounded(px(size))
+            .bg(rgb(ACCENT))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(ON_ACCENT))
+            .when(cos.abs() > 0.45, |d| {
+                d.child(div().text_size(px(size * 0.26)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(count(u.clips)))
+                    .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child("clips"))
+            })
+            .into_any_element()
+    } else {
+        match images::remote(&u.avatar, cx) {
+            Some(p) => img(p).size_full().object_fit(gpui::ObjectFit::Fill).rounded(px(size)).into_any_element(),
+            None => div().size_full().rounded(px(size)).bg(rgb(PANEL_2)).into_any_element(),
+        }
+    };
+    // Darker as it turns edge-on.
+    let shade = ((1. - cos.abs()) * 140.) as u32;
+    let disc = div()
+        .relative()
+        .w(px(w))
+        .h(px(size))
+        .child(face)
+        .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(size)).bg(rgba(shade.min(255))));
+    // While dragging, follow the mouse anywhere in the window.
+    let watcher = dragging.then(|| {
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    e.update(cx, |this, cx| {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            coin_move(this, f32::from(ev.position.x), cx);
+                        } else {
+                            coin_up(this, cx);
+                        }
+                    });
+                });
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        e.update(cx, |this, cx| coin_up(this, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    });
+    div()
+        .id("coin")
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(dragging, |d| d.cursor_grabbing())
+        .when(!dragging, |d| d.cursor_grab())
+        .child(disc)
+        .children(watcher)
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+            let sp = &mut this.medal.spin;
+            sp.drag = Some((f32::from(e.position.x), std::time::Instant::now()));
+            sp.dragged = 0.;
+            sp.vel = 0.;
+            sp.target = None;
+            sp.last = None;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+/// Degrees the coin turns for each pixel the mouse moves.
+const COIN_DEG_PER_PX: f32 = 1.3;
+
+fn coin_move(this: &mut AppView, x: f32, cx: &mut Context<AppView>) {
+    let sp = &mut this.medal.spin;
+    let Some((last_x, last_t)) = sp.drag else { return };
+    let now = std::time::Instant::now();
+    let dt = now.duration_since(last_t).as_secs_f32().max(0.001);
+    let turn = (x - last_x) * COIN_DEG_PER_PX;
+    sp.angle += turn;
+    // Smoothed, so one jumpy event doesn't decide the spin.
+    sp.vel = sp.vel * 0.6 + turn / dt * 0.4;
+    sp.dragged += (x - last_x).abs();
+    sp.drag = Some((x, now));
+    cx.notify();
+}
+
+fn coin_up(this: &mut AppView, cx: &mut Context<AppView>) {
+    let sp = &mut this.medal.spin;
+    let Some((_, last_t)) = sp.drag.take() else { return };
+    if sp.dragged < 3. {
+        // A click: flip it over.
+        sp.vel = 900.;
+    } else if last_t.elapsed().as_millis() > 80 {
+        // Held still before letting go: no spin.
+        sp.vel = 0.;
+    }
+    sp.vel = sp.vel.clamp(-2400., 2400.);
+    sp.target = None;
+    sp.last = None;
+    cx.notify();
+}
+
+/// Your public or link-only clips (`privacy` 0 or 1), with a chip per game.
+fn clip_view(this: &mut AppView, privacy: u32, cx: &mut Context<AppView>) -> AnyElement {
+    let list: Vec<Content> = match &this.medal.mine {
+        Load::Idle | Load::Loading => return muted("Loading…").into_any_element(),
+        Load::Failed(e) => return muted(format!("Couldn't load: {e}")).text_color(rgb(RED)).into_any_element(),
+        Load::Ready(v) => v.iter().filter(|c| c.privacy.unwrap_or(0) == privacy).cloned().collect(),
+    };
+    if list.is_empty() {
+        return muted(if privacy == 0 { "No public clips yet." } else { "No link-only clips yet." }).into_any_element();
+    }
+    // Games, the one with most clips first.
+    let mut games: Vec<(String, usize)> = Vec::new();
+    for c in list.iter().filter(|c| !c.game.is_empty()) {
+        match games.iter_mut().find(|(g, _)| *g == c.game) {
+            Some(g) => g.1 += 1,
+            None => games.push((c.game.clone(), 1)),
+        }
+    }
+    games.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let pick = this.medal.game.clone().filter(|g| games.iter().any(|(x, _)| x == g));
+    let shown: Vec<Content> = list.into_iter().filter(|c| pick.as_ref().map(|g| c.game == *g).unwrap_or(true)).collect();
+    let chips = (games.len() > 1).then(|| {
+        let mut row = div().flex().flex_wrap().gap(px(8.)).child(chip("game-all", "All games", pick.is_none()).on_click(cx.listener(|this, _, _, cx| {
+            this.medal.game = None;
+            cx.notify();
+        })));
+        for (i, (g, _)) in games.into_iter().enumerate() {
+            let on = pick.as_deref() == Some(g.as_str());
+            row = row.child(chip(SharedString::from(format!("game-{i}")), g.clone(), on).on_click(cx.listener(move |this, _, _, cx| {
+                this.medal.game = if on { None } else { Some(g.clone()) };
+                cx.notify();
+            })));
+        }
+        row
+    });
+    div().flex().flex_col().gap(px(14.)).children(chips).child(clip_cards(this, shown, false, cx)).into_any_element()
+}
+
+/// Notifications as a page of their own (the bell's list, full size).
+fn notes_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let mut list = div().w_full().max_w(px(680.)).rounded(px(14.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER)).py(px(6.)).flex().flex_col();
+    match &this.medal.notes {
+        Load::Idle | Load::Loading => list = list.child(div().p(px(16.)).child(muted("Loading…"))),
+        Load::Failed(e) => list = list.child(div().p(px(16.)).child(muted(format!("Couldn't load: {e}")).text_color(rgb(RED)))),
+        Load::Ready(v) if v.is_empty() => list = list.child(div().p(px(16.)).child(muted("No notifications."))),
+        Load::Ready(v) => {
+            for n in v.clone() {
+                list = list.child(note_row(n, cx));
+            }
+        }
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .when(this.medal.unread() > 0, |d| d.child(div().flex().child(mark_all_read("notes-page-read-all", cx))))
+        .child(list)
+        .into_any_element()
+}
+
 /// The Medal page's top row (title, notifications bell, your picture and its
 /// menu). Drawn above the page's scrolling part, so it stays in view while
 /// the feed scrolls. None when signed out (the sign-in page has its own).
@@ -552,14 +945,15 @@ pub fn top_bar(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyEleme
     if !this.medal.signed_in() {
         return None;
     }
-    let title = match (this.medal.profile.is_some(), this.medal.tab) {
-        (true, _) => "Profile",
-        (_, Tab::Home | Tab::Notifications) => "Feed",
-        (_, Tab::Mine) => "Your profile",
-        (_, Tab::Following) => "Following",
-        (_, Tab::Friends) => "Friends",
+    let title = match this.medal.view() {
+        View::Dashboard => "Home",
+        View::Public => "Public clips",
+        View::LinkOnly => "Link only",
+        View::Feed => "Feed",
+        View::Friends => "Friends",
+        View::Notifications => "Notifications",
+        View::Profile(_) => "Profile",
     };
-    let on_feed = this.medal.tab == Tab::Home && this.medal.profile.is_none();
     Some(
         div()
             .flex_none()
@@ -569,12 +963,6 @@ pub fn top_bar(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyEleme
             .flex()
             .items_center()
             .gap(px(12.))
-            .when(!on_feed, |d| {
-                d.child(button("medal-home", "← Feed").on_click(cx.listener(|this, _, _, cx| {
-                    this.medal.menu_open = false;
-                    this.medal_set_tab(Tab::Home, cx);
-                })))
-            })
             .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(title))
             .child(div().flex_1())
             .child(notes_button(this, cx))
@@ -689,18 +1077,6 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(muted("Luma uses Medal's private API. It isn't made by or affiliated with Medal, it may stop working when Medal changes things, and Medal could restrict accounts that use it.")),
         )
         .into_any_element()
-}
-
-fn content_grid(this: &mut AppView, feed: bool, cx: &mut Context<AppView>) -> AnyElement {
-    let list = match if feed { &this.medal.feed } else { &this.medal.mine } {
-        Load::Idle | Load::Loading => return muted("Loading…").into_any_element(),
-        Load::Failed(e) => return muted(format!("Couldn't load: {e}")).text_color(rgb(RED)).into_any_element(),
-        Load::Ready(v) => v.clone(),
-    };
-    if list.is_empty() {
-        return muted(if feed { "Nothing from people you follow yet." } else { "You haven't uploaded anything yet." }).into_any_element();
-    }
-    clip_cards(this, list, feed, cx)
 }
 
 /// Clip cards (thumbnail, title, who/what, like, comments, copy link).
@@ -994,9 +1370,10 @@ fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     wrap.into_any_element()
 }
 
-fn notes_panel(this: &mut AppView, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
-    let mark_all = div()
-        .id("notes-read-all")
+/// "Mark all as read": marks them read here at once, then on Medal.
+fn mark_all_read(id: &'static str, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
         .flex()
         .items_center()
         .gap(px(6.))
@@ -1025,7 +1402,11 @@ fn notes_panel(this: &mut AppView, cx: &mut Context<AppView>) -> gpui::Stateful<
                 }
             });
             cx.notify();
-        }));
+        }))
+}
+
+fn notes_panel(this: &mut AppView, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
+    let mark_all = mark_all_read("notes-read-all", cx);
     let header = div()
         .flex()
         .items_center()
@@ -1271,7 +1652,7 @@ pub fn close_popout(this: &mut AppView, window: Option<&mut gpui::Window>) {
     }
     // Back on the feed: it keeps playing there, muted (the feed stops it if
     // it's scrolled out of view).
-    let on_feed = matches!(this.medal.tab, Tab::Home | Tab::Notifications) && this.medal.profile.is_none();
+    let on_feed = *this.medal.view() == View::Feed;
     if on_feed && this.editor.as_ref().map(|e| e.watch.is_some() && e.clip.path == std::path::Path::new(&c.id)).unwrap_or(false) {
         if let Some(ed) = this.editor.as_mut() {
             ed.mute();
@@ -1293,7 +1674,11 @@ pub fn close_popout(this: &mut AppView, window: Option<&mut gpui::Window>) {
 
 /// Opens someone's Medal profile inside Luma (in place of the tabs).
 pub fn open_profile(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
-    this.medal.notes_open = false;
+    this.medal_go(View::Profile(id), cx);
+}
+
+/// Fetches a profile and its clips for the profile view.
+fn load_profile_view(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
     this.medal.profile = Some(ProfileView { id: id.clone(), user: Load::Loading, clips: Load::Loading });
     let client = this.medal.client.clone();
     {
@@ -1313,16 +1698,12 @@ pub fn open_profile(this: &mut AppView, id: String, cx: &mut Context<AppView>) {
     cx.notify();
 }
 
-/// A profile: back, picture, names, counts, bio, Follow, and their clips.
+/// A profile: picture, names, counts, bio, Follow, and their clips.
 fn profile_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let Some(p) = this.medal.profile.as_ref() else { return div().into_any_element() };
     // (From the loaded profile: locking the client here could wait on a running request.)
     let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
     let own = p.id == me;
-    let back = button("prof-back", "← Back").on_click(cx.listener(|this, _, _, cx| {
-        this.medal.profile = None;
-        cx.notify();
-    }));
     let head: AnyElement = match &p.user {
         Load::Idle | Load::Loading => muted("Loading profile…").into_any_element(),
         Load::Failed(e) => muted(format!("Couldn't load the profile: {e}")).text_color(rgb(RED)).into_any_element(),
@@ -1394,7 +1775,6 @@ fn profile_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(div().flex().child(back))
         .child(head)
         .child(caps("CLIPS"))
         .child(clips)
@@ -1688,8 +2068,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         }));
     let mut holder = div().relative().child(btn);
     if open {
-        let tab = this.medal.tab;
-        let on_profile = this.medal.profile.is_some();
+        let view = this.medal.view().clone();
         let item = |id: &'static str, label: &'static str, on: bool| {
             div()
                 .id(id)
@@ -1702,11 +2081,8 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .when(!on, |d| d.hover(|s| s.bg(rgb(PANEL_2))))
                 .child(label)
         };
-        let go = |tab: Tab| {
-            move |this: &mut AppView, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<AppView>| {
-                this.medal.menu_open = false;
-                this.medal_set_tab(tab, cx);
-            }
+        let go = |to: View| {
+            move |this: &mut AppView, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<AppView>| this.medal_go(to.clone(), cx)
         };
         let name = match &this.medal.user {
             Some(_) if this.settings.app.streamer_mode => "Signed in".to_string(),
@@ -1725,10 +2101,9 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             .flex()
             .flex_col()
             .child(div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(name))
-            .child(item("mm-feed", "Feed", !on_profile && matches!(tab, Tab::Home | Tab::Notifications)).on_click(cx.listener(go(Tab::Home))))
-            .child(item("mm-mine", "Profile", !on_profile && tab == Tab::Mine).on_click(cx.listener(go(Tab::Mine))))
-            .child(item("mm-following", "Following", !on_profile && tab == Tab::Following).on_click(cx.listener(go(Tab::Following))))
-            .child(item("mm-friends", "Friends", !on_profile && tab == Tab::Friends).on_click(cx.listener(go(Tab::Friends))))
+            .child(item("mm-home", "Home", view == View::Dashboard).on_click(cx.listener(go(View::Dashboard))))
+            .child(item("mm-feed", "Feed", view == View::Feed).on_click(cx.listener(go(View::Feed))))
+            .child(item("mm-friends", "Friends", view == View::Friends).on_click(cx.listener(go(View::Friends))))
             .child(div().my(px(4.)).h(px(1.)).bg(rgb(BORDER)))
             .child(item("mm-web", "Open medal.tv", false).on_click(cx.listener(|this, _, _, cx| {
                 this.medal.menu_open = false;
@@ -1744,7 +2119,10 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 this.medal.mine = Load::Idle;
                 this.medal.friends = Load::Idle;
                 this.medal.notes = Load::Idle;
-                this.medal.tab = Tab::Home;
+                this.medal.profile = None;
+                this.medal.hist = vec![View::Dashboard];
+                this.medal.at = 0;
+                this.medal.loaded_at = [None; 5];
                 // The thread above signs out; the page already shows signed out.
                 this.notify("Signed out of Medal", true, cx);
             })))

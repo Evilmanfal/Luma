@@ -766,6 +766,9 @@ pub struct Content {
     pub duration: f64,
     /// People tagged in it; `None` when Medal's reply had no tag list.
     pub tagged: Option<Vec<Tagged>>,
+    /// Who can see it: 0 public, 1 link only (unlisted), 2 private; `None`
+    /// when Medal's reply didn't say.
+    pub privacy: Option<u32>,
 }
 
 impl From<&Value> for Content {
@@ -805,6 +808,11 @@ impl From<&Value> for Content {
             created: n(v, &["created", "createdAt", "createdTimestamp"]) / if n(v, &["created"]) > 10_000_000_000 { 1000 } else { 1 },
             duration: v["videoLengthSeconds"].as_f64().or(v["duration"].as_f64()).unwrap_or(0.0),
             tagged: TAG_KEYS.iter().find(|k| v[**k].is_array()).map(|k| parse_tagged(&v[*k])),
+            privacy: ["privacy", "contentPrivacy"].iter().find_map(|k| match &v[*k] {
+                Value::Number(n) => n.as_u64().map(|n| n as u32),
+                Value::String(p) => Some(p.parse().unwrap_or_else(|_| privacy_code(&p.to_ascii_lowercase()))),
+                _ => None,
+            }),
             id,
             url,
         }
