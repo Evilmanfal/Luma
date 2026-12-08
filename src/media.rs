@@ -536,9 +536,15 @@ pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<Path
     let img = if screenshot {
         image::open(clip)?.to_rgb8()
     } else {
-        let fr = FrameReader::open(clip)?;
+        // Decode at twice the thumbnail's width (at most 1280 px): enough for a
+        // sharp downscale, and far less to copy off the GPU for small tiles.
+        let fr = FrameReader::open_scaled(clip, (width * 2).clamp(width, 1280.max(width)))?;
         let at = (fr.duration * 0.3).min(2.0);
-        let f = fr.frame_at(at)?.or(fr.frame_at(0.0)?).ok_or_else(|| anyhow!("no frames"))?;
+        // Only go back to the start when there's no frame at `at`.
+        let f = match fr.frame_at(at)? {
+            Some(f) => f,
+            None => fr.frame_at(0.0)?.ok_or_else(|| anyhow!("no frames"))?,
+        };
         let mut rgb = Vec::with_capacity((f.width * f.height * 3) as usize);
         for px in f.bgra.chunks_exact(4) {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
@@ -547,8 +553,12 @@ pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<Path
     };
     let w = width.min(img.width().max(1));
     let h = ((img.height() as u64 * w as u64) / img.width().max(1) as u64).max(1) as u32;
-    let small = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
-    small.save_with_format(&out, image::ImageFormat::Jpeg)?;
+    let small = if (w, h) == img.dimensions() { img } else { image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle) };
+    // Written whole, then renamed: a half-written file would be used as the
+    // thumbnail for good (it's only made when missing).
+    let tmp = out.with_extension("tmp");
+    small.save_with_format(&tmp, image::ImageFormat::Jpeg)?;
+    std::fs::rename(&tmp, &out)?;
     Ok(out)
 }
 
@@ -676,7 +686,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         // decoder hands over Medal's clips with its padding, which the encoder
         // refuses ("The parameter is incorrect").
         vt.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-        vt.SetUINT64(&MF_MT_FRAME_RATE, pack(if src.fps > 1.0 { src.fps.round() as u32 } else { 60 }, 1))?;
+        vt.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
         vt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         r.SetCurrentMediaType(FIRST_VIDEO, None, &vt).context("decode video as NV12")?;
         for &s in &streams {
@@ -796,8 +806,6 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                         continue; // decoded from the keyframe before the cut
                     }
                     let t = out_t + video_frames * frame_dur;
-                    sample.SetSampleTime(t)?;
-                    sample.SetSampleDuration(frame_dur)?;
                     let sample = packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")?;
                     writer.WriteSample(vs, &sample).context("write video")?;
                     gate.wait(&writer, vs, cancel);
@@ -822,22 +830,20 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
             let part_len = (end - start).min(src.duration - start).max(0.0);
             let part_frames = (part_len * 48_000.0) as usize;
             if let Some(as_) = as_ {
-                let mut pcm = Vec::with_capacity(part_frames * 2);
-                for i in 0..part_frames {
-                    let (mut l, mut rr) = (0f32, 0f32);
-                    for (k, tr) in mix.iter().enumerate() {
-                        let offset = audio_start[k].map(|t| (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize).unwrap_or(0);
-                        let v = job.volumes.get(k).copied().unwrap_or(1.0);
-                        if i >= offset {
-                            if let Some(s) = tr.get(i - offset) {
-                                l += s[0] * v;
-                                rr += s[1] * v;
-                            }
-                        }
+                // Each track added in at its volume, from where it starts in the part.
+                let mut sum = vec![[0f32; 2]; part_frames];
+                for (k, tr) in mix.iter().enumerate() {
+                    let v = job.volumes.get(k).copied().unwrap_or(1.0);
+                    if v == 0.0 {
+                        continue;
                     }
-                    pcm.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    pcm.push((rr.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    let offset = audio_start[k].map(|t| (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize).unwrap_or(0);
+                    for (o, s) in sum.iter_mut().skip(offset).zip(tr) {
+                        o[0] += s[0] * v;
+                        o[1] += s[1] * v;
+                    }
                 }
+                let pcm: Vec<i16> = sum.iter().flat_map(|s| [(s[0].clamp(-1.0, 1.0) * 32767.0) as i16, (s[1].clamp(-1.0, 1.0) * 32767.0) as i16]).collect();
                 for (n, chunk) in pcm.chunks(48_000 / 10 * 2).enumerate() {
                     let bytes = std::slice::from_raw_parts(chunk.as_ptr() as *const u8, chunk.len() * 2);
                     let t = out_t + (n as i64) * SEC / 10;
@@ -908,23 +914,31 @@ impl EncoderGate {
 /// encoder refuses both with "The parameter is incorrect".
 unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64) -> Result<IMFSample> {
     let size = (w * h * 3 / 2) as usize;
-    let mut data = vec![0u8; size];
-    let buf = sample.GetBufferByIndex(0)?;
-    let mut copied = false;
-    if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-        // The buffer knows its own plane layout: let it pack the frame.
+    let src = sample.GetBufferByIndex(0)?;
+    if let Ok(b2) = src.cast::<IMF2DBuffer>() {
+        // The buffer knows its own plane layout: let it pack the frame
+        // straight into the new sample's memory (one copy, no temporary).
         if b2.GetContiguousLength().map(|n| n as usize == size).unwrap_or(false) {
-            copied = b2.ContiguousCopyTo(&mut data).is_ok();
+            let dst = MFCreateMemoryBuffer(size as u32)?;
+            let mut ptr = std::ptr::null_mut();
+            dst.Lock(&mut ptr, None, None)?;
+            let ok = b2.ContiguousCopyTo(std::slice::from_raw_parts_mut(ptr, size)).is_ok();
+            dst.Unlock()?;
+            if ok {
+                dst.SetCurrentLength(size as u32)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&dst)?;
+                s.SetSampleTime(time)?;
+                s.SetSampleDuration(dur)?;
+                return Ok(s);
+            }
         }
     }
-    if !copied {
-        let bytes = mf::sample_bytes(sample)?;
-        if bytes.len() < size {
-            return Err(anyhow!("frame is {} bytes, expected {size}", bytes.len()));
-        }
-        data.copy_from_slice(&bytes[..size]);
+    let bytes = mf::sample_bytes(sample)?;
+    if bytes.len() < size {
+        return Err(anyhow!("frame is {} bytes, expected {size}", bytes.len()));
     }
-    mf::sample_from_bytes(&data, time, dur)
+    mf::sample_from_bytes(&bytes[..size], time, dur)
 }
 
 /// A background export the UI can watch.

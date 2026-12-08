@@ -4,6 +4,7 @@
 
 pub mod app_icon;
 mod clips;
+mod coin;
 mod editor;
 mod images;
 pub mod icons;
@@ -85,6 +86,8 @@ pub struct AppView {
     /// The user stopped recording; don't restart it until they turn it on again.
     paused: bool,
     toast: Option<(String, bool, Instant)>,
+    /// The notice offers Undo for clips just deleted (`Library::staged`).
+    undo_toast: bool,
     autoclip: AutoClipper,
     event_stop: Option<Arc<AtomicBool>>,
     event_tx: async_channel::Sender<GameEvent>,
@@ -165,14 +168,11 @@ pub struct AppView {
     pub more_open: bool,
     /// A right-click menu: which clip, and where the mouse was.
     pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
-    pub confirm_delete: Option<PathBuf>,
     /// "Remove from Medal" was clicked once; a second click does it.
     pub confirm_unupload: Option<PathBuf>,
     /// Picking several clips on the Clips page (Select), and the ones picked.
     pub select_mode: bool,
     pub picked: std::collections::HashSet<PathBuf>,
-    /// "Delete" was pressed once for the picked clips (a second press deletes).
-    pub confirm_bulk_delete: bool,
     /// The clip tile being hovered, playing a muted preview.
     pub hover_preview: Option<clips::HoverPreview>,
     /// The big clip on the Clips page, playing muted while the window is focused.
@@ -209,6 +209,10 @@ pub struct AppView {
     last_disk_warning: Option<Instant>,
     last_unread: usize,
     ticks: u64,
+    /// The game the last background check found (see `detect_game`).
+    detected: Option<games::RunningGame>,
+    /// A background game check is running.
+    detecting: bool,
     /// Closed to the tray: the window is gone (and with it everything only
     /// the window needs); recording, hotkeys and the tray keep going.
     pub in_tray: bool,
@@ -375,6 +379,7 @@ impl AppView {
             manual: false,
             paused: false,
             toast: None,
+            undo_toast: false,
             autoclip: AutoClipper::new(),
             event_stop: None,
             event_tx,
@@ -419,11 +424,9 @@ impl AppView {
             hero_path: None,
             more_open: false,
             context_menu: None,
-            confirm_delete: None,
             confirm_unupload: None,
             select_mode: false,
             picked: Default::default(),
-            confirm_bulk_delete: false,
             folder_check_running: false,
             hover_preview: None,
             hero_preview: None,
@@ -448,6 +451,8 @@ impl AppView {
             last_disk_warning: None,
             last_unread: 0,
             ticks: 0,
+            detected: None,
+            detecting: false,
             in_tray: false,
             reopening: false,
             last_bounds: None,
@@ -652,6 +657,7 @@ impl AppView {
     pub fn restart_app(&mut self, cx: &mut Context<Self>) {
         let Ok(exe) = std::env::current_exe() else { return };
         self.recorder.stop();
+        self.finish_deletes(cx);
         match std::process::Command::new(exe).arg("--restarted").spawn() {
             Ok(_) => cx.quit(),
             Err(e) => self.notify(format!("Couldn't restart Luma: {e}"), false, cx),
@@ -667,6 +673,7 @@ impl AppView {
             return;
         };
         self.recorder.stop();
+        self.finish_deletes(cx);
         match crate::updater::apply(&dir, &[]) {
             Ok(()) => cx.quit(),
             Err(e) => self.notify(format!("Couldn't install the update: {e:#}"), false, cx),
@@ -745,6 +752,27 @@ impl AppView {
         .detach();
     }
 
+    /// Every 30 minutes in the tray. Nothing is drawn there, so nothing
+    /// should grow; this lets go of what still could over hours, and hands
+    /// memory freed since (by recording sessions starting and stopping, the
+    /// Medal page letting go of its data) back to Windows.
+    fn tray_upkeep(&mut self) {
+        // Finished uploads: their clips carry the Medal link now. Failed
+        // ones keep only the newest per clip (it shows the ✕).
+        let mut seen = std::collections::HashSet::new();
+        let mut keep: Vec<Upload> = Vec::new();
+        for u in self.uploads.drain(..).rev() {
+            let wanted = !u.done || (u.error.is_some() && seen.insert(u.path.clone()));
+            if wanted {
+                keep.push(u);
+            }
+        }
+        keep.reverse();
+        self.uploads = keep;
+        self.uploads.shrink_to_fit();
+        crate::system::trim_memory();
+    }
+
     /// A new window is showing the view again (shown from the tray).
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hwnd = crate::tray::hwnd_of(window);
@@ -783,7 +811,41 @@ impl AppView {
     }
 
     pub fn notify(&mut self, msg: impl Into<String>, ok: bool, cx: &mut Context<Self>) {
+        // Another notice replaces the one with Undo: the delete goes ahead.
+        if std::mem::take(&mut self.undo_toast) {
+            self.finish_deletes(cx);
+        }
         self.toast = Some((msg.into(), ok, Instant::now()));
+        cx.notify();
+    }
+
+    /// A notice with an Undo button, for clips just deleted.
+    pub fn notify_undo(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some((msg.into(), true, Instant::now()));
+        self.undo_toast = true;
+        cx.notify();
+    }
+
+    /// Sends the clips deleted a moment ago to the Recycle Bin (the time to
+    /// undo is over, or Luma is closing).
+    pub fn finish_deletes(&mut self, cx: &mut Context<Self>) {
+        self.undo_toast = false;
+        let (ok, failed) = self.library.commit_staged();
+        if ok > 0 {
+            self.forget_deleted_in_medal(cx);
+        }
+        if failed > 0 {
+            let what = if failed == 1 { "1 clip".to_string() } else { format!("{failed} clips") };
+            self.toast = Some((format!("Couldn't delete {what}: the file is in use"), false, Instant::now()));
+            cx.notify();
+        }
+    }
+
+    /// Brings back the clips deleted a moment ago.
+    pub fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        self.undo_toast = false;
+        let n = self.library.undo_staged();
+        self.toast = (n > 0).then(|| (if n == 1 { "Clip restored".to_string() } else { format!("{n} clips restored") }, true, Instant::now()));
         cx.notify();
     }
 
@@ -861,7 +923,7 @@ impl AppView {
         if !self.folder_check_running {
             self.folder_check_running = true;
             let dir = PathBuf::from(self.settings.clips_dir());
-            let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+            let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
             spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
                 this.folder_check_running = false;
                 if changed.unwrap_or(false) {
@@ -1061,7 +1123,7 @@ impl AppView {
             return;
         }
         let dir = PathBuf::from(self.settings.clips_dir());
-        let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+        let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
         spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
             if changed.unwrap_or(false) {
                 let dir = PathBuf::from(this.settings.clips_dir());
@@ -1162,10 +1224,42 @@ impl AppView {
         self.game.as_ref().map(|g| g.name.clone()).unwrap_or_default()
     }
 
+    /// Looks for a running game in the background: listing processes and
+    /// their windows can take long enough to stutter the window. A game
+    /// opening or closing is acted on as soon as the check finishes.
+    fn detect_game(&mut self, cx: &mut Context<Self>) {
+        if self.detecting {
+            return;
+        }
+        self.detecting = true;
+        let custom: Vec<(String, String)> = self.settings.custom_games.clone();
+        let unknown = self.settings.recording.record_unknown_games;
+        // Not `spawn_job`: that redraws the window after every check.
+        cx.spawn(async move |this, cx| {
+            let game = cx.background_executor().spawn(async move { games::detect(&custom, unknown) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.detecting = false;
+                let changed = game.as_ref().map(|g| g.pid) != this.game.as_ref().map(|g| g.pid);
+                this.detected = game;
+                if changed {
+                    this.tick(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
-        let custom: Vec<(String, String)> = self.settings.custom_games.clone();
-        let game = games::detect(&custom, self.settings.recording.record_unknown_games);
+        // Woke from a sleep Windows didn't announce: start recording afresh
+        // (below, this same tick), and hand back what the old one used.
+        if crate::capture::WOKE_UP.swap(false, Ordering::Relaxed) && self.recorder.is_recording() {
+            crate::paths::log("the PC slept while recording (no notice from Windows): restarting recording");
+            self.recorder.stop();
+            crate::system::trim_memory();
+        }
+        self.detect_game(cx);
+        let game = self.detected.clone();
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
         crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
@@ -1326,9 +1420,23 @@ impl AppView {
         if self.ticks % 60 == 30 {
             crate::paths::log(self.memory_report());
         }
-        // The Medal page reloads what it shows every 3 seconds while it's open.
+        // The Medal page checks every 3 seconds whether what it shows is
+        // older than its cache time (3 minutes); only then does it ask Medal.
         if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {
             self.medal.refresh_shown(cx);
+        }
+        // In the tray for hours: keep memory from creeping up.
+        if self.in_tray && self.ticks % 1800 == 900 {
+            self.tray_upkeep();
+        }
+        // A few minutes away from the Medal page (or in the tray): its data
+        // is let go (saved to disk first, read back when it's shown again).
+        if self.ticks % 5 == 2 {
+            self.medal.unload_if_away(self.page != Page::Medal || self.in_tray);
+        }
+        // What the Medal page fetched goes to disk once a minute (if it changed).
+        if self.ticks % 60 == 45 {
+            self.medal.save_disk_cache();
         }
         // New Medal notifications (checked every 3 minutes).
         if self.ticks % 180 == 90 && self.medal.signed_in() {
@@ -1357,6 +1465,9 @@ impl AppView {
         if let Some((_, _, at)) = &self.toast {
             if at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
+                if self.undo_toast {
+                    self.finish_deletes(cx);
+                }
                 cx.notify();
             }
         }
@@ -2148,12 +2259,39 @@ impl AppView {
             // occludes too: otherwise the root view takes the click for keyboard focus,
             // and Windows never gets it to start the drag.
             .child(div().absolute().top(px(4.)).left_0().right_0().bottom_0().occlude().window_control_area(WindowControlArea::Drag))
-            .child(
+            // The logo, or on the Medal page back and forward in its place.
+            // Both get the same width, so the tabs after them never shift.
+            .child(if self.page == Page::Medal && self.medal.signed_in() {
+                let arrow = |id: &'static str, name: &'static str, on: bool| {
+                    div()
+                        .id(id)
+                        .occlude()
+                        .size(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(99.))
+                        .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgb(PANEL_2))))
+                        .child(icons::icon(name, 18., rgb(if on { TEXT } else { BORDER_2 })))
+                };
                 div()
+                    .w(px(LOGO_W))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(arrow("medal-back", "chevron-left", self.medal.can_back()).on_click(cx.listener(|this, _, _, cx| this.medal_back(cx))))
+                    .child(arrow("medal-forward", "chevron-right", self.medal.can_forward()).on_click(cx.listener(|this, _, _, cx| this.medal_forward(cx))))
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(LOGO_W))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(19.))
+                    .whitespace_nowrap()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
                         // Your own icon (Settings → App → Look) comes first.
@@ -2161,8 +2299,9 @@ impl AppView {
                         (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
                         (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
-                    .child("Luma"),
-            )
+                    .child("Luma")
+                    .into_any_element()
+            })
             .child(
                 div()
                     .occlude()
@@ -2344,13 +2483,16 @@ impl Render for AppView {
         if self.page != Page::Clips {
             clips::hero_stop(self, window);
         }
+        if self.page != Page::Medal {
+            medal_page::leave(self, window);
+        }
         // The Clips page gets a scroll slider and middle-mouse autoscroll.
         let page_body = if self.page == Page::Clips {
             let tracked = scroll_body.track_scroll(&self.scroll.handle);
             scroller::wrap(self, tracked, window, cx)
         } else if self.page == Page::Medal {
             // The Medal page's top row (bell, your picture) stays put; the rest scrolls.
-            match medal_page::top_bar(self, cx) {
+            match medal_page::top_bar(self, window, cx) {
                 Some(bar) => div().flex_1().min_h(px(0.)).flex().flex_col().child(bar).child(scroll_body).into_any_element(),
                 None => scroll_body.into_any_element(),
             }
@@ -2389,6 +2531,21 @@ impl Render for AppView {
                         .child(icons::icon(if *ok { "check" } else { "x" }, 14., rgb(ON_ACCENT))),
                 )
                 .child(msg.clone())
+                .when(self.undo_toast, |d| {
+                    d.child(
+                        div()
+                            .id("toast-undo")
+                            .ml(px(4.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SURFACE)))
+                            .child("Undo")
+                            .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
+                    )
+                })
         });
         div()
             .size_full()
@@ -2400,6 +2557,17 @@ impl Render for AppView {
             .font_family(FONT)
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            // The mouse's back and forward buttons move through the Medal page's views.
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                if this.page == Page::Medal {
+                    this.medal_back(cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), cx.listener(|this, _, _, cx| {
+                if this.page == Page::Medal {
+                    this.medal_forward(cx);
+                }
+            }))
             // Editor keys: Space plays/pauses, Esc leaves the maximized video.
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 // Test builds: Ctrl+R restarts Luma (to try a fresh build or setting).
@@ -2407,6 +2575,14 @@ impl Render for AppView {
                 if e.keystroke.key == "r" && m.control && !m.shift && !m.alt && is_test_build() {
                     this.restart_app(cx);
                     return;
+                }
+                // Alt+Left / Alt+Right: back and forward on the Medal page.
+                if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
+                    match e.keystroke.key.as_str() {
+                        "left" => return this.medal_back(cx),
+                        "right" => return this.medal_forward(cx),
+                        _ => {}
+                    }
                 }
                 // Esc closes the clip popout (or its rename box first); Space
                 // plays or pauses its clip; the arrow keys go to the clip
@@ -2459,6 +2635,14 @@ impl Render for AppView {
                     clips::end_select(this);
                     cx.notify();
                     return;
+                }
+                // The grid's keys: focus ring, open, favourite, delete, search, pick all, undo.
+                if this.page == Page::Clips && this.rename.is_none() {
+                    let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                    let ctrl = e.keystroke.modifiers.control;
+                    if clips::handle_key(this, e.keystroke.key.as_str(), ctrl, typing, window, cx) {
+                        return;
+                    }
                 }
                 if this.page != Page::Editor || this.editor.is_none() {
                     return;
@@ -2609,6 +2793,10 @@ pub type Shared<T> = Arc<Mutex<T>>;
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
 /// with an accent edge and the letters in it (or your own picture, see
 /// `local_kit_badge`).
+/// The top bar's first slot: the logo (icon and "Luma"), or the Medal
+/// page's back and forward arrows.
+const LOGO_W: f32 = 88.;
+
 fn kit_badge(scale: f32) -> gpui::Div {
     if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {
         return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full());

@@ -251,6 +251,7 @@ impl Render for TrayMenu {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.act(window, cx, |a, cx| {
                             a.recorder.stop();
+                            a.finish_deletes(cx);
                             cx.quit();
                         })
                     })),
