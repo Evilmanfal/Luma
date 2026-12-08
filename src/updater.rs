@@ -37,6 +37,8 @@ const FILES: &[&str] = &["luma.exe"];
 /// accepting someone's releases, take their key out in the next release.
 const PUBLIC_KEYS: &[(&str, [u8; 32])] = &[
     ("Evilmanfal", include!("release_key.pub.in")),
+    // Cloody (GitHub kycloudy), added 2026-12-08.
+    ("kycloudy", include!("release_key_kycloudy.pub.in")),
 ];
 
 pub fn current() -> (u32, u32, u32) {
@@ -209,27 +211,127 @@ pub fn cleanup() {
 
 // ---- release signing (for publishing; not used by the app itself) ----
 
-/// `luma --new-release-key <key file>`: makes the signing key (once) and
-/// prints the public key to build into Luma.
+/// Private signing keys are only ever stored encrypted with a passphrase:
+/// `LUMAKEY1`, PBKDF2 rounds (u32), salt (16), nonce (12), then the PKCS#8
+/// key sealed with AES-256-GCM under a key derived from the passphrase
+/// (PBKDF2-HMAC-SHA256). Without the passphrase the file is useless.
+const KEY_MAGIC: &[u8; 8] = b"LUMAKEY1";
+const KEY_ROUNDS: u32 = 600_000;
+/// Shortest passphrase accepted for a new or newly encrypted key.
+const MIN_PASSPHRASE: usize = 12;
+
+/// The passphrase, from `LUMA_KEY_PASSPHRASE` (release.ps1 asks for it and
+/// hands it over that way: never on the command line, where other programs
+/// can read it).
+fn passphrase() -> Result<String> {
+    std::env::var("LUMA_KEY_PASSPHRASE").ok().filter(|p| !p.is_empty()).ok_or_else(|| anyhow!("no passphrase given (run it through release.ps1, which asks for it)"))
+}
+
+fn derive(pass: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    let rounds = std::num::NonZeroU32::new(rounds.max(1)).unwrap();
+    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, rounds, salt, pass.as_bytes(), &mut key);
+    key
+}
+
+fn seal_key(pkcs8: &[u8], pass: &str) -> Result<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::SecureRandom;
+    if pass.chars().count() < MIN_PASSPHRASE {
+        bail!("the passphrase must be at least {MIN_PASSPHRASE} characters");
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
+    rng.fill(&mut salt).map_err(|_| anyhow!("no randomness"))?;
+    rng.fill(&mut nonce).map_err(|_| anyhow!("no randomness"))?;
+    let mut k = derive(pass, &salt, KEY_ROUNDS);
+    let sealing = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k).map_err(|_| anyhow!("bad key"))?);
+    k.fill(0);
+    let mut body = pkcs8.to_vec();
+    sealing.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(KEY_MAGIC), &mut body).map_err(|_| anyhow!("couldn't encrypt the key"))?;
+    let mut out = KEY_MAGIC.to_vec();
+    out.extend_from_slice(&KEY_ROUNDS.to_le_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn open_key(file: &[u8], pass: &str) -> Result<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    if !file.starts_with(KEY_MAGIC) {
+        bail!("this key file isn't encrypted: encrypt it first (release.ps1 -EncryptKey, see RELEASING.md)");
+    }
+    let rest = &file[KEY_MAGIC.len()..];
+    if rest.len() < 4 + 16 + 12 + 16 {
+        bail!("the key file is damaged");
+    }
+    let rounds = u32::from_le_bytes(rest[..4].try_into().unwrap());
+    let (salt, nonce, body) = (&rest[4..20], &rest[20..32], &rest[32..]);
+    let mut k = derive(pass, salt, rounds);
+    let opening = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k).map_err(|_| anyhow!("bad key"))?);
+    k.fill(0);
+    let mut buf = body.to_vec();
+    let plain = opening
+        .open_in_place(Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow!("the key file is damaged"))?, Aad::from(KEY_MAGIC), &mut buf)
+        .map_err(|_| anyhow!("wrong passphrase (or the key file is damaged)"))?;
+    Ok(plain.to_vec())
+}
+
+/// Writes `data` over `path` by way of a temporary file, so a failure never
+/// leaves half a key.
+fn write_key_file(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("key.new");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// `luma --new-release-key <key file>`: makes a signing key, stored
+/// encrypted with the passphrase, and returns the public key to build into
+/// Luma.
 pub fn new_key(path: &Path) -> Result<String> {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     if path.exists() {
         bail!("{} already exists; not replacing a signing key", path.display());
     }
+    let pass = passphrase()?;
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("couldn't make a key"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, pkcs8.as_ref())?;
+    write_key_file(path, &seal_key(pkcs8.as_ref(), &pass)?)?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| anyhow!("bad key"))?;
     Ok(pair.public_key().as_ref().iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", "))
+}
+
+/// `luma --encrypt-release-key <key file>`: encrypts an older, unencrypted
+/// key file in place with the passphrase. The plain bytes are overwritten
+/// first (an SSD may still keep an old copy, and so does any backup).
+pub fn encrypt_key(path: &Path) -> Result<()> {
+    use ring::signature::Ed25519KeyPair;
+    let plain = std::fs::read(path)?;
+    if plain.starts_with(KEY_MAGIC) {
+        bail!("{} is already encrypted", path.display());
+    }
+    Ed25519KeyPair::from_pkcs8(&plain).map_err(|_| anyhow!("{} isn't a signing key", path.display()))?;
+    let sealed = seal_key(&plain, &passphrase()?)?;
+    // Check it opens again before the plain key goes.
+    if open_key(&sealed, &passphrase()?)? != plain {
+        bail!("the encrypted key didn't check out; nothing changed");
+    }
+    std::fs::write(path, vec![0u8; plain.len()])?;
+    write_key_file(path, &sealed)
 }
 
 /// `luma --sign-release <key file> <files…>`: writes `<file>.sig` next to each.
 pub fn sign_files(key: &Path, files: &[PathBuf]) -> Result<()> {
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(key)?).map_err(|_| anyhow!("bad key file"))?;
+    let mut pkcs8 = open_key(&std::fs::read(key)?, &passphrase()?)?;
+    let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("bad key file"));
+    pkcs8.fill(0);
+    let pair = pair?;
     if !PUBLIC_KEYS.iter().any(|(_, k)| pair.public_key().as_ref() == k) {
         bail!("this key isn't one of the release keys built into Luma (see RELEASING.md)");
     }
@@ -247,6 +349,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keys_are_encrypted() {
+        use ring::signature::Ed25519KeyPair;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pass = "correct horse battery";
+        let sealed = seal_key(pkcs8.as_ref(), pass).unwrap();
+        // The key's bytes don't appear in the file.
+        assert!(!sealed.windows(16).any(|w| pkcs8.as_ref().windows(16).any(|p| p == w)));
+        assert_eq!(open_key(&sealed, pass).unwrap(), pkcs8.as_ref());
+        // Wrong passphrase, a changed byte, or a plain key file: refused.
+        assert!(open_key(&sealed, "correct horse batterY").is_err());
+        let mut bent = sealed.clone();
+        *bent.last_mut().unwrap() ^= 1;
+        assert!(open_key(&bent, pass).is_err());
+        assert!(open_key(pkcs8.as_ref(), pass).is_err());
+        // Too short a passphrase.
+        assert!(seal_key(pkcs8.as_ref(), "short").is_err());
+    }
+
+    #[test]
     fn any_listed_key_signs() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let rng = ring::rand::SystemRandom::new();
@@ -261,7 +383,18 @@ mod tests {
         assert!(verify_with(&keys, data, outsider.sign(data).as_ref()).is_err());
         assert!(verify_with(&keys, b"tampered", a.sign(data).as_ref()).is_err());
         // The built-in list has Luma's own key.
-        assert!(PUBLIC_KEYS.iter().any(|(who, _)| *who == "Evilmanfal"));
+        // The built-in list has both maintainers' keys, each a valid Ed25519 key.
+        for who in ["Evilmanfal", "kycloudy"] {
+            assert!(PUBLIC_KEYS.iter().any(|(w, _)| *w == who), "{who} missing");
+        }
+        for (who, key) in PUBLIC_KEYS {
+            let sig = a.sign(data);
+            // A real key just says "not mine"; a malformed one would too, so
+            // also check it isn't all zeros or a repeat of another.
+            assert!(verify_with(&[(*who, *key)], data, sig.as_ref()).is_err());
+            assert!(key.iter().any(|b| *b != 0));
+        }
+        assert_ne!(PUBLIC_KEYS[0].1, PUBLIC_KEYS[1].1);
     }
 
     #[test]

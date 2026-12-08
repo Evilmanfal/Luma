@@ -266,6 +266,12 @@ fn main() {
         let _ = std::fs::write(key.with_extension("pub.txt"), out);
         return;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--encrypt-release-key") {
+        let key = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+        let r = updater::encrypt_key(&key);
+        let _ = std::fs::write(key.with_extension("encrypt.txt"), format!("{r:?}"));
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--sign-release") {
         let key = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
         let files: Vec<std::path::PathBuf> = args.iter().skip(3).map(std::path::PathBuf::from).collect();

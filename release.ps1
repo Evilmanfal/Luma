@@ -4,14 +4,21 @@
 #
 #   .\release.ps1 -Version 0.2.19 -Key C:\Users\you\.luma\release-signing.key -Notes notes.md
 #   .\release.ps1 -Version 0.2.19 -Key ... -Notes notes.md -Publish
+#   .\release.ps1 -NewKey C:\Users\you\.luma\release-signing.key      (once: a new signing key)
+#   .\release.ps1 -EncryptKey C:\Users\you\.luma\release-signing.key  (once: encrypt an older key)
 #
 # -Notes is a Markdown file with just the "what's new" bullets; the install
 # and known-limits text around them is added here, the same for every release.
+# Signing keys are stored encrypted; the passphrase is asked for here and
+# handed to luma.exe for that one step only.
+[CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
-    [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][string]$Key,
-    [Parameter(Mandatory)][string]$Notes,
-    [switch]$Publish
+    [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Version,
+    [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Key,
+    [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Notes,
+    [Parameter(ParameterSetName = 'Release')][switch]$Publish,
+    [Parameter(Mandatory, ParameterSetName = 'NewKey')][string]$NewKey,
+    [Parameter(Mandatory, ParameterSetName = 'EncryptKey')][string]$EncryptKey
 )
 # Each step's result is checked below. (No ErrorActionPreference 'Stop':
 # cargo writes its progress to stderr, which that turns into a failure.)
@@ -20,10 +27,57 @@ Set-Location $PSScriptRoot
 function Fail($msg) { Write-Host "release: $msg" -ForegroundColor Red; exit 1 }
 function Step($msg) { Write-Host "== $msg" -ForegroundColor Cyan }
 
+# Asks for the key's passphrase (twice when setting one). Typed, not shown.
+function Read-Passphrase([string]$prompt, [switch]$Confirm) {
+    $plain = { param($s) $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) } }
+    $p = & $plain (Read-Host $prompt -AsSecureString)
+    if ($Confirm) {
+        if ($p.Length -lt 12) { Fail "use at least 12 characters" }
+        if ((& $plain (Read-Host 'Type it again' -AsSecureString)) -ne $p) { Fail "the two didn't match" }
+    }
+    return $p
+}
+
+# Runs luma.exe with the passphrase in its environment for that run only
+# (never on its command line, where other programs could read it).
+function Invoke-WithPassphrase([string]$pass, [string[]]$arguments) {
+    $env:LUMA_KEY_PASSPHRASE = $pass
+    try { Start-Process target\release\luma.exe -ArgumentList $arguments -Wait }
+    finally { Remove-Item Env:LUMA_KEY_PASSPHRASE -ErrorAction SilentlyContinue }
+}
+
+if ($PSCmdlet.ParameterSetName -ne 'Release') {
+    if (-not (Test-Path target\release\luma.exe)) { Fail "build Luma first: .\build.ps1 build -Release" }
+    if ($NewKey) {
+        $path = [IO.Path]::GetFullPath($NewKey)
+        if (Test-Path $path) { Fail "$path already exists" }
+        New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+        $pass = Read-Passphrase 'Choose a passphrase for your signing key (12+ characters, keep it somewhere safe)' -Confirm
+        Invoke-WithPassphrase $pass @('--new-release-key', "`"$path`"")
+        $out = Get-Content ([IO.Path]::ChangeExtension($path, 'pub.txt')) -Raw
+        if ($out -match '^error') { Fail $out }
+        Step "Encrypted key written to $path"
+        Write-Host "Your public key (send this line to Evilmanfal; never the .key file):"
+        Write-Host $out
+    } else {
+        $path = (Resolve-Path $EncryptKey).Path
+        $pass = Read-Passphrase 'Choose a passphrase for this signing key (12+ characters, keep it somewhere safe)' -Confirm
+        Invoke-WithPassphrase $pass @('--encrypt-release-key', "`"$path`"")
+        $result = [IO.Path]::ChangeExtension($path, 'encrypt.txt')
+        $out = Get-Content $result -Raw
+        Remove-Item $result -ErrorAction SilentlyContinue
+        if ($out -notmatch '^Ok') { Fail $out }
+        Step "$path is now encrypted. Replace any backup copies of the old file with this one."
+    }
+    exit 0
+}
+
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "version must look like 0.2.19" }
 if (-not (Test-Path $Key)) { Fail "no key file at $Key" }
 if (-not (Test-Path $Notes)) { Fail "no notes file at $Notes" }
 $tag = "v$Version"
+# Asked first, so the build doesn't stop halfway to wait for it.
+$pass = Read-Passphrase "Passphrase for $Key"
 if ($Publish) {
     if (git status --porcelain --untracked-files=no) { Fail "commit or stash your changes first (git status)" }
     git fetch origin main --quiet
@@ -57,7 +111,8 @@ Copy-Item $dll.FullName dist\luma_hook.dll -Force -ErrorAction Stop
 Step "Sign"
 Remove-Item dist\*.sig -ErrorAction SilentlyContinue
 $keyPath = (Resolve-Path $Key).Path
-Start-Process target\release\luma.exe -ArgumentList '--sign-release', "`"$keyPath`"", "`"$PSScriptRoot\dist\luma.exe`"", "`"$PSScriptRoot\dist\luma_hook.dll`"" -Wait
+Invoke-WithPassphrase $pass @('--sign-release', "`"$keyPath`"", "`"$PSScriptRoot\dist\luma.exe`"", "`"$PSScriptRoot\dist\luma_hook.dll`"")
+$pass = $null
 $signed = Get-Content ([IO.Path]::ChangeExtension($keyPath, 'sign.txt')) -Raw
 if ($signed -notmatch '^Ok') { Fail "signing failed: $signed" }
 if (-not (Test-Path dist\luma.exe.sig) -or -not (Test-Path dist\luma_hook.dll.sig)) { Fail "signatures are missing" }
