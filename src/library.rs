@@ -243,12 +243,20 @@ impl Library {
 
     /// Sends a clip to the Recycle Bin and forgets it.
     pub fn delete(&mut self, path: &Path) -> bool {
+        let ok = self.delete_unsaved(path);
+        if ok {
+            self.save();
+        }
+        ok
+    }
+
+    /// `delete` without writing library.json, for deleting many at once.
+    fn delete_unsaved(&mut self, path: &Path) -> bool {
         let ok = recycle(path);
         if ok {
             self.clips.retain(|c| c.path != path);
             let _ = std::fs::remove_file(crate::media::thumb_path(path));
             self.deleted.push(path.to_path_buf());
-            self.save();
         }
         ok
     }
@@ -259,9 +267,12 @@ impl Library {
     pub fn deleted_in_medal(&mut self, gone: &[PathBuf]) -> usize {
         let mut n = 0;
         for p in gone {
-            if self.clips.iter().any(|c| &c.path == p && c.in_medal.is_some()) && p.exists() && self.delete(p) {
+            if self.clips.iter().any(|c| &c.path == p && c.in_medal.is_some()) && p.exists() && self.delete_unsaved(p) {
                 n += 1;
             }
+        }
+        if n > 0 {
+            self.save();
         }
         n
     }
@@ -289,21 +300,32 @@ impl Library {
             return 0;
         }
         let limit = limit_gb as u64 * 1_000_000_000;
+        let mut total = self.total_bytes();
+        if total <= limit {
+            return 0;
+        }
+        // Oldest first: one sort instead of a search per deleted clip.
+        let mut victims: Vec<(i64, PathBuf, u64)> = self
+            .clips
+            .iter()
+            .filter(|c| !c.favorite && c.source != "medal" && (!only_long || c.trigger == "session"))
+            .map(|c| (c.created, c.path.clone(), c.size_bytes))
+            .collect();
+        victims.sort_by_key(|v| v.0);
         let mut deleted = 0;
-        while self.total_bytes() > limit {
-            let victim = self
-                .clips
-                .iter()
-                .filter(|c| !c.favorite && c.source != "medal" && (!only_long || c.trigger == "session"))
-                .min_by_key(|c| c.created)
-                .map(|c| c.path.clone());
-            let Some(v) = victim else { break };
-            if !self.delete(&v) {
+        for (_, v, size) in victims {
+            if total <= limit {
+                break;
+            }
+            if !self.delete_unsaved(&v) {
                 // Can't delete it (in use?): forget it for this pass.
                 self.clips.retain(|c| c.path != v);
             }
+            total = total.saturating_sub(size);
             deleted += 1;
         }
+        // library.json written once, not once per clip.
+        self.save();
         deleted
     }
 
@@ -440,8 +462,14 @@ pub fn human_size(bytes: u64) -> String {
 pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
     let mut files = Vec::new();
     collect(dir, 0, &mut files);
-    let set: std::collections::HashSet<&PathBuf> = known.iter().collect();
-    files.iter().any(|f| !f.to_string_lossy().ends_with(".part.mp4") && !set.contains(f)) || known.iter().any(|p| !p.exists())
+    let known_set: std::collections::HashSet<&PathBuf> = known.iter().collect();
+    if files.iter().any(|f| !f.to_string_lossy().ends_with(".part.mp4") && !known_set.contains(f)) {
+        return true;
+    }
+    // The walk just saw these: only files it didn't see (the Medal app's,
+    // outside the clips folder) need a check of their own.
+    let found: std::collections::HashSet<&PathBuf> = files.iter().collect();
+    known.iter().any(|p| !found.contains(p) && !p.exists())
 }
 
 #[cfg(test)]

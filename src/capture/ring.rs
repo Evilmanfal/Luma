@@ -56,14 +56,9 @@ impl Track {
                 break;
             }
             // For video, only drop up to the next keyframe that is still old enough.
-            let next_key_ok = self
-                .packets
-                .iter()
-                .skip(1)
-                .find(|p| p.key)
-                .map(|k| newest - k.time >= keep)
-                .unwrap_or(false);
-            if !front.key || next_key_ok {
+            // (Only looked for when the front is a keyframe: a scan per packet.)
+            let droppable = !front.key || self.packets.iter().skip(1).find(|p| p.key).map(|k| newest - k.time >= keep).unwrap_or(false);
+            if droppable {
                 let p = self.packets.pop_front().unwrap();
                 self.bytes -= p.data.len();
             } else {

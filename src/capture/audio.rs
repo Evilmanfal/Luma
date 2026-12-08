@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use windows::core::Interface;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
@@ -70,9 +70,26 @@ unsafe fn read_format(p: *const WAVEFORMATEX) -> Format {
         let ext = &*(p as *const WAVEFORMATEXTENSIBLE);
         let sub = ext.SubFormat;
         float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        let _ = sub == KSDATAFORMAT_SUBTYPE_PCM;
     }
     Format { rate: f.nSamplesPerSec, channels: f.nChannels, float, bits: f.wBitsPerSample }
+}
+
+impl Format {
+    /// Sample `idx` of a buffer in this format, as -1..1. Unknown formats read as silence.
+    #[inline]
+    unsafe fn sample(&self, data: *const u8, idx: usize) -> f32 {
+        match (self.float, self.bits) {
+            (true, 32) => *(data as *const f32).add(idx),
+            (_, 16) => *(data as *const i16).add(idx) as f32 / 32768.0,
+            (false, 32) => *(data as *const i32).add(idx) as f32 / 2147483648.0,
+            (_, 24) => {
+                let p = data.add(idx * 3);
+                let v = ((*p as i32) << 8 | (*p.add(1) as i32) << 16 | (*p.add(2) as i32) << 24) >> 8;
+                v as f32 / 8388608.0
+            }
+            _ => 0.0,
+        }
+    }
 }
 
 /// Linear resampler to 48 kHz stereo f32.
@@ -393,11 +410,13 @@ impl Denoise {
             self.input.push((s[0] + s[1]) * 0.5 * 32768.0);
         }
         let mut out = [0f32; N];
-        while self.input.len() >= N {
-            let frame: Vec<f32> = self.input.drain(..N).collect();
-            self.state.process_frame(&mut out, &frame);
+        let mut used = 0;
+        while self.input.len() - used >= N {
+            self.state.process_frame(&mut out, &self.input[used..used + N]);
             self.output.extend(out.iter().map(|v| v / 32768.0));
+            used += N;
         }
+        self.input.drain(..used);
         for s in block.iter_mut() {
             let v = self.output.pop_front().unwrap_or(0.0);
             *s = [v, v];
@@ -457,29 +476,16 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 let ch = fmt.channels.max(1) as usize;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                for i in 0..frames as usize {
-                    let get = |c: usize| -> f32 {
-                        if silent {
-                            return 0.0;
-                        }
-                        let idx = i * ch + c.min(ch - 1);
-                        if fmt.float && fmt.bits == 32 {
-                            *(data as *const f32).add(idx)
-                        } else if fmt.bits == 16 {
-                            *(data as *const i16).add(idx) as f32 / 32768.0
-                        } else if fmt.bits == 32 {
-                            *(data as *const i32).add(idx) as f32 / 2147483648.0
-                        } else if fmt.bits == 24 {
-                            let p = (data as *const u8).add(idx * 3);
-                            let v = ((*p as i32) << 8 | (*p.add(1) as i32) << 16 | (*p.add(2) as i32) << 24) >> 8;
-                            v as f32 / 8388608.0
-                        } else {
-                            0.0
-                        }
-                    };
-                    let (l, r) = if ch == 1 { (get(0), get(0)) } else { (get(0), get(1)) };
-                    // Mono mic: both channels get the average (a one-sided mic is heard on both sides).
-                    stereo.push(if cfg.mono { [(l + r) * 0.5; 2] } else { [l, r] });
+                if silent {
+                    stereo.resize(stereo.len() + frames as usize, [0.0; 2]);
+                } else {
+                    let right = 1.min(ch - 1);
+                    stereo.reserve(frames as usize);
+                    for i in 0..frames as usize {
+                        let (l, r) = (fmt.sample(data, i * ch), fmt.sample(data, i * ch + right));
+                        // Mono mic: both channels get the average (a one-sided mic is heard on both sides).
+                        stereo.push(if cfg.mono { [(l + r) * 0.5; 2] } else { [l, r] });
+                    }
                 }
                 cap.ReleaseBuffer(frames)?;
             }
@@ -529,9 +535,8 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 if let Some(m) = &cfg.mix {
                     let mut q = m.lock();
                     q.extend(at48.iter().copied());
-                    while q.len() > RATE as usize {
-                        q.pop_front();
-                    }
+                    let excess = q.len().saturating_sub(RATE as usize);
+                    q.drain(..excess);
                 }
                 written += at48.len() as i64;
                 continue;
@@ -551,12 +556,14 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 pending.push((s[1].clamp(-1.0, 1.0) * 32767.0) as i16);
             }
             let Some(enc) = aac.as_mut() else { continue };
-            while pending.len() >= chunk {
-                let block: Vec<i16> = pending.drain(..chunk).collect();
+            let mut used = 0;
+            while pending.len() - used >= chunk {
                 let time = written * SEC / RATE as i64;
-                enc.encode(&block, time, &mut packets)?;
+                enc.encode(&pending[used..used + chunk], time, &mut packets)?;
+                used += chunk;
                 written += (chunk / CHANNELS as usize) as i64;
             }
+            pending.drain(..used);
             if !packets.is_empty() {
                 let mut r = ring.lock();
                 let keep = r.keep;
@@ -609,18 +616,8 @@ unsafe fn monitor_loop(cfg: &AudioConfig, shared: &AudioShared, running: &Atomic
             let mut flags = 0u32;
             cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 {
-                let samples = frames as usize * ch;
-                for idx in 0..samples {
-                    let v = if fmt.float && fmt.bits == 32 {
-                        *(data as *const f32).add(idx)
-                    } else if fmt.bits == 16 {
-                        *(data as *const i16).add(idx) as f32 / 32768.0
-                    } else if fmt.bits == 32 {
-                        *(data as *const i32).add(idx) as f32 / 2147483648.0
-                    } else {
-                        0.0
-                    };
-                    peak = peak.max(v.abs());
+                for idx in 0..frames as usize * ch {
+                    peak = peak.max(fmt.sample(data, idx).abs());
                 }
             }
             cap.ReleaseBuffer(frames)?;
