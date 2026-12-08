@@ -809,13 +809,22 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 cx,
                 move || {
                     let c = crate::medal::Client::snapshot(&client);
-                    Ok((c.following_feed(30)?, c.my_clips(crate::medal::PAGE, 0).unwrap_or_default()))
+                    // The people you follow, asked for directly: Medal's
+                    // following feed can come back empty even when they
+                    // have posts (it did for an account following 7).
+                    let follows = c.following().unwrap_or_default();
+                    let feed = match c.following_feed(30) {
+                        Ok(f) => f,
+                        Err(e) if follows.is_empty() => return Err(e),
+                        Err(_) => Vec::new(),
+                    };
+                    Ok((feed, c.my_clips(crate::medal::PAGE, 0).unwrap_or_default(), follows))
                 },
-                move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>)>, cx| {
+                move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>, Vec<crate::medal::User>)>, cx| {
                     this.medal.busy_refresh = false;
                     match r {
-                        Ok((feed, mine)) => {
-                            fetch_feed_more(this, &feed, cx);
+                        Ok((feed, mine, follows)) => {
+                            fetch_feed_more(this, &feed, &follows, cx);
                             // Your newest clips go in front of the whole list, if it's loaded.
                             let mine = match &this.medal.mine {
                                 Load::Ready(old) => merge_newest(old, mine),
@@ -2777,10 +2786,14 @@ fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
     };
     let me = this.medal.user.clone();
     let mut posts: Vec<(Content, bool)> = Vec::new();
-    for c in mine {
+    // Like Medal's own feed: only what's posted publicly. Your clips that
+    // are link-only or not posted (most of them, usually) stay on your
+    // profile's tabs.
+    let posted = |c: &Content| matches!(c.privacy, None | Some(0));
+    for c in mine.into_iter().filter(|c| posted(c)) {
         posts.push((c, true));
     }
-    for c in feed.into_iter().chain(this.medal.feed_more.iter().cloned()) {
+    for c in feed.into_iter().chain(this.medal.feed_more.iter().cloned()).filter(|c| posted(c)) {
         if !posts.iter().any(|(p, _)| p.id == c.id) {
             let own = me.as_ref().map(|u| u.id == c.author_id).unwrap_or(false);
             posts.push((c, own));
@@ -3015,8 +3028,8 @@ const FEED_PER_PERSON: u32 = 10;
 /// Fetches the recent uploads of everyone in the following feed, when the
 /// feed changed (someone posted) or a minute went by; the feed shows them
 /// with your own, newest first.
-fn fetch_feed_more(this: &mut AppView, feed: &[Content], cx: &mut Context<AppView>) {
-    let mut key: Vec<String> = feed.iter().map(|c| c.id.clone()).collect();
+fn fetch_feed_more(this: &mut AppView, feed: &[Content], follows: &[crate::medal::User], cx: &mut Context<AppView>) {
+    let mut key: Vec<String> = feed.iter().map(|c| c.id.clone()).chain(follows.iter().map(|u| format!("user:{}", u.id))).collect();
     key.sort();
     // It asks Medal once per person followed: only when someone posts, or
     // once the cache is old.
@@ -3026,6 +3039,12 @@ fn fetch_feed_more(this: &mut AppView, feed: &[Content], cx: &mut Context<AppVie
     }
     // Each person once, with the name and picture the feed gave for them.
     let mut people: Vec<(String, String, String)> = Vec::new();
+    // Everyone you follow, then anyone else the feed brought in.
+    for u in follows {
+        if !u.id.is_empty() && !people.iter().any(|p| p.0 == u.id) {
+            people.push((u.id.clone(), u.display_name.clone(), u.avatar.clone()));
+        }
+    }
     for c in feed {
         if !c.author_id.is_empty() && !people.iter().any(|p| p.0 == c.author_id) {
             people.push((c.author_id.clone(), c.author.clone(), c.author_avatar.clone()));
