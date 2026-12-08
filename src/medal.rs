@@ -684,6 +684,9 @@ mod tests {
 }
 
 
+/// Clips asked for at once: lists load a page at a time.
+pub const PAGE: u32 = 50;
+
 fn privacy_code(p: &str) -> u32 {
     match p {
         "public" => 0,

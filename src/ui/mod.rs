@@ -2441,13 +2441,16 @@ impl Render for AppView {
         if self.page != Page::Clips {
             clips::hero_stop(self, window);
         }
+        if self.page != Page::Medal {
+            medal_page::leave(self, window);
+        }
         // The Clips page gets a scroll slider and middle-mouse autoscroll.
         let page_body = if self.page == Page::Clips {
             let tracked = scroll_body.track_scroll(&self.scroll.handle);
             scroller::wrap(self, tracked, window, cx)
         } else if self.page == Page::Medal {
             // The Medal page's top row (bell, your picture) stays put; the rest scrolls.
-            match medal_page::top_bar(self, cx) {
+            match medal_page::top_bar(self, window, cx) {
                 Some(bar) => div().flex_1().min_h(px(0.)).flex().flex_col().child(bar).child(scroll_body).into_any_element(),
                 None => scroll_body.into_any_element(),
             }

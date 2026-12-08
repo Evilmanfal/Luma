@@ -45,8 +45,44 @@ pub enum View {
     Profile(String),
 }
 
-/// How many of your own clips are fetched for the dashboard and its views.
-const MINE_LIMIT: u32 = 50;
+/// The widest the Medal page's content gets: wider windows centre it.
+const PAGE_MAX_W: f32 = 1240.;
+/// Space either side of the page's content.
+const PAGE_PAD: f32 = 28.;
+
+/// How wide the page's content is in this window.
+fn content_w(window: &gpui::Window) -> f32 {
+    (f32::from(window.viewport_size().width) - 2. * PAGE_PAD).clamp(280., PAGE_MAX_W)
+}
+
+/// Columns of at least `min` px that fill `avail` px with `gap` between
+/// them: (how many, each one's width). Widths are rounded down, so a row
+/// never comes out a pixel too wide and wraps.
+fn columns(avail: f32, min: f32, gap: f32, most: usize) -> (usize, f32) {
+    let n = (((avail + gap) / (min + gap)).floor() as usize).clamp(1, most.max(1));
+    (n, ((avail - gap * (n - 1) as f32) / n as f32).floor())
+}
+
+/// Clip cards: at least this wide, more of them across as the window grows.
+const CARD_MIN_W: f32 = 250.;
+const CARD_GAP: f32 = 14.;
+
+/// Puts a fresh first page of a list in front of the clips already
+/// loaded: new clips are added, changed ones updated, and ones gone from
+/// that page's span (deleted, or made private) dropped.
+fn merge_newest(old: &[Content], page: Vec<Content>) -> Vec<Content> {
+    let full_page = page.len() as u32 >= crate::medal::PAGE;
+    let oldest = page.iter().map(|c| c.created).min().unwrap_or(i64::MAX);
+    // A short page is the whole list; a full one covers back to its oldest clip.
+    let covered = |c: &Content| !full_page || c.created >= oldest;
+    let mut out = page;
+    for c in old {
+        if !covered(c) && !out.iter().any(|p| p.id == c.id) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
 
 /// Your picture on the dashboard, turned like a coin: drag it sideways to
 /// spin it; let go and it keeps turning, slows down and settles face up or
@@ -160,6 +196,15 @@ pub struct MedalState {
     menu_open: bool,
     /// Requests from the last refresh still running (don't stack them up).
     busy_refresh: bool,
+    /// A page of a list being fetched (by `Tab`), so it isn't fetched twice at once.
+    paging: [bool; 5],
+    /// Every page of a list is loaded (by `Tab`).
+    all_loaded: [bool; 5],
+    /// A page failed to load (by `Tab`): not tried again before then.
+    more_after: [Option<std::time::Instant>; 5],
+    /// Where the end of a paged clip list was drawn last frame (its top, in
+    /// window pixels): near the bottom of the window, the next page loads.
+    list_end: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// More clips from the people you follow (their own recent uploads), for
     /// the feed: Medal's following feed only has each person's newest one.
     feed_more: Vec<Content>,
@@ -230,6 +275,10 @@ impl MedalState {
             popout: None,
             menu_open: false,
             busy_refresh: false,
+            paging: [false; 5],
+            all_loaded: [false; 5],
+            more_after: [None; 5],
+            list_end: Default::default(),
             feed_more: Vec::new(),
             feed_more_key: Vec::new(),
             feed_more_at: None,
@@ -299,7 +348,11 @@ impl MedalState {
             return;
         }
         let tab = self.tab;
-        load_tab(self, tab, cx);
+        // Paged lists: only their newest page is checked this often.
+        match tab {
+            Tab::Mine | Tab::Tagged => refresh_newest(self, tab, cx),
+            _ => load_tab(self, tab, cx),
+        }
     }
 
     pub fn on_open(&mut self, cx: &mut Context<AppView>) {
@@ -399,6 +452,136 @@ fn load_profile(m: &MedalState, cx: &mut Context<AppView>) {
     });
 }
 
+/// The list a paged `Tab` fills.
+fn paged_list(m: &mut MedalState, tab: Tab) -> &mut Load<Vec<Content>> {
+    if tab == Tab::Mine { &mut m.mine } else { &mut m.tagged }
+}
+
+/// A paged list's first page: loads it, or once loaded, merges it in (new
+/// clips in front, changed ones updated). Cheap enough to do every few
+/// seconds; the pages after it stay as they are.
+fn refresh_newest(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
+    if m.paging[tab as usize] {
+        return;
+    }
+    m.paging[tab as usize] = true;
+    if !matches!(paged_list(m, tab), Load::Ready(_)) {
+        *paged_list(m, tab) = Load::Loading;
+    }
+    let client = m.client.clone();
+    spawn_job(
+        cx,
+        move || {
+            let c = crate::medal::Client::snapshot(&client);
+            if tab == Tab::Mine { c.my_clips(crate::medal::PAGE, 0) } else { c.tagged_clips(crate::medal::PAGE, 0) }
+        },
+        move |this, r: anyhow::Result<Vec<Content>>, cx| {
+            let m = &mut this.medal;
+            m.paging[tab as usize] = false;
+            let first = !matches!(paged_list(m, tab), Load::Ready(_));
+            match r {
+                Ok(page) if first => {
+                    m.all_loaded[tab as usize] = (page.len() as u32) < crate::medal::PAGE;
+                    *paged_list(m, tab) = Load::Ready(page);
+                    cx.notify();
+                }
+                Ok(page) => {
+                    if let Load::Ready(old) = paged_list(m, tab) {
+                        let merged = merge_newest(old, page);
+                        if *old != merged {
+                            *old = merged;
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) if first => *paged_list(m, tab) = Load::Failed(format!("{e:#}")),
+                // A failed refresh keeps the list already shown.
+                Err(_) => {}
+            }
+        },
+    );
+}
+
+/// The next page of a paged list (scrolled near its end).
+fn load_more(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
+    let have = match paged_list(m, tab) {
+        Load::Ready(v) => v.len(),
+        _ => return,
+    };
+    let waiting = m.more_after[tab as usize].map(|t| std::time::Instant::now() < t).unwrap_or(false);
+    if m.paging[tab as usize] || m.all_loaded[tab as usize] || waiting {
+        return;
+    }
+    m.paging[tab as usize] = true;
+    let client = m.client.clone();
+    spawn_job(
+        cx,
+        move || {
+            let c = crate::medal::Client::snapshot(&client);
+            let offset = have as u32;
+            if tab == Tab::Mine { c.my_clips(crate::medal::PAGE, offset) } else { c.tagged_clips(crate::medal::PAGE, offset) }
+        },
+        move |this, r: anyhow::Result<Vec<Content>>, cx| {
+            let m = &mut this.medal;
+            m.paging[tab as usize] = false;
+            let page = match r {
+                Ok(page) => page,
+                Err(_) => {
+                    m.more_after[tab as usize] = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                    return;
+                }
+            };
+            // Measured again once the new clips are drawn.
+            m.list_end.set(None);
+            let short = (page.len() as u32) < crate::medal::PAGE;
+            let mut done = short;
+            if let Load::Ready(list) = paged_list(m, tab) {
+                // Trimmed or reloaded meanwhile: this page no longer follows on.
+                if list.len() != have {
+                    return;
+                }
+                let before = list.len();
+                for c in page {
+                    if !list.iter().any(|x| x.id == c.id) {
+                        list.push(c);
+                    }
+                }
+                // Only repeats: Medal has nothing after them.
+                done |= list.len() == before;
+            }
+            m.all_loaded[tab as usize] = done;
+            cx.notify();
+        },
+    );
+}
+
+/// Lets go of the coin's drawn picture (off the dashboard).
+fn drop_coin(this: &mut AppView, window: &mut gpui::Window) {
+    if let Some((_, _, picture)) = this.medal.coin_img.take() {
+        let _ = window.drop_image(picture);
+    }
+}
+
+/// Off the Medal page: lets go of what only it shows (the coin's picture,
+/// the clip lists' extra pages). Cheap when there's nothing to let go.
+pub fn leave(this: &mut AppView, window: &mut gpui::Window) {
+    drop_coin(this, window);
+    trim_list(&mut this.medal, Tab::Mine);
+    trim_list(&mut this.medal, Tab::Tagged);
+}
+
+/// Lets go of the pages after the first of a list no longer shown (they
+/// load again when scrolled to).
+fn trim_list(m: &mut MedalState, tab: Tab) {
+    if let Load::Ready(v) = paged_list(m, tab) {
+        if v.len() as u32 > crate::medal::PAGE {
+            v.truncate(crate::medal::PAGE as usize);
+            v.shrink_to_fit();
+            m.all_loaded[tab as usize] = false;
+        }
+    }
+}
+
 fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
     m.loaded_at[tab as usize] = Some(std::time::Instant::now());
     let client = m.client.clone();
@@ -413,13 +596,21 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 cx,
                 move || {
                     let c = crate::medal::Client::snapshot(&client);
-                    Ok((c.following_feed(30)?, c.my_clips(MINE_LIMIT, 0).unwrap_or_default()))
+                    Ok((c.following_feed(30)?, c.my_clips(crate::medal::PAGE, 0).unwrap_or_default()))
                 },
                 move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>)>, cx| {
                     this.medal.busy_refresh = false;
                     match r {
                         Ok((feed, mine)) => {
                             fetch_feed_more(this, &feed, cx);
+                            // Your newest clips go in front of the whole list, if it's loaded.
+                            let mine = match &this.medal.mine {
+                                Load::Ready(old) => merge_newest(old, mine),
+                                _ => {
+                                    this.medal.all_loaded[Tab::Mine as usize] = (mine.len() as u32) < crate::medal::PAGE;
+                                    mine
+                                }
+                            };
                             let changed = !matches!(&this.medal.feed, Load::Ready(v) if *v == feed) || !matches!(&this.medal.mine, Load::Ready(v) if *v == mine);
                             this.medal.feed = Load::Ready(feed);
                             this.medal.mine = Load::Ready(mine);
@@ -436,18 +627,8 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 },
             );
         }
-        Tab::Mine => {
-            if !matches!(m.mine, Load::Ready(_)) {
-                m.mine = Load::Loading;
-            }
-            spawn_job(cx, move || crate::medal::Client::snapshot(&client).my_clips(MINE_LIMIT, 0), move |this, r, _| this.medal.mine = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
-        }
-        Tab::Tagged => {
-            if !matches!(m.tagged, Load::Ready(_)) {
-                m.tagged = Load::Loading;
-            }
-            spawn_job(cx, move || crate::medal::Client::snapshot(&client).tagged_clips(MINE_LIMIT, 0), move |this, r, _| this.medal.tagged = r.map(Load::Ready).unwrap_or_else(|e| Load::Failed(fail(e))));
-        }
+        // Paged lists: the first page; once loaded, its newest page merged in.
+        Tab::Mine | Tab::Tagged => refresh_newest(m, tab, cx),
         Tab::Friends => {
             if !matches!(m.friends, Load::Ready(_)) {
                 m.friends = Load::Loading;
@@ -634,7 +815,15 @@ impl AppView {
         m.menu_open = false;
         m.notes_open = false;
         m.game = None;
-        match m.view().clone() {
+        m.list_end.set(None);
+        let view = m.view().clone();
+        if !matches!(view, View::Public | View::LinkOnly) {
+            trim_list(m, Tab::Mine);
+        }
+        if view != View::Tagged {
+            trim_list(m, Tab::Tagged);
+        }
+        match view {
             View::Profile(id) => {
                 if m.profile.as_ref().map(|p| p.id != id).unwrap_or(true) {
                     load_profile_view(self, id, cx);
@@ -658,29 +847,49 @@ pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
         // Not on the feed: the clip opened ahead for it isn't needed.
         drop_preloaded(this, window);
     }
+    if view != View::Dashboard {
+        drop_coin(this, window);
+    }
     // (The title, bell and your picture are in top_bar(), which stays put
     // above the scrolling page.)
+    let w = content_w(window);
     let body: AnyElement = match view {
-        View::Dashboard => dashboard(this, window, cx),
-        View::Tagged | View::Public | View::LinkOnly => clip_view(this, cx),
+        View::Dashboard => dashboard(this, w, window, cx),
+        View::Tagged | View::Public | View::LinkOnly => clip_view(this, w, window, cx),
         View::Feed => feed_view(this, window, cx),
         View::Friends => friends(this, cx),
         View::Notifications => notes_page(this, cx),
-        View::Profile(_) => profile_view(this, cx),
+        View::Profile(_) => profile_view(this, w, cx),
     };
+    // One column, centred in wide windows; the top bar lines up with it.
     div()
-        .px(px(28.)).pt(px(8.)).pb(px(24.))
+        .px(px(PAGE_PAD)).pt(px(8.)).pb(px(24.))
         .flex()
-        .flex_col()
-        .gap(px(14.))
-        .children(this.medal.error.clone().map(|e| muted(e).text_color(rgb(RED))))
-        .child(body)
+        .justify_center()
+        .child(
+            div()
+                .w(px(w))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .children(this.medal.error.clone().map(|e| muted(e).text_color(rgb(RED))))
+                .child(body),
+        )
         .into_any_element()
 }
 
 /// The Medal page's home: your profile card with the coin, and a tile for
 /// each view.
-fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    // Wide: the profile card beside the tiles. Narrow: the card on top,
+    // full width, and the tiles under it.
+    const CARD_W: f32 = 340.;
+    const SIDE_GAP: f32 = 20.;
+    const TILE_GAP: f32 = 12.;
+    let beside = avail >= CARD_W + SIDE_GAP + 3. * 180. + 2. * TILE_GAP;
+    let card_w = if beside { CARD_W } else { avail };
+    let tiles_w = if beside { avail - CARD_W - SIDE_GAP } else { avail };
+    let (per_row, tile_w) = columns(tiles_w, 170., TILE_GAP, 3);
     let streamer = this.settings.app.streamer_mode;
     let profile: AnyElement = match this.medal.user.clone() {
         None => muted("Loading your profile…").into_any_element(),
@@ -689,7 +898,7 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
             let stat = |n: i64, label: &'static str| div().flex().items_baseline().gap(px(5.)).child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child(count(n))).child(label);
             let handle = u.name.clone();
             div()
-                .w(px(340.))
+                .w(px(card_w))
                 .flex_none()
                 .px(px(24.))
                 .py(px(28.))
@@ -740,11 +949,12 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         Load::Ready(v) => Some(v.clone()),
         _ => None,
     };
+    let mine_all = this.medal.all_loaded[Tab::Mine as usize];
     let of_privacy = |p: u32| {
         mine.as_ref().map(|v| {
             let n = v.iter().filter(|c| c.privacy.unwrap_or(0) == p).count();
-            // Only the newest MINE_LIMIT are fetched.
-            if v.len() as u32 >= MINE_LIMIT { format!("{n}+") } else { n.to_string() }
+            // More may be on pages not loaded yet.
+            if mine_all { n.to_string() } else { format!("{n}+") }
         })
     };
     let friends = match &this.medal.friends {
@@ -755,7 +965,8 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         Load::Ready(v) => Some(v.clone()),
         _ => None,
     };
-    let tagged_n = tagged.as_ref().map(|v| if v.len() as u32 >= MINE_LIMIT { format!("{}+", v.len()) } else { v.len().to_string() });
+    let tagged_all = this.medal.all_loaded[Tab::Tagged as usize];
+    let tagged_n = tagged.as_ref().map(|v| if tagged_all { v.len().to_string() } else { format!("{}+", v.len()) });
     let notes = matches!(this.medal.notes, Load::Ready(_)).then(|| this.medal.unread().to_string());
     // (id, icon, its tile's colours (background, icon), title, count, view)
     let tiles = [
@@ -766,21 +977,17 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         ("tile-friends", "users", (BORDER_2, SOFT), "Friends", friends, View::Friends),
         ("tile-notes", "bell-2", (0x352c12, GOLD), "Notifications", notes, View::Notifications),
     ];
-    let mut rows = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(12.));
+    let mut rows = div().w(px(tiles_w)).flex_none().flex().flex_col().gap(px(TILE_GAP));
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() {
-        let mut row = div().flex().gap(px(12.));
-        for slot in 0..3 {
-            let Some((id, icon_name, (bg, fg), label, n, view)) = tiles.next() else {
-                // Keeps the last row's tiles as wide as the others.
-                row = row.child(div().id(SharedString::from(format!("tile-pad-{slot}"))).flex_1());
-                continue;
-            };
+        let mut row = div().flex().gap(px(TILE_GAP));
+        for _ in 0..per_row {
+            let Some((id, icon_name, (bg, fg), label, n, view)) = tiles.next() else { break };
             row = row.child(
                 div()
                     .id(id)
-                    .flex_1()
-                    .min_w(px(0.))
+                    .w(px(tile_w))
+                    .flex_none()
                     .min_h(px(150.))
                     .p(px(18.))
                     .flex()
@@ -825,14 +1032,16 @@ fn dashboard(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
                     .child("See all")
                     .on_click(cx.listener(|this, _, _, cx| this.medal_go(View::Tagged, cx))),
             );
-        let cards = clip_cards(this, v.into_iter().take(4).collect(), true, cx);
+        // One full row, however many fit across.
+        let (across, _) = columns(avail, CARD_MIN_W, CARD_GAP, usize::MAX);
+        let cards = clip_cards(this, v.into_iter().take(across).collect(), true, avail, cx);
         div().flex().flex_col().gap(px(14.)).child(head).child(cards)
     });
     div()
         .flex()
         .flex_col()
         .gap(px(28.))
-        .child(div().flex().flex_wrap().items_start().gap(px(20.)).child(profile).child(rows))
+        .child(div().flex().when(!beside, |d| d.flex_col()).items_start().gap(px(SIDE_GAP)).child(profile).child(rows))
         .children(preview)
         .into_any_element()
 }
@@ -979,7 +1188,7 @@ fn coin_up(this: &mut AppView, cx: &mut Context<AppView>) {
 
 /// The clips you're tagged in, or your public or link-only clips, with a
 /// chip per game.
-fn clip_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+fn clip_view(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     let (source, keep, empty): (&Load<Vec<Content>>, Option<u32>, &str) = match this.medal.view() {
         View::Tagged => (&this.medal.tagged, None, "Nobody has tagged you in a clip yet."),
         View::LinkOnly => (&this.medal.mine, Some(1), "No link-only clips yet."),
@@ -992,7 +1201,18 @@ fn clip_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         Load::Failed(e) => return muted(format!("Couldn't load: {e}")).text_color(rgb(RED)).into_any_element(),
         Load::Ready(v) => v.iter().filter(|c| keep.map(|p| c.privacy.unwrap_or(0) == p).unwrap_or(true)).cloned().collect(),
     };
-    if list.is_empty() {
+    // The next page loads once the list's end comes within a screen of view.
+    let tab = if keep.is_none() { Tab::Tagged } else { Tab::Mine };
+    let more = !this.medal.all_loaded[tab as usize];
+    if more {
+        match this.medal.list_end.get() {
+            Some(top) if top < f32::from(window.viewport_size().height) * 2. => load_more(&mut this.medal, tab, cx),
+            Some(_) => {}
+            // Not drawn yet: one more frame to measure it.
+            None => window.request_animation_frame(),
+        }
+    }
+    if list.is_empty() && !more {
         return muted(empty).into_any_element();
     }
     // Games, the one with most clips first.
@@ -1020,7 +1240,29 @@ fn clip_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         }
         row
     });
-    div().flex().flex_col().gap(px(14.)).children(chips).child(clip_cards(this, shown, show_author, cx)).into_any_element()
+    let end = this.medal.list_end.clone();
+    let loading_more = this.medal.paging[tab as usize];
+    div()
+        .id("clip-view")
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .children(chips)
+        .child(clip_cards(this, shown, show_author, avail, cx))
+        .when(more, |d| {
+            d.child(
+                div()
+                    .relative()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .when(loading_more, |d| d.child(muted("Loading more…")))
+                    .child(canvas(move |b, _, _| end.set(Some(f32::from(b.origin.y))), |_, _, _, _| {}).absolute().size_full()),
+            )
+        })
+        // Scrolling: check again whether the end is near.
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+        .into_any_element()
 }
 
 /// Notifications as a page of their own (the bell's list, full size).
@@ -1048,7 +1290,7 @@ fn notes_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 /// The Medal page's top row (title, notifications bell, your picture and its
 /// menu). Drawn above the page's scrolling part, so it stays in view while
 /// the feed scrolls. None when signed out (the sign-in page has its own).
-pub fn top_bar(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyElement> {
+pub fn top_bar(this: &mut AppView, window: &gpui::Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     if !this.medal.signed_in() {
         return None;
     }
@@ -1062,19 +1304,26 @@ pub fn top_bar(this: &mut AppView, cx: &mut Context<AppView>) -> Option<AnyEleme
         View::Notifications => "Notifications",
         View::Profile(_) => "Profile",
     };
+    let w = content_w(window);
     Some(
         div()
             .flex_none()
-            .px(px(28.))
+            .px(px(PAGE_PAD))
             .pt(px(24.))
             .pb(px(14.))
             .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(title))
-            .child(div().flex_1())
-            .child(notes_button(this, cx))
-            .child(account_menu(this, cx))
+            .justify_center()
+            .child(
+                div()
+                    .w(px(w))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().min_w(px(0.)).truncate().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(title))
+                    .child(div().flex_1())
+                    .child(notes_button(this, cx))
+                    .child(account_menu(this, cx)),
+            )
             .into_any_element(),
     )
 }
@@ -1189,9 +1438,13 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 
 /// Clip cards (thumbnail, title, who/what, like, comments, copy link).
 /// Click the thumbnail to play it in Luma; click the poster's name for their profile.
-fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mut Context<AppView>) -> AnyElement {
+/// `avail`: the width they fill (as many across as fit, at least
+/// `CARD_MIN_W` each).
+fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, avail: f32, cx: &mut Context<AppView>) -> AnyElement {
     let feed = show_author;
-    let mut grid = div().flex().flex_wrap().gap(px(14.));
+    let (_, card_w) = columns(avail, CARD_MIN_W, CARD_GAP, usize::MAX);
+    let thumb_h = (card_w * 9. / 16.).round();
+    let mut grid = div().w(px(avail)).flex().flex_wrap().gap(px(CARD_GAP));
     for c in list {
         let thumb = images::remote(&c.thumbnail, cx);
         let loading = this.medal.watching.as_ref().filter(|(w, _)| w == &c.id).map(|(_, p)| p.load(std::sync::atomic::Ordering::Relaxed));
@@ -1232,7 +1485,7 @@ fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mu
         }, matches!(l, Load::Loading), input.clone()));
         grid = grid.child(
             div()
-                .w(px(280.))
+                .w(px(card_w))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1241,7 +1494,7 @@ fn clip_cards(this: &mut AppView, list: Vec<Content>, show_author: bool, cx: &mu
                         .id(SharedString::from(format!("th-{id}")))
                         .relative()
                         .cursor_pointer()
-                        .child(images::picture(thumb, 280., 158., 8.))
+                        .child(images::picture(thumb, card_w, thumb_h, 10.))
                         // A play sign (or the download progress) over the thumbnail.
                         .child(
                             div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
@@ -1807,7 +2060,7 @@ fn load_profile_view(this: &mut AppView, id: String, cx: &mut Context<AppView>) 
 }
 
 /// A profile: picture, names, counts, bio, Follow, and their clips.
-fn profile_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+fn profile_view(this: &mut AppView, avail: f32, cx: &mut Context<AppView>) -> AnyElement {
     let Some(p) = this.medal.profile.as_ref() else { return div().into_any_element() };
     // (From the loaded profile: locking the client here could wait on a running request.)
     let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
@@ -1876,7 +2129,7 @@ fn profile_view(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         Load::Ready(v) if v.is_empty() => muted("No posted clips yet.").into_any_element(),
         Load::Ready(v) => {
             let v = v.clone();
-            clip_cards(this, v, false, cx)
+            clip_cards(this, v, false, avail, cx)
         }
     };
     div()
