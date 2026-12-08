@@ -3,9 +3,10 @@
 //! - `check()` looks for a release newer than this build (pre-releases count).
 //! - `download()` fetches its `luma.exe` into
 //!   `%LOCALAPPDATA%\Luma\update\<version>` and checks each file's Ed25519
-//!   signature (`<file>.sig`) against the public key below. Only releases
-//!   signed with Luma's private key (kept on the developer's PC, never in the
-//!   repo) are accepted, so a swapped or tampered file is refused.
+//!   signature (`<file>.sig`) against the public keys below. Only releases
+//!   signed with one of the release keys (each private key stays on its
+//!   maintainer's PC, never in the repo) are accepted, so a swapped or
+//!   tampered file is refused.
 //! - `apply()` swaps the files in next to the running exe (a running exe or
 //!   DLL can be renamed, so the old ones become `*.old` and are deleted on the
 //!   next start) and starts the new Luma.
@@ -28,9 +29,15 @@ pub const REPO: &str = "Evilmanfal/Luma";
 /// (and its .sig) because 0.2.1's updater won't take a release without it.
 const FILES: &[&str] = &["luma.exe"];
 
-/// Luma's release-signing public key (Ed25519). The matching private key
-/// signs each release with `luma --sign-release`.
-const PUBLIC_KEY: [u8; 32] = include!("release_key.pub.in");
+/// The maintainers who can release updates, and their release-signing
+/// public keys (Ed25519). Each signs with their own private key
+/// (`luma --sign-release`); a release signed by any of them is accepted.
+/// A maintainer's releases are only taken by builds that list their key, so
+/// a new key starts working once a release with it in has gone out. To stop
+/// accepting someone's releases, take their key out in the next release.
+const PUBLIC_KEYS: &[(&str, [u8; 32])] = &[
+    ("Evilmanfal", include!("release_key.pub.in")),
+];
 
 pub fn current() -> (u32, u32, u32) {
     parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
@@ -108,7 +115,8 @@ pub fn download(av: &Available, progress: &AtomicU32) -> Result<PathBuf> {
     for (i, (name, url, sig_url)) in av.files.iter().enumerate() {
         let bytes = client.get(url).send()?.error_for_status()?.bytes()?.to_vec();
         let sig = client.get(sig_url).send()?.error_for_status()?.bytes()?.to_vec();
-        verify(&bytes, &sig).with_context(|| format!("{name} isn't signed by Luma; not installing it"))?;
+        let who = verify(&bytes, &sig).with_context(|| format!("{name} isn't signed by Luma; not installing it"))?;
+        crate::paths::log(format!("update: {name} signed by {who}"));
         std::fs::write(dir.join(name), &bytes)?;
         progress.store((i as u32 + 1) * 1000 / n, Ordering::Relaxed);
     }
@@ -117,9 +125,17 @@ pub fn download(av: &Available, progress: &AtomicU32) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn verify(data: &[u8], sig: &[u8]) -> Result<()> {
+/// Who signed `data` (one of [`PUBLIC_KEYS`]), or an error if none did.
+fn verify(data: &[u8], sig: &[u8]) -> Result<&'static str> {
+    verify_with(PUBLIC_KEYS, data, sig)
+}
+
+fn verify_with<'a>(keys: &[(&'a str, [u8; 32])], data: &[u8], sig: &[u8]) -> Result<&'a str> {
     use ring::signature::{UnparsedPublicKey, ED25519};
-    UnparsedPublicKey::new(&ED25519, &PUBLIC_KEY).verify(data, sig).map_err(|_| anyhow!("bad signature"))
+    keys.iter()
+        .find(|(_, key)| UnparsedPublicKey::new(&ED25519, key).verify(data, sig).is_ok())
+        .map(|(who, _)| *who)
+        .ok_or_else(|| anyhow!("bad signature"))
 }
 
 /// A downloaded, checked update newer than this build, if one is waiting.
@@ -214,8 +230,8 @@ pub fn new_key(path: &Path) -> Result<String> {
 pub fn sign_files(key: &Path, files: &[PathBuf]) -> Result<()> {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(key)?).map_err(|_| anyhow!("bad key file"))?;
-    if pair.public_key().as_ref() != PUBLIC_KEY {
-        bail!("this key doesn't match the public key built into Luma");
+    if !PUBLIC_KEYS.iter().any(|(_, k)| pair.public_key().as_ref() == k) {
+        bail!("this key isn't one of the release keys built into Luma (see RELEASING.md)");
     }
     for f in files {
         let data = std::fs::read(f)?;
@@ -229,6 +245,24 @@ pub fn sign_files(key: &Path, files: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_listed_key_signs() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pair = || Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let (a, b, outsider) = (pair(), pair(), pair());
+        let public = |k: &Ed25519KeyPair| <[u8; 32]>::try_from(k.public_key().as_ref()).unwrap();
+        let keys = [("a", public(&a)), ("b", public(&b))];
+        let data = b"luma.exe";
+        assert_eq!(verify_with(&keys, data, a.sign(data).as_ref()).unwrap(), "a");
+        assert_eq!(verify_with(&keys, data, b.sign(data).as_ref()).unwrap(), "b");
+        // A key that isn't listed, or a changed file, is refused.
+        assert!(verify_with(&keys, data, outsider.sign(data).as_ref()).is_err());
+        assert!(verify_with(&keys, b"tampered", a.sign(data).as_ref()).is_err());
+        // The built-in list has Luma's own key.
+        assert!(PUBLIC_KEYS.iter().any(|(who, _)| *who == "Evilmanfal"));
+    }
 
     #[test]
     fn versions() {
