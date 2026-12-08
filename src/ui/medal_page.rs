@@ -1134,7 +1134,8 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
     let mut rows = div().w(px(tiles_w)).flex_none().flex().flex_col().gap(px(TILE_GAP));
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() {
-        let mut row = div().flex().gap(px(TILE_GAP));
+        // Beside the card, the rows share its height (the tiles stretch).
+        let mut row = div().flex().gap(px(TILE_GAP)).when(beside, |d| d.flex_1());
         for _ in 0..per_row {
             let Some((id, icon_name, (bg, fg), label, n, view)) = tiles.next() else { break };
             row = row.child(
@@ -1195,7 +1196,11 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         .flex()
         .flex_col()
         .gap(px(28.))
-        .child(div().flex().when(!beside, |d| d.flex_col()).items_start().gap(px(SIDE_GAP)).child(profile).child(rows))
+        .child(
+            // Beside: the card and the tiles end on the same line (the
+            // shorter of the two stretches). Stacked: each its own height.
+            div().flex().when(!beside, |d| d.flex_col().items_start()).gap(px(SIDE_GAP)).child(profile).child(rows),
+        )
         .children(preview)
         .into_any_element()
 }
