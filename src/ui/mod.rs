@@ -1397,6 +1397,11 @@ impl AppView {
         if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {
             self.medal.refresh_shown(cx);
         }
+        // A few minutes away from the Medal page (or in the tray): its data
+        // is let go (saved to disk first, read back when it's shown again).
+        if self.ticks % 5 == 2 {
+            self.medal.unload_if_away(self.page != Page::Medal || self.in_tray);
+        }
         // What the Medal page fetched goes to disk once a minute (if it changed).
         if self.ticks % 60 == 45 {
             self.medal.save_disk_cache();

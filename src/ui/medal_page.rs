@@ -77,8 +77,9 @@ fn unix_now() -> u64 {
 }
 
 /// Reads the saved Medal page (in the background) and shows it where
-/// nothing newer has arrived yet. Then fetches notifications if they're old.
-fn load_disk_cache(cx: &mut Context<AppView>) {
+/// nothing newer has arrived yet. Then fetches notifications if they're old,
+/// and with `then_view`, what the view showing needs if it's old.
+fn load_disk_cache(then_view: bool, cx: &mut Context<AppView>) {
     spawn_job(
         cx,
         || {
@@ -87,6 +88,7 @@ fn load_disk_cache(cx: &mut Context<AppView>) {
         },
         |this, r: anyhow::Result<DiskCache>, cx| {
             let m = &mut this.medal;
+            m.restoring = false;
             let me = m.client.try_lock().and_then(|c| c.my_id());
             if let Ok(saved) = r {
                 if me.as_deref() == Some(saved.user_id.as_str()) {
@@ -123,10 +125,17 @@ fn load_disk_cache(cx: &mut Context<AppView>) {
             if !fresh {
                 load_tab(m, Tab::Notifications, cx);
             }
+            if then_view {
+                m.load_view(cx);
+            }
             cx.notify();
         },
     );
 }
+
+/// How long away from the Medal page before its data is let go of
+/// (`MedalState::unload_if_away`).
+const UNLOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// The widest the Medal page's content gets: wider windows centre it.
 const PAGE_MAX_W: f32 = 1240.;
@@ -283,6 +292,15 @@ pub struct MedalState {
     paging: [bool; 5],
     /// What was last written to the disk cache (a hash), to skip rewriting it.
     disk_hash: u64,
+    /// Since when the Medal page hasn't been showing (another tab, or Luma
+    /// in the tray).
+    away_since: Option<std::time::Instant>,
+    /// Its data was let go while away (`unload_if_away`): read back from the
+    /// disk cache when it's shown again.
+    unloaded: bool,
+    /// Reading it back from disk: nothing is fetched meanwhile (what's on
+    /// disk may still be fresh).
+    restoring: bool,
     /// Every page of a list is loaded (by `Tab`).
     all_loaded: [bool; 5],
     /// A page failed to load (by `Tab`): not tried again before then.
@@ -362,6 +380,9 @@ impl MedalState {
             busy_refresh: false,
             paging: [false; 5],
             disk_hash: 0,
+            away_since: None,
+            unloaded: false,
+            restoring: false,
             all_loaded: [false; 5],
             more_after: [None; 5],
             list_end: Default::default(),
@@ -425,8 +446,45 @@ impl MedalState {
             load_profile(self, cx);
             // What was saved last time shows at once; notifications are
             // fetched after it if they're old (or weren't saved).
-            load_disk_cache(cx);
+            load_disk_cache(false, cx);
         }
+    }
+
+    /// After `UNLOAD_AFTER` away from the Medal page, lets go of what it
+    /// keeps in memory: the lists, the feed's extra clips, a profile, open
+    /// comments and the coin's faces. They're saved to disk first and read
+    /// back from there when the page is shown again (see `render`), so
+    /// coming back doesn't ask Medal for anything that's still fresh.
+    /// Called every few seconds; `away`: the page isn't showing.
+    pub fn unload_if_away(&mut self, away: bool) {
+        if !away || self.unloaded || !self.signed_in() {
+            return;
+        }
+        let since = *self.away_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < UNLOAD_AFTER || self.paging.iter().any(|b| *b) || self.busy_refresh {
+            return;
+        }
+        self.save_disk_cache();
+        self.feed = Load::Idle;
+        self.mine = Load::Idle;
+        self.tagged = Load::Idle;
+        self.friends = Load::Idle;
+        // (Notifications stay: the bell's count and the pop-ups use them.)
+        for t in [Tab::Home, Tab::Mine, Tab::Tagged, Tab::Friends] {
+            self.loaded_at[t as usize] = None;
+            self.all_loaded[t as usize] = false;
+        }
+        self.feed_more = Vec::new();
+        self.feed_more_key = Vec::new();
+        self.feed_more_at = None;
+        // A profile only if it isn't the view to come back to.
+        if !matches!(self.view(), View::Profile(_)) {
+            self.profile = None;
+        }
+        self.comments = None;
+        self.coin_faces = None;
+        self.coin_key = String::new();
+        self.unloaded = true;
     }
 
     /// Saves what the page has fetched to `disk_cache_path()` (first pages
@@ -486,7 +544,7 @@ impl MedalState {
     /// quietly (the old list stays up meanwhile). Called every few seconds
     /// while the page is open; most calls find it fresh and do nothing.
     pub fn refresh_shown(&mut self, cx: &mut Context<AppView>) {
-        if !self.signed_in() || self.profile.is_some() || self.busy_refresh {
+        if !self.signed_in() || self.profile.is_some() || self.busy_refresh || self.unloaded || self.restoring {
             return;
         }
         self.load_view(cx);
@@ -500,7 +558,8 @@ impl MedalState {
     }
 
     pub fn on_open(&mut self, cx: &mut Context<AppView>) {
-        if self.signed_in() {
+        // (Let go of while away: render() reads it back from disk first.)
+        if self.signed_in() && !self.unloaded && !self.restoring {
             self.load_view(cx);
         }
         if !self.signed_in() && !self.providers_loaded {
@@ -995,6 +1054,13 @@ impl AppView {
 pub fn render(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     if !this.medal.signed_in() {
         return sign_in(this, cx);
+    }
+    // Showing again: if its data was let go while away, read it back.
+    this.medal.away_since = None;
+    if this.medal.unloaded {
+        this.medal.unloaded = false;
+        this.medal.restoring = true;
+        load_disk_cache(true, cx);
     }
     let view = this.medal.view().clone();
     if view != View::Feed {
