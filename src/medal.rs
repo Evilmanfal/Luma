@@ -259,29 +259,45 @@ impl Client {
     // ---- reading ----
 
     pub fn me(&self) -> Result<User> {
-        Ok(User::from(&self.get("users/@me")?))
+        self.user_with_stats("@me")
     }
 
     pub fn user(&self, id: &str) -> Result<User> {
-        Ok(User::from(&self.get(&format!("users/{id}"))?))
+        self.user_with_stats(id)
     }
 
-    /// The signed-in user's uploaded clips, newest first.
+    /// A profile with its counts (`include=user_stats`, as medal.tv asks for
+    /// them). Without it Medal's reply may have no clip count. If Medal
+    /// won't take the `include`, the plain profile.
+    fn user_with_stats(&self, id: &str) -> Result<User> {
+        match self.get(&format!("users/{id}?include=user_stats")) {
+            Ok(v) => Ok(User::from(&v)),
+            Err(_) => Ok(User::from(&self.get(&format!("users/{id}"))?)),
+        }
+    }
+
+    /// The signed-in user's uploaded clips, newest first. One page: see the
+    /// warning on `PAGE`, never call this in a loop to get them all.
     pub fn my_clips(&self, limit: u32, offset: u32) -> Result<Vec<Content>> {
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
         self.user_clips(&id, limit, offset)
     }
 
-    /// Anyone's posted clips (what their profile shows), newest first.
+    /// Anyone's posted clips (what their profile shows), newest first. One
+    /// page: see the warning on `PAGE`, never call this in a loop to get
+    /// them all.
     pub fn user_clips(&self, user_id: &str, limit: u32, offset: u32) -> Result<Vec<Content>> {
+        let limit = limit.min(PAGE);
         let v = self.get(&format!("content?userId={user_id}&limit={limit}&offset={offset}&sortDirection=DESC"))?;
         Ok(list(&v).iter().map(Content::from).collect())
     }
 
     /// Clips other people posted with you tagged in them, newest first
     /// (what medal.tv's Tagged tab shows). `include` asks for the poster
-    /// and the tag list with each clip.
+    /// and the tag list with each clip. One page: see the warning on `PAGE`,
+    /// never call this in a loop to get them all.
     pub fn tagged_clips(&self, limit: u32, offset: u32) -> Result<Vec<Content>> {
+        let limit = limit.min(PAGE);
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
         let v = self.get(&format!("content?taggedUserIds={id}&limit={limit}&offset={offset}&include=content_poster%2Ccontent_category%2Ccontent_user_tags&sortDirection=DESC"))?;
         Ok(list(&v).iter().map(Content::from).collect())
@@ -685,6 +701,13 @@ mod tests {
 
 
 /// Clips asked for at once: lists load a page at a time.
+///
+/// WARNING: never fetch a whole clip list at once (no loop over every page,
+/// no huge `limit`). Some accounts have thousands of clips: holding them all
+/// uses a lot of memory (each one brings thumbnails and players with it),
+/// and a burst of requests can get Luma rate-limited or the account flagged
+/// by Medal. Fetch the next page only when it's about to be shown (see
+/// `load_more` in ui/medal_page.rs). The clip calls below cap `limit` at this.
 pub const PAGE: u32 = 50;
 
 fn privacy_code(p: &str) -> u32 {
@@ -723,7 +746,10 @@ fn n(v: &Value, keys: &[&str]) -> i64 {
     keys.iter().find_map(|k| v[*k].as_i64().or_else(|| v[*k].as_f64().map(|f| f as i64))).unwrap_or(0)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Saved in the Medal page's cache on disk (`serde`), so fields left out
+/// of an older cache file come back empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct User {
     pub id: String,
     pub name: String,
@@ -748,14 +774,25 @@ impl From<&Value> for User {
             avatar: s(v, &["thumbnail", "avatarUrl", "avatar"]),
             followers: n(v, &["followers", "followerCount"]),
             following: n(v, &["following", "followingCount"]),
-            clips: n(v, &["contentCount", "clipCount"]),
+            clips: {
+                // At the top, or in a stats object, under one of a few names.
+                const KEYS: &[&str] = &["contentCount", "clipCount", "clipsCount", "totalContent", "totalClips", "contentsCount", "publicContentCount"];
+                std::iter::once(v)
+                    .chain(["stats", "userStats", "user_stats", "statistics"].iter().map(|k| &v[*k]))
+                    .flat_map(|o| KEYS.iter().map(move |k| n(o, &[*k])))
+                    .find(|c| *c > 0)
+                    .unwrap_or(0)
+            },
             is_following: v["isFollowing"].as_bool().unwrap_or(false),
             slogan: s(v, &["slogan"]),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Saved in the Medal page's cache on disk (`serde`), so fields left out
+/// of an older cache file come back empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Content {
     pub id: String,
     pub title: String,
@@ -873,7 +910,10 @@ pub fn parse_tagged(v: &Value) -> Vec<Tagged> {
     out
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Saved in the Medal page's cache on disk (`serde`), so fields left out
+/// of an older cache file come back empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Notification {
     pub id: String,
     pub text: String,

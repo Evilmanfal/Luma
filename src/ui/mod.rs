@@ -1392,9 +1392,14 @@ impl AppView {
         if self.ticks % 60 == 30 {
             crate::paths::log(self.memory_report());
         }
-        // The Medal page reloads what it shows every 3 seconds while it's open.
+        // The Medal page checks every 3 seconds whether what it shows is
+        // older than its cache time (3 minutes); only then does it ask Medal.
         if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {
             self.medal.refresh_shown(cx);
+        }
+        // What the Medal page fetched goes to disk once a minute (if it changed).
+        if self.ticks % 60 == 45 {
+            self.medal.save_disk_cache();
         }
         // New Medal notifications (checked every 3 minutes).
         if self.ticks % 180 == 90 && self.medal.signed_in() {

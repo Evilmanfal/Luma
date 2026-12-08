@@ -45,6 +45,89 @@ pub enum View {
     Profile(String),
 }
 
+/// How long what the Medal page fetched is shown before it's fetched again
+/// (switching views, or sitting on one). Medal is asked again sooner only
+/// with the refresh button. Keep this generous: every view switch or few
+/// seconds on the page would otherwise be requests to Medal's servers.
+const CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// What the Medal page last fetched, kept in the cache folder so the page
+/// shows it at once after Luma restarts (and isn't fetched again while it's
+/// younger than `CACHE_FOR`). Only first pages of the clip lists. Times are
+/// Unix seconds. For one account: another account's file is ignored.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct DiskCache {
+    user_id: String,
+    user: Option<User>,
+    feed: Option<(u64, Vec<Content>)>,
+    /// (when, the first page, whether that's every clip)
+    mine: Option<(u64, Vec<Content>, bool)>,
+    tagged: Option<(u64, Vec<Content>, bool)>,
+    friends: Option<(u64, Vec<User>)>,
+    notes: Option<(u64, Vec<Notification>)>,
+}
+
+fn disk_cache_path() -> std::path::PathBuf {
+    crate::paths::cache_dir().join("medal.json")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Reads the saved Medal page (in the background) and shows it where
+/// nothing newer has arrived yet. Then fetches notifications if they're old.
+fn load_disk_cache(cx: &mut Context<AppView>) {
+    spawn_job(
+        cx,
+        || {
+            let text = std::fs::read_to_string(disk_cache_path())?;
+            Ok(serde_json::from_str::<DiskCache>(&text)?)
+        },
+        |this, r: anyhow::Result<DiskCache>, cx| {
+            let m = &mut this.medal;
+            let me = m.client.try_lock().and_then(|c| c.my_id());
+            if let Ok(saved) = r {
+                if me.as_deref() == Some(saved.user_id.as_str()) {
+                    let now = unix_now();
+                    let when = |t: u64| std::time::Instant::now().checked_sub(std::time::Duration::from_secs(now.saturating_sub(t)));
+                    if m.user.is_none() {
+                        m.user = saved.user;
+                    }
+                    let lists = [(Tab::Home, saved.feed.map(|(t, v)| (t, v, false))), (Tab::Mine, saved.mine), (Tab::Tagged, saved.tagged)];
+                    for (tab, got) in lists {
+                        let Some((t, v, whole)) = got else { continue };
+                        let list = match tab {
+                            Tab::Home => &mut m.feed,
+                            Tab::Mine => &mut m.mine,
+                            _ => &mut m.tagged,
+                        };
+                        if !matches!(list, Load::Ready(_)) {
+                            *list = Load::Ready(v);
+                            m.loaded_at[tab as usize] = when(t);
+                            m.all_loaded[tab as usize] = whole;
+                        }
+                    }
+                    if let (Some((t, v)), false) = (saved.friends, matches!(m.friends, Load::Ready(_))) {
+                        m.friends = Load::Ready(v);
+                        m.loaded_at[Tab::Friends as usize] = when(t);
+                    }
+                    if let (Some((t, v)), false) = (saved.notes, matches!(m.notes, Load::Ready(_))) {
+                        m.notes = Load::Ready(v);
+                        m.loaded_at[Tab::Notifications as usize] = when(t);
+                    }
+                }
+            }
+            let fresh = m.loaded_at[Tab::Notifications as usize].map(|t| t.elapsed() < CACHE_FOR).unwrap_or(false);
+            if !fresh {
+                load_tab(m, Tab::Notifications, cx);
+            }
+            cx.notify();
+        },
+    );
+}
+
 /// The widest the Medal page's content gets: wider windows centre it.
 const PAGE_MAX_W: f32 = 1240.;
 /// Space either side of the page's content.
@@ -198,6 +281,8 @@ pub struct MedalState {
     busy_refresh: bool,
     /// A page of a list being fetched (by `Tab`), so it isn't fetched twice at once.
     paging: [bool; 5],
+    /// What was last written to the disk cache (a hash), to skip rewriting it.
+    disk_hash: u64,
     /// Every page of a list is loaded (by `Tab`).
     all_loaded: [bool; 5],
     /// A page failed to load (by `Tab`): not tried again before then.
@@ -276,6 +361,7 @@ impl MedalState {
             menu_open: false,
             busy_refresh: false,
             paging: [false; 5],
+            disk_hash: 0,
             all_loaded: [false; 5],
             more_after: [None; 5],
             list_end: Default::default(),
@@ -337,22 +423,80 @@ impl MedalState {
     pub fn on_start(&mut self, cx: &mut Context<AppView>) {
         if self.signed_in() {
             load_profile(self, cx);
-            load_tab(self, Tab::Notifications, cx);
+            // What was saved last time shows at once; notifications are
+            // fetched after it if they're old (or weren't saved).
+            load_disk_cache(cx);
         }
     }
 
-    /// Reloads what the Medal page shows, quietly (the old list stays up
-    /// meanwhile). Called every few seconds while the page is open.
+    /// Saves what the page has fetched to `disk_cache_path()` (first pages
+    /// only), on a background thread. Skipped when nothing changed since the
+    /// last save. Called every minute.
+    pub fn save_disk_cache(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        let Some(user_id) = self.client.try_lock().and_then(|c| c.my_id()) else { return };
+        let now = unix_now();
+        let at = |tab: Tab| self.loaded_at[tab as usize].map(|i| now.saturating_sub(i.elapsed().as_secs()));
+        let page = |l: &Load<Vec<Content>>| match l {
+            Load::Ready(v) => Some(v.iter().take(crate::medal::PAGE as usize).cloned().collect::<Vec<_>>()),
+            _ => None,
+        };
+        let whole = |tab: Tab, l: &Load<Vec<Content>>| self.all_loaded[tab as usize] && matches!(l, Load::Ready(v) if v.len() as u32 <= crate::medal::PAGE);
+        let saved = DiskCache {
+            user_id,
+            user: self.user.clone(),
+            feed: page(&self.feed).zip(at(Tab::Home)).map(|(v, t)| (t, v)),
+            mine: page(&self.mine).zip(at(Tab::Mine)).map(|(v, t)| (t, v, whole(Tab::Mine, &self.mine))),
+            tagged: page(&self.tagged).zip(at(Tab::Tagged)).map(|(v, t)| (t, v, whole(Tab::Tagged, &self.tagged))),
+            friends: match &self.friends {
+                Load::Ready(v) => at(Tab::Friends).map(|t| (t, v.clone())),
+                _ => None,
+            },
+            notes: match &self.notes {
+                Load::Ready(v) => at(Tab::Notifications).map(|t| (t, v.clone())),
+                _ => None,
+            },
+        };
+        let Ok(json) = serde_json::to_string(&saved) else { return };
+        // The times change every save, so they're left out of "changed?".
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_string(&DiskCache { feed: saved.feed.map(|(_, v)| (0, v)), mine: saved.mine.map(|(_, v, w)| (0, v, w)), tagged: saved.tagged.map(|(_, v, w)| (0, v, w)), friends: saved.friends.map(|(_, v)| (0, v)), notes: saved.notes.map(|(_, v)| (0, v)), ..DiskCache::default() }).unwrap_or_default().hash(&mut h);
+            saved.user.as_ref().map(|u| (&u.id, u.clips, u.followers, u.following, &u.avatar)).hash(&mut h);
+            h.finish()
+        };
+        if hash == self.disk_hash {
+            return;
+        }
+        self.disk_hash = hash;
+        std::thread::spawn(move || {
+            let path = disk_cache_path();
+            // Written whole, then renamed: a half-written file is never read.
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
+    }
+
+    /// Reloads what the Medal page shows once it's older than `CACHE_FOR`,
+    /// quietly (the old list stays up meanwhile). Called every few seconds
+    /// while the page is open; most calls find it fresh and do nothing.
     pub fn refresh_shown(&mut self, cx: &mut Context<AppView>) {
         if !self.signed_in() || self.profile.is_some() || self.busy_refresh {
             return;
         }
-        let tab = self.tab;
-        // Paged lists: only their newest page is checked this often.
-        match tab {
-            Tab::Mine | Tab::Tagged => refresh_newest(self, tab, cx),
-            _ => load_tab(self, tab, cx),
-        }
+        self.load_view(cx);
+    }
+
+    /// The refresh button: fetches what the view shows now, cache or not.
+    fn refresh_now(&mut self, cx: &mut Context<AppView>) {
+        self.loaded_at = [None; 5];
+        self.feed_more_at = None;
+        self.load_view(cx);
     }
 
     pub fn on_open(&mut self, cx: &mut Context<AppView>) {
@@ -385,8 +529,8 @@ impl MedalState {
         self.at + 1 < self.hist.len()
     }
 
-    /// Fetches what the view showing needs, unless it was fetched in the
-    /// last minute.
+    /// Fetches what the view showing needs, unless it was fetched less than
+    /// `CACHE_FOR` ago.
     fn load_view(&mut self, cx: &mut Context<AppView>) {
         let tabs: &[Tab] = match self.view() {
             View::Dashboard => &[Tab::Mine, Tab::Tagged, Tab::Friends, Tab::Notifications],
@@ -402,7 +546,7 @@ impl MedalState {
             self.tab = t;
         }
         for &t in tabs {
-            let fresh = self.loaded_at[t as usize].map(|at| at.elapsed().as_secs() < 60).unwrap_or(false);
+            let fresh = self.loaded_at[t as usize].map(|at| at.elapsed() < CACHE_FOR).unwrap_or(false);
             if !fresh {
                 load_tab(self, t, cx);
             }
@@ -460,6 +604,10 @@ fn paged_list(m: &mut MedalState, tab: Tab) -> &mut Load<Vec<Content>> {
 /// A paged list's first page: loads it, or once loaded, merges it in (new
 /// clips in front, changed ones updated). Cheap enough to do every few
 /// seconds; the pages after it stay as they are.
+///
+/// WARNING: keep the regular refresh to this one page. Fetching the whole
+/// list again every few seconds would hammer Medal's servers (see
+/// `medal::PAGE`).
 fn refresh_newest(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
     if m.paging[tab as usize] {
         return;
@@ -503,6 +651,12 @@ fn refresh_newest(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
 }
 
 /// The next page of a paged list (scrolled near its end).
+///
+/// WARNING: this is the only place a list grows past its first page, one
+/// page per call, and only when its end is about to be shown. Don't make it
+/// fetch ahead or fetch every page in one go: that would hold thousands of
+/// clips in memory and hit Medal's servers with a burst of requests (see
+/// `medal::PAGE`). Lists also cut back to one page when left (`trim_list`).
 fn load_more(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
     let have = match paged_list(m, tab) {
         Load::Ready(v) => v.len(),
@@ -1064,7 +1218,14 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
     // The face pictures, made in the background; again when your picture
     // arrives or the count changes.
     let pic = images::remote(&u.avatar, cx);
-    let n = count(u.clips);
+    // Medal's count; if its reply had none, the clips loaded so far ("50+"
+    // while there are more pages).
+    let n = match &this.medal.mine {
+        _ if u.clips > 0 => count(u.clips),
+        Load::Ready(v) if this.medal.all_loaded[Tab::Mine as usize] => count(v.len() as i64),
+        Load::Ready(v) => format!("{}+", count(v.len() as i64)),
+        _ => "–".to_string(),
+    };
     let key = format!("{}|{}|{n}", u.avatar, pic.is_some());
     if this.medal.coin_key != key {
         this.medal.coin_key = key.clone();
@@ -1321,6 +1482,7 @@ pub fn top_bar(this: &mut AppView, window: &gpui::Window, cx: &mut Context<AppVi
                     .gap(px(12.))
                     .child(div().min_w(px(0.)).truncate().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(title))
                     .child(div().flex_1())
+                    .child(refresh_button(this, cx))
                     .child(notes_button(this, cx))
                     .child(account_menu(this, cx)),
             )
@@ -1629,7 +1791,7 @@ fn post_comment(this: &mut AppView, id: String, input: Entity<TextInput>, cx: &m
 }
 
 /// How often the popout's comments are checked for new ones.
-const COMMENTS_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+const COMMENTS_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn friends(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let list = match &this.medal.friends {
@@ -1661,6 +1823,34 @@ fn friends(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     col.into_any_element()
 }
 
+
+/// Fetches the view again now (otherwise it's kept for `CACHE_FOR`).
+fn refresh_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let busy = this.medal.busy_refresh || this.medal.paging.iter().any(|b| *b);
+    div()
+        .id("medal-refresh")
+        .size(px(40.))
+        .flex_none()
+        .rounded(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(PANEL_2))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BORDER_2)))
+        .child(icon("refresh", 17., rgb(if busy { MUTED } else { TEXT })))
+        .tooltip(|_, cx| cx.new(|_| super::Tip("Refresh".into())).into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            match this.medal.view().clone() {
+                View::Profile(id) => load_profile_view(this, id, cx),
+                _ => this.medal.refresh_now(cx),
+            }
+            cx.notify();
+        }))
+        .into_any_element()
+}
 
 /// The bell (with the unread count): opens the notifications dropdown, like Medal's.
 fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
@@ -2485,6 +2675,9 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 this.medal.hist = vec![View::Dashboard];
                 this.medal.at = 0;
                 this.medal.loaded_at = [None; 5];
+                this.medal.disk_hash = 0;
+                // What was saved for this account goes too.
+                let _ = std::fs::remove_file(disk_cache_path());
                 // The thread above signs out; the page already shows signed out.
                 this.notify("Signed out of Medal", true, cx);
             })))
@@ -2754,7 +2947,9 @@ const FEED_PER_PERSON: u32 = 10;
 fn fetch_feed_more(this: &mut AppView, feed: &[Content], cx: &mut Context<AppView>) {
     let mut key: Vec<String> = feed.iter().map(|c| c.id.clone()).collect();
     key.sort();
-    let stale = this.medal.feed_more_at.map(|t| t.elapsed() > std::time::Duration::from_secs(60)).unwrap_or(true);
+    // It asks Medal once per person followed: only when someone posts, or
+    // once the cache is old.
+    let stale = this.medal.feed_more_at.map(|t| t.elapsed() > CACHE_FOR).unwrap_or(true);
     if this.medal.feed_more_busy || (key == this.medal.feed_more_key && !stale) {
         return;
     }
