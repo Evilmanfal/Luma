@@ -270,10 +270,23 @@ impl Client {
     /// them). Without it Medal's reply may have no clip count. If Medal
     /// won't take the `include`, the plain profile.
     fn user_with_stats(&self, id: &str) -> Result<User> {
-        match self.get(&format!("users/{id}?include=user_stats")) {
-            Ok(v) => Ok(User::from(&v)),
-            Err(_) => Ok(User::from(&self.get(&format!("users/{id}"))?)),
+        let mut u = match self.get(&format!("users/{id}?include=user_stats")) {
+            Ok(v) => User::from(&v),
+            Err(_) => User::from(&self.get(&format!("users/{id}"))?),
+        };
+        // No count in the profile: ask for the profile's stats, then for
+        // the per-game stats (added up).
+        if u.clips == 0 && !u.id.is_empty() {
+            if let Ok(v) = self.get(&format!("users/{}/profileStats", u.id)) {
+                u.clips = clip_count(&v);
+            }
         }
+        if u.clips == 0 && !u.id.is_empty() {
+            if let Ok(v) = self.get(&format!("users/{}/categoryStats?q=&includeHidden=true&limit=100", u.id)) {
+                u.clips = list(&v).iter().map(clip_count).sum();
+            }
+        }
+        Ok(u)
     }
 
     /// The signed-in user's uploaded clips, newest first. One page: see the
@@ -709,6 +722,28 @@ mod tests {
 /// by Medal. Fetch the next page only when it's about to be shown (see
 /// `load_more` in ui/medal_page.rs). The clip calls below cap `limit` at this.
 pub const PAGE: u32 = 50;
+
+/// The clip count in a stats reply (`users/:id/profileStats`). Tries the
+/// usual names first, then any number whose name says it counts clips or
+/// content (not views, likes or the like), up to three levels down.
+fn clip_count(v: &Value) -> i64 {
+    const KEYS: &[&str] = &["contentCount", "clipCount", "clipsCount", "totalContent", "totalClips", "contentsCount", "clips", "content", "publicContentCount"];
+    fn exact(v: &Value, depth: u32) -> Option<i64> {
+        let o = v.as_object()?;
+        KEYS.iter().find_map(|k| o.get(*k).and_then(|x| x.as_i64()).filter(|n| *n > 0)).or_else(|| if depth > 0 { o.values().find_map(|x| exact(x, depth - 1)) } else { None })
+    }
+    fn loose(v: &Value, depth: u32) -> Option<i64> {
+        let o = v.as_object()?;
+        o.iter()
+            .find_map(|(k, x)| {
+                let k = k.to_ascii_lowercase();
+                let about = (k.contains("clip") || k.contains("content")) && !["view", "like", "comment", "share", "follow", "repost", "watch"].iter().any(|w| k.contains(w));
+                x.as_i64().filter(|n| about && *n > 0)
+            })
+            .or_else(|| if depth > 0 { o.values().find_map(|x| loose(x, depth - 1)) } else { None })
+    }
+    exact(v, 3).or_else(|| loose(v, 3)).unwrap_or(0)
+}
 
 fn privacy_code(p: &str) -> u32 {
     match p {
