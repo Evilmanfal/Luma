@@ -504,6 +504,10 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 // with silence used gigabytes and a whole CPU core.
                 crate::paths::log(format!("{source:?} audio: {:.0} s behind (the PC slept?), skipping ahead", behind as f64 / RATE as f64));
                 written += behind;
+                // A minute or more: a sleep, not a stall (see `WOKE_UP`).
+                if behind > 60 * RATE as i64 {
+                    super::WOKE_UP.store(true, Ordering::Relaxed);
+                }
             } else if behind > (RATE / 20) as i64 {
                 at48.extend(std::iter::repeat([0.0, 0.0]).take(behind as usize));
             }

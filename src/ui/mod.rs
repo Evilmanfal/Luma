@@ -752,6 +752,27 @@ impl AppView {
         .detach();
     }
 
+    /// Every 30 minutes in the tray. Nothing is drawn there, so nothing
+    /// should grow; this lets go of what still could over hours, and hands
+    /// memory freed since (by recording sessions starting and stopping, the
+    /// Medal page letting go of its data) back to Windows.
+    fn tray_upkeep(&mut self) {
+        // Finished uploads: their clips carry the Medal link now. Failed
+        // ones keep only the newest per clip (it shows the ✕).
+        let mut seen = std::collections::HashSet::new();
+        let mut keep: Vec<Upload> = Vec::new();
+        for u in self.uploads.drain(..).rev() {
+            let wanted = !u.done || (u.error.is_some() && seen.insert(u.path.clone()));
+            if wanted {
+                keep.push(u);
+            }
+        }
+        keep.reverse();
+        self.uploads = keep;
+        self.uploads.shrink_to_fit();
+        crate::system::trim_memory();
+    }
+
     /// A new window is showing the view again (shown from the tray).
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hwnd = crate::tray::hwnd_of(window);
@@ -1230,6 +1251,13 @@ impl AppView {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
+        // Woke from a sleep Windows didn't announce: start recording afresh
+        // (below, this same tick), and hand back what the old one used.
+        if crate::capture::WOKE_UP.swap(false, Ordering::Relaxed) && self.recorder.is_recording() {
+            crate::paths::log("the PC slept while recording (no notice from Windows): restarting recording");
+            self.recorder.stop();
+            crate::system::trim_memory();
+        }
         self.detect_game(cx);
         let game = self.detected.clone();
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
@@ -1396,6 +1424,10 @@ impl AppView {
         // older than its cache time (3 minutes); only then does it ask Medal.
         if self.page == Page::Medal && !self.in_tray && self.ticks % 3 == 0 {
             self.medal.refresh_shown(cx);
+        }
+        // In the tray for hours: keep memory from creeping up.
+        if self.in_tray && self.ticks % 1800 == 900 {
+            self.tray_upkeep();
         }
         // A few minutes away from the Medal page (or in the tray): its data
         // is let go (saved to disk first, read back when it's shown again).

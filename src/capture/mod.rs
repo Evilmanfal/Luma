@@ -67,6 +67,14 @@ pub struct StartConfig {
     pub keep_secs: u32,
 }
 
+/// Set by the audio and video threads when their clock jumped far ahead:
+/// the PC slept without Windows saying so first (Modern Standby can do
+/// that), so recording ran through the sleep. The app then restarts
+/// recording, as after a sleep it was told about: once, after a long jump
+/// like that, the encoder's memory grew to gigabytes and stayed there until
+/// recording restarted.
+pub static WOKE_UP: AtomicBool = AtomicBool::new(false);
+
 pub struct Recorder {
     pub ring: Arc<Mutex<Ring>>,
     pub video: Arc<VideoShared>,

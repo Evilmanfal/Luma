@@ -349,6 +349,10 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
             std::thread::sleep(due - now);
         } else if now - due > Duration::from_millis(250) {
             // Fell far behind (system stall): skip ahead instead of rushing frames.
+            // A minute or more behind: the PC slept (see `WOKE_UP`).
+            if now - due > Duration::from_secs(60) {
+                super::WOKE_UP.store(true, Ordering::Relaxed);
+            }
             *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
         }
         let mut fresh = capture.latest(&gpu, frame_tex)?;
