@@ -138,7 +138,8 @@ $pass = Get-SavedPassphrase $Key
 $typed = -not $pass
 if ($typed) { $pass = Read-Passphrase "Passphrase for $Key" }
 if ($Publish) {
-    if (git status --porcelain --untracked-files=no) { Fail "commit or stash your changes first (git status)" }
+    # (A dry run's version bump is fine: this run makes the same one.)
+    if (git status --porcelain --untracked-files=no -- . ':!Cargo.toml' ':!hook/Cargo.toml' ':!Cargo.lock') { Fail "commit or stash your changes first (git status)" }
     git fetch origin main --quiet
     if ((git rev-list --count HEAD..origin/main) -ne '0') { Fail "main has commits you don't have: git pull first" }
     if (gh release view $tag 2>$null) { Fail "$tag is already released" }
