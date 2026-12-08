@@ -121,7 +121,9 @@ pub fn small_copy(src: &Path, cx: &mut App) -> Option<PathBuf> {
         }
         let img = image::open(&src).ok()?;
         let small = img.resize(320, 320 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle);
-        small.to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).ok()?;
+        let tmp = out.with_extension("tmp");
+        small.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg).ok()?;
+        std::fs::rename(&tmp, &out).ok()?;
         Some(out)
     })
 }
@@ -155,13 +157,29 @@ pub fn remote(url: &str, cx: &mut App) -> Option<PathBuf> {
         if out.exists() {
             return Some(out);
         }
-        let bytes = reqwest::blocking::get(&url).ok()?.bytes().ok()?;
+        let bytes = http().get(&url).send().ok()?.error_for_status().ok()?.bytes().ok()?;
         // Shrink to what the page shows (≤ 480 px wide) so drawing stays fast,
         // and store as JPEG (Medal serves webp/png too).
         let img = image::load_from_memory(&bytes).ok()?;
         let img = if img.width() > 480 { img.resize(480, 480 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle) } else { img };
-        img.to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).ok()?;
+        // Written whole, then renamed: a half-written file would be used for good.
+        let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
+        img.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg).ok()?;
+        std::fs::rename(&tmp, &out).ok()?;
         Some(out)
+    })
+}
+
+/// One HTTP client for every picture download: connections and TLS sessions
+/// are reused (a Medal page loads dozens of avatars and thumbnails), and a
+/// stalled download can't hold a background thread for good.
+fn http() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
     })
 }
 

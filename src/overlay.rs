@@ -759,6 +759,12 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
         VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
         CloseHandle(proc_);
     }
-    INJECTED.lock().push(pid);
+    let mut injected = INJECTED.lock();
+    // Games launched over a long session: only the recent ones matter (an
+    // old process id is a game that's long closed).
+    if injected.len() >= 64 {
+        injected.drain(..32);
+    }
+    injected.push(pid);
     Ok(())
 }

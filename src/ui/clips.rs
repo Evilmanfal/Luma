@@ -190,7 +190,6 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let clip = this.library.clips.iter().find(|c| c.path == path).cloned()?;
         let menu = clip_menu(this, &clip, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.context_menu = None;
-            this.confirm_delete = None;
             this.confirm_unupload = None;
             cx.notify();
         }));
@@ -848,7 +847,6 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         .child(icon_button("f-more", "more", 44.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
             this.more_open = !this.more_open;
             this.context_menu = None;
-            this.confirm_delete = None;
             this.confirm_unupload = None;
             cx.notify();
         })));
@@ -1093,7 +1091,6 @@ fn more_holder(menu: Stateful<Div>, open: bool, shown: f32, right: f32) -> Div {
 /// "…" button and right-clicking a clip.
 pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
     let path = c.path.clone();
-    let confirming = this.confirm_delete.as_ref() == Some(&c.path);
     let unuploading = this.confirm_unupload.as_ref() == Some(&c.path);
     let item = |id: &'static str, ic: &'static str, label: String, color: u32| {
         div()
@@ -1138,7 +1135,6 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 move |this, _, _, cx| {
                     if this.confirm_unupload.as_ref() != Some(&path) {
                         this.confirm_unupload = Some(path.clone());
-                        this.confirm_delete = None;
                         cx.notify();
                         return;
                     }
@@ -1201,22 +1197,11 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 cx.notify();
             }
         })))
-        .child(item("m-del", "trash", if confirming { "Click again to delete".into() } else { "Delete".into() }, RED).on_click(cx.listener({
+        .child(item("m-del", "trash", "Delete".into(), RED).on_click(cx.listener({
             let path = path.clone();
-            move |this, _, _, cx| {
-                if this.confirm_delete.as_ref() != Some(&path) {
-                    this.confirm_delete = Some(path.clone());
-                    this.confirm_unupload = None;
-                    cx.notify();
-                    return;
-                }
-                let ok = this.library.delete(&path);
-                this.forget_deleted_in_medal(cx);
+            move |this, _, window, cx| {
                 close_menus(this);
-                if this.popout.as_ref() == Some(&path) {
-                    this.popout = None;
-                }
-                this.notify(if ok { "Moved to the Recycle Bin" } else { "Couldn't delete the file" }, ok, cx);
+                delete_clips(this, vec![path.clone()], window, cx);
             }
         })))
 }
@@ -1226,7 +1211,6 @@ fn close_menus(this: &mut AppView) {
     this.copy_menu = None;
     this.tag_open = None;
     this.context_menu = None;
-    this.confirm_delete = None;
     this.confirm_unupload = None;
 }
 
@@ -1267,7 +1251,6 @@ fn star_button(c: &Clip, id: SharedString, cx: &mut Context<AppView>) -> Statefu
 /// Right-click on a clip: open the clip menu where the mouse is.
 fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &mut Context<AppView>) {
     this.more_open = false;
-    this.confirm_delete = None;
     this.confirm_unupload = None;
     this.context_menu = Some((path, at));
     cx.notify();
@@ -1458,12 +1441,39 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
         .items_center()
         .gap(px(8.))
         .child(row.flex_1())
+        .children(storage_bar(this))
         .child(quiet("select", "check-circle", "Select").on_click(cx.listener(|this, _, _, cx| start_select(this, cx))))
         .child(quiet("open-folder", "folder", "Open folder").on_click(cx.listener(|this, _, _, _| {
             let _ = std::fs::create_dir_all(this.settings.clips_dir());
             crate::win::shell_open(this.settings.clips_dir());
         })))
         .into_any_element()
+}
+
+/// How full the storage limit is, when clips are deleted past it.
+fn storage_bar(this: &AppView) -> Option<AnyElement> {
+    let st = &this.settings.storage;
+    if !st.auto_delete || st.limit_gb == 0 {
+        return None;
+    }
+    let used = this.library.total_bytes();
+    let limit = st.limit_gb as u64 * 1_000_000_000;
+    let full = (used as f64 / limit as f64).clamp(0.0, 1.0) as f32;
+    const W: f32 = 96.;
+    Some(
+        div()
+            .id("storage-bar")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(format!("{} of {} GB", crate::library::human_size(used), st.limit_gb))
+            .child(div().w(px(W)).h(px(4.)).rounded(px(2.)).bg(rgb(SURFACE)).child(div().h_full().w(px(W * full)).rounded(px(2.)).bg(rgb(if full >= 0.9 { RED } else { ACCENT }))))
+            .tooltip(|_, cx| cx.new(|_| Tip("Past this, the oldest clips go to the Recycle Bin (never favourites)".into())).into())
+            .into_any_element(),
+    )
 }
 
 /// Starts picking clips (Select).
@@ -1474,7 +1484,6 @@ fn start_select(this: &mut AppView, cx: &mut Context<AppView>) {
     this.games_open = false;
     this.select_mode = true;
     this.picked.clear();
-    this.confirm_bulk_delete = false;
     cx.notify();
 }
 
@@ -1948,10 +1957,37 @@ impl GridShape {
 /// Every clip as a 16:9 picture, `shape.cols` to a row, under a heading for
 /// the month it was clipped in (like Medal) when sorted by date; click an
 /// older one to open it in the popout.
+/// A tile's Medal mark: the upload's progress while it runs, a link icon
+/// once the clip has a share link. None otherwise.
+fn upload_mark(this: &AppView, c: &Clip) -> Option<Div> {
+    let tag = |ic: &'static str, color: u32| small_tag("").flex().items_center().gap(px(3.)).child(icon(ic, 11., rgb(color)));
+    match this.upload_state(&c.path) {
+        Some(u) if !u.done && u.error.is_none() => {
+            let p = u.progress.load(std::sync::atomic::Ordering::Relaxed);
+            Some(tag("upload", ACCENT).child(format!("{}%", p / 10)))
+        }
+        Some(u) if u.error.is_some() => Some(tag("x", RED)),
+        _ => c.medal_id.is_some().then(|| tag("link", TEXT)),
+    }
+}
+
 fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
-        let msg = if this.library.clips.is_empty() { "No clips yet." } else { "No clips match." };
-        return muted(msg).into_any_element();
+        if this.library.clips.is_empty() {
+            return muted("No clips yet.").into_any_element();
+        }
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(muted("No clips match."))
+            .child(button("clear-filters", "Clear filters").on_click(cx.listener(|this, _, _, cx| {
+                this.filter_games.clear();
+                this.favorites_only = false;
+                this.search.update(cx, |i, cx| i.clear(cx));
+                cx.notify();
+            })))
+            .into_any_element();
     }
     let (cols, row_h) = (shape.cols, shape.row_h);
     const HEAD_H: f32 = 34.;
@@ -1984,6 +2020,27 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
         i = j;
     }
     let heights: Vec<f32> = items.iter().map(|it| if matches!(it, Item::Month(..)) { HEAD_H } else { row_h }).collect();
+    this.clips_ui.rows = items.iter().filter_map(|it| if let Item::Row(r) = it { Some(r.clone()) } else { None }).collect();
+    // The keys moved the ring: scroll just enough to show its clip.
+    if std::mem::take(&mut this.clips_ui.reveal) {
+        let at = this.clips_ui.focus.as_ref().and_then(|f| shown.iter().position(|c| &c.path == f));
+        let item = at.and_then(|i| items.iter().position(|it| matches!(it, Item::Row(r) if r.contains(&i))));
+        if let (Some(item), Some(top)) = (item, this.scroll.grid_top.get()) {
+            let y: f32 = heights[..item].iter().sum::<f32>() + item as f32 * GAP;
+            let view = this.scroll.handle.bounds();
+            let (vt, vh) = (f32::from(view.origin.y), f32::from(view.size.height));
+            // The scroll position that puts the row at the top of the view.
+            let row_top = top + y - vt;
+            let (pos, margin) = (this.scroll.pos(), 24.);
+            if row_top - margin < pos {
+                this.scroll.set_pos(row_top - margin);
+                cx.notify();
+            } else if row_top + row_h + margin > pos + vh {
+                this.scroll.set_pos(row_top + row_h + margin - vh);
+                cx.notify();
+            }
+        }
+    }
     // Only the items on screen (and a little either side) are built; the rest
     // are empty space of the same height. Hundreds of tiles otherwise make
     // every scroll frame slow. Until the grid's place is known: the first few.
@@ -2065,6 +2122,8 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
         let mut r = div().flex().gap(px(14.));
         let selecting = this.select_mode;
         for c in row {
+            let ringed = this.clips_ui.ring && this.clips_ui.focus.as_ref() == Some(&c.path);
+            let mark = upload_mark(this, c);
             let picked = selecting && this.picked.contains(&c.path);
             let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) || hero == Some(c.path.as_path()) };
             let path = c.path.clone();
@@ -2098,6 +2157,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                             .bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.0), linear_color_stop(rgba(0x000000c0), 1.0))),
                     )
                     .when(is_sel, |d| d.child(accent_ring(10.)))
+                    .when(ringed, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).border_2().border_color(rgb(TEXT))))
                     // Title on the left, the date it was clipped on the right.
                     .child(
                         div()
@@ -2111,7 +2171,17 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                             .child(div().flex_1().min_w(px(0.)).flex().child(rename_label(this, c, RenameSpot::Tile, 12., cx)))
                             .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
                     )
-                    .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(6.)).top(px(6.)).child(small_tag(duration(c.play_length())))))
+                    // Top right: on Medal (or uploading), then the length.
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(6.))
+                            .top(px(6.))
+                            .flex()
+                            .gap(px(4.))
+                            .children(mark)
+                            .when(!c.screenshot && c.duration > 0.0, |d| d.child(small_tag(duration(c.play_length())))),
+                    )
                     // Picked: dimmed a little, so the tick and the outline stand out.
                     .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).bg(rgba(0xff5a3c22))))
                     .child(if selecting { pick_mark(picked) } else { star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx).into_any_element() })
@@ -2120,6 +2190,9 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         if std::mem::take(&mut this.clips_ui.swallow_click) {
                             return;
                         }
+                        // The keys go on from here; the ring shows once they're used.
+                        this.clips_ui.focus = Some(path.clone());
+                        this.clips_ui.ring = false;
                         // Ctrl-click picks clips one by one, like File Explorer.
                         if e.modifiers().control && !this.select_mode {
                             close_popout(this);
@@ -2131,7 +2204,6 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                             if !this.picked.remove(&path) {
                                 this.picked.insert(path.clone());
                             }
-                            this.confirm_bulk_delete = false;
                             cx.notify();
                         } else {
                             open_clip(this, path.clone(), window, cx)
@@ -2421,7 +2493,6 @@ fn pick_mark(picked: bool) -> AnyElement {
 pub fn end_select(this: &mut AppView) {
     this.select_mode = false;
     this.picked.clear();
-    this.confirm_bulk_delete = false;
 }
 
 /// The bar shown instead of the filters while picking clips: how many are
@@ -2431,7 +2502,6 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let shown: Vec<std::path::PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
     let all_picked = !shown.is_empty() && shown.iter().all(|p| this.picked.contains(p));
     let all_fav = n > 0 && this.library.clips.iter().filter(|c| this.picked.contains(&c.path)).all(|c| c.favorite);
-    let confirming = this.confirm_bulk_delete;
     let label = |t: String| div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).child(t);
     div()
         .flex()
@@ -2450,7 +2520,6 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             } else {
                 this.picked.extend(shown.iter().cloned());
             }
-            this.confirm_bulk_delete = false;
             cx.notify();
         })))
         .when(n > 0, |d| {
@@ -2460,19 +2529,9 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     c.favorite = !all_fav;
                 }
                 this.library.save();
-                this.confirm_bulk_delete = false;
                 cx.notify();
             })))
-            .child(
-                danger("sel-del", if confirming { format!("Delete {n}? Click again") } else { format!("Delete {n}") }).on_click(cx.listener(move |this, _, window, cx| {
-                    if !this.confirm_bulk_delete {
-                        this.confirm_bulk_delete = true;
-                        cx.notify();
-                        return;
-                    }
-                    delete_picked(this, window, cx);
-                })),
-            )
+            .child(danger("sel-del", format!("Delete {n}")).on_click(cx.listener(move |this, _, window, cx| delete_picked(this, window, cx))))
         })
         .child(primary("sel-done", "Done").on_click(cx.listener(|this, _, _, cx| {
             end_select(this);
@@ -2481,12 +2540,20 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
-/// Moves the picked clips to the Recycle Bin (like deleting one).
+/// Deletes the picked clips (like deleting one).
 fn delete_picked(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let picked: Vec<std::path::PathBuf> = this.picked.drain().collect();
-    this.confirm_bulk_delete = false;
+    delete_clips(this, picked, window, cx);
+    if this.library.clips.is_empty() {
+        end_select(this);
+    }
+}
+
+/// Deletes clips with Undo on the notice: they leave the library now, and
+/// their files go to the Recycle Bin when the notice goes.
+fn delete_clips(this: &mut AppView, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<AppView>) {
     // A clip open in the player holds its file: close it first.
-    if this.editor.as_ref().map(|e| picked.contains(&e.clip.path)).unwrap_or(false) {
+    if this.editor.as_ref().map(|e| paths.contains(&e.clip.path)).unwrap_or(false) {
         if let Some(mut ed) = this.editor.take() {
             ed.pause();
             if let Some(img) = ed.take_image() {
@@ -2494,28 +2561,111 @@ fn delete_picked(this: &mut AppView, window: &mut Window, cx: &mut Context<AppVi
             }
         }
     }
-    if this.popout.as_ref().map(|p| picked.contains(p)).unwrap_or(false) {
+    if this.popout.as_ref().map(|p| paths.contains(p)).unwrap_or(false) {
         this.popout = None;
     }
-    let (mut ok, mut failed) = (0, 0);
-    for p in &picked {
-        if this.library.delete(p) {
-            ok += 1;
-        } else {
-            failed += 1;
+    // The ring moves to the clip after the deleted one.
+    if let Some(f) = this.clips_ui.focus.clone().filter(|f| paths.contains(f)) {
+        let order: Vec<PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
+        let at = order.iter().position(|p| p == &f).unwrap_or(0);
+        this.clips_ui.focus = order[at..].iter().chain(order[..at].iter().rev()).find(|p| !paths.contains(p)).cloned();
+    }
+    // A notice with Undo still up: that delete goes ahead now.
+    this.finish_deletes(cx);
+    let n = this.library.stage_delete(&paths);
+    if n > 0 {
+        this.notify_undo(if n == 1 { "Clip deleted".to_string() } else { format!("{n} clips deleted") }, cx);
+    }
+}
+
+/// Keys on the Clips page while no clip is open over it. Arrows move the
+/// focus ring, Enter opens the clip (or picks it while selecting), F
+/// favourites it, Delete deletes it (or the picked clips), Esc hides the
+/// ring. Ctrl+F goes to the search, Ctrl+A picks every clip shown, Ctrl+Z
+/// brings back clips just deleted. Returns true if the key was used.
+pub fn handle_key(this: &mut AppView, key: &str, ctrl: bool, typing: bool, window: &mut Window, cx: &mut Context<AppView>) -> bool {
+    if ctrl && key == "f" {
+        this.search.read(cx).focus_handle(cx).focus(window);
+        cx.notify();
+        return true;
+    }
+    if typing {
+        return false;
+    }
+    let focus = this.clips_ui.focus.clone().filter(|p| this.library.clips.iter().any(|c| &c.path == p));
+    match key {
+        "z" if ctrl => {
+            if this.library.staged.is_empty() {
+                return false;
+            }
+            this.undo_delete(cx);
         }
-    }
-    this.forget_deleted_in_medal(cx);
-    let plural = |n: usize| if n == 1 { "clip" } else { "clips" };
-    if failed == 0 {
-        this.notify(format!("Moved {ok} {} to the Recycle Bin", plural(ok)), true, cx);
-    } else {
-        this.notify(format!("Moved {ok} {} to the Recycle Bin; {failed} couldn't be deleted", plural(ok)), false, cx);
-    }
-    if this.library.clips.is_empty() {
-        end_select(this);
+        "a" if ctrl => {
+            if !this.select_mode {
+                start_select(this, cx);
+            }
+            let shown: Vec<PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
+            this.picked.extend(shown);
+        }
+        "left" | "right" | "up" | "down" => move_focus(this, key, cx),
+        "enter" | "space" if focus.is_some() => {
+            let p = focus.unwrap();
+            if this.select_mode {
+                if !this.picked.remove(&p) {
+                    this.picked.insert(p);
+                }
+            } else if key == "enter" {
+                open_clip(this, p, window, cx);
+            } else {
+                return false;
+            }
+        }
+        "f" if !ctrl && focus.is_some() => toggle_favorite(this, focus.as_deref().unwrap()),
+        "delete" => {
+            let paths: Vec<PathBuf> = if this.select_mode && !this.picked.is_empty() {
+                this.picked.drain().collect()
+            } else if let Some(p) = focus {
+                vec![p]
+            } else {
+                return false;
+            };
+            delete_clips(this, paths, window, cx);
+        }
+        "escape" if this.clips_ui.ring => this.clips_ui.ring = false,
+        _ => return false,
     }
     cx.notify();
+    true
+}
+
+/// Moves the focus ring one clip with an arrow key, across the grid as it's
+/// laid out (month headings start new rows). The first key shows the ring.
+fn move_focus(this: &mut AppView, key: &str, cx: &mut Context<AppView>) {
+    let order: Vec<PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
+    if order.is_empty() {
+        return;
+    }
+    let ui = &mut this.clips_ui;
+    let at = ui.focus.as_ref().and_then(|f| order.iter().position(|p| p == f));
+    let next = match at {
+        Some(i) if ui.ring => {
+            let row = ui.rows.iter().position(|r| r.contains(&i));
+            let col = row.map(|r| i - ui.rows[r].start).unwrap_or(0);
+            let in_row = |r: &std::ops::Range<usize>| (r.start + col).min(r.end - 1);
+            match key {
+                "left" => i.saturating_sub(1),
+                "right" => (i + 1).min(order.len() - 1),
+                "up" => row.and_then(|r| r.checked_sub(1)).and_then(|r| ui.rows.get(r)).map(in_row).unwrap_or(i),
+                _ => row.and_then(|r| ui.rows.get(r + 1)).map(in_row).unwrap_or(i),
+            }
+        }
+        // Hidden ring (the last clip clicked): it shows where it is.
+        Some(i) => i,
+        None => 0,
+    };
+    ui.focus = order.get(next).cloned();
+    ui.ring = true;
+    ui.reveal = true;
 }
 
 /// Where a clip's rename box shows.
@@ -2557,6 +2707,14 @@ pub struct ClipsUi {
     /// count of the changes (so its animation starts over each time).
     month_pick: std::cell::RefCell<std::collections::HashMap<(i32, u32), (bool, std::time::Instant, u32)>>,
     pub rename_spot: RenameSpot,
+    /// The clip the keys act on: the last one clicked or moved to.
+    focus: Option<PathBuf>,
+    /// The focus ring shows (the keys moved it; a click hides it).
+    ring: bool,
+    /// Scroll the focused clip into view on the next draw.
+    reveal: bool,
+    /// The grid's rows as last drawn, as ranges of the shown clips.
+    rows: Vec<std::ops::Range<usize>>,
 }
 
 /// How far the mouse moves before a press on the grid becomes a box.
@@ -2621,7 +2779,6 @@ fn drag_pick(this: &mut AppView) {
         }
     }
     this.picked = picked;
-    this.confirm_bulk_delete = false;
 }
 
 /// The button came up: the box (if any) is done.
@@ -2730,7 +2887,6 @@ fn toggle_month(this: &mut AppView, month: (i32, u32), cx: &mut Context<AppView>
     } else {
         this.picked.extend(paths);
     }
-    this.confirm_bulk_delete = false;
     cx.notify();
 }
 

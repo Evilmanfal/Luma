@@ -550,9 +550,15 @@ pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<Path
     let img = if screenshot {
         image::open(clip)?.to_rgb8()
     } else {
-        let fr = FrameReader::open(clip)?;
+        // Decode at twice the thumbnail's width (at most 1280 px): enough for a
+        // sharp downscale, and far less to copy off the GPU for small tiles.
+        let fr = FrameReader::open_scaled(clip, (width * 2).clamp(width, 1280.max(width)))?;
         let at = (fr.duration * 0.3).min(2.0);
-        let f = fr.frame_at(at)?.or(fr.frame_at(0.0)?).ok_or_else(|| anyhow!("no frames"))?;
+        // Only go back to the start when there's no frame at `at`.
+        let f = match fr.frame_at(at)? {
+            Some(f) => f,
+            None => fr.frame_at(0.0)?.ok_or_else(|| anyhow!("no frames"))?,
+        };
         let mut rgb = Vec::with_capacity((f.width * f.height * 3) as usize);
         for px in f.bgra.chunks_exact(4) {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
@@ -561,8 +567,12 @@ pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<Path
     };
     let w = width.min(img.width().max(1));
     let h = ((img.height() as u64 * w as u64) / img.width().max(1) as u64).max(1) as u32;
-    let small = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
-    small.save_with_format(&out, image::ImageFormat::Jpeg)?;
+    let small = if (w, h) == img.dimensions() { img } else { image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle) };
+    // Written whole, then renamed: a half-written file would be used as the
+    // thumbnail for good (it's only made when missing).
+    let tmp = out.with_extension("tmp");
+    small.save_with_format(&tmp, image::ImageFormat::Jpeg)?;
+    std::fs::rename(&tmp, &out)?;
     Ok(out)
 }
 
