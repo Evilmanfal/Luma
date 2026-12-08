@@ -165,6 +165,11 @@ pub struct Library {
     /// out of the Medal app's library too.
     #[serde(skip)]
     pub deleted: Vec<PathBuf>,
+    /// Clips deleted a moment ago, still on disk so the delete can be undone
+    /// (see `stage_delete`). Saved with the others: if Luma closes before
+    /// they're sent to the Recycle Bin, they come back.
+    #[serde(skip)]
+    pub staged: Vec<Clip>,
 }
 
 fn index_path() -> PathBuf {
@@ -180,7 +185,12 @@ impl Library {
     }
 
     pub fn save(&self) {
-        if let Ok(json) = serde_json::to_vec(self) {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            clips: Vec<&'a Clip>,
+        }
+        let saved = Saved { clips: self.clips.iter().chain(&self.staged).collect() };
+        if let Ok(json) = serde_json::to_vec(&saved) {
             let p = index_path();
             let tmp = p.with_extension("tmp");
             // A failed save (the file locked, the disk full) is logged, not silent.
@@ -197,7 +207,7 @@ impl Library {
         let mut files = Vec::new();
         collect(dir, 0, &mut files);
         for f in files {
-            if known.contains_key(&f) {
+            if known.contains_key(&f) || self.is_staged(&f) {
                 continue;
             }
             let ext = f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -248,6 +258,60 @@ impl Library {
             self.save();
         }
         ok
+    }
+
+    /// Takes clips out of the library without touching their files yet:
+    /// `commit_staged` sends them to the Recycle Bin, `undo_staged` puts them
+    /// back. Clips already waiting are sent first. Returns how many were taken.
+    pub fn stage_delete(&mut self, paths: &[PathBuf]) -> usize {
+        self.commit_staged();
+        let before = self.clips.len();
+        let (gone, kept): (Vec<Clip>, Vec<Clip>) = self.clips.drain(..).partition(|c| paths.contains(&c.path));
+        self.clips = kept;
+        self.staged = gone;
+        let n = before - self.clips.len();
+        if n > 0 {
+            self.save();
+        }
+        n
+    }
+
+    /// Puts the clips waiting to be deleted back. Returns how many.
+    pub fn undo_staged(&mut self) -> usize {
+        let n = self.staged.len();
+        if n == 0 {
+            return 0;
+        }
+        self.clips.append(&mut self.staged);
+        self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        self.save();
+        n
+    }
+
+    /// Sends the clips waiting to be deleted to the Recycle Bin. A file that
+    /// can't be deleted (in use) stays in the library. Returns (deleted, failed).
+    pub fn commit_staged(&mut self) -> (usize, usize) {
+        if self.staged.is_empty() {
+            return (0, 0);
+        }
+        let (mut ok, mut failed) = (0, 0);
+        for c in std::mem::take(&mut self.staged) {
+            if self.delete_unsaved(&c.path) {
+                ok += 1;
+            } else {
+                failed += 1;
+                self.clips.push(c);
+            }
+        }
+        if failed > 0 {
+            self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        }
+        self.save();
+        (ok, failed)
+    }
+
+    pub fn is_staged(&self, path: &Path) -> bool {
+        self.staged.iter().any(|c| c.path == path)
     }
 
     /// `delete` without writing library.json, for deleting many at once.
@@ -341,6 +405,10 @@ impl Library {
         self.clips.retain(|c| c.source != "medal" || keep.contains(&c.path));
         changed |= self.clips.len() != before;
         for m in medal {
+            // Deleted a moment ago (it can still be undone): not added again.
+            if self.is_staged(&m.path) {
+                continue;
+            }
             // A file Luma already knows (e.g. Luma's own clip) stays Luma's.
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
                 if c.source == "medal" && (c.thumb != m.thumbnail || c.medal_id != m.remote_id || c.game != m.game || c.events != m.events || (c.title != m.title && (c.title_from_medal || c.title.is_empty()))) {

@@ -85,6 +85,8 @@ pub struct AppView {
     /// The user stopped recording; don't restart it until they turn it on again.
     paused: bool,
     toast: Option<(String, bool, Instant)>,
+    /// The notice offers Undo for clips just deleted (`Library::staged`).
+    undo_toast: bool,
     autoclip: AutoClipper,
     event_stop: Option<Arc<AtomicBool>>,
     event_tx: async_channel::Sender<GameEvent>,
@@ -165,14 +167,11 @@ pub struct AppView {
     pub more_open: bool,
     /// A right-click menu: which clip, and where the mouse was.
     pub context_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
-    pub confirm_delete: Option<PathBuf>,
     /// "Remove from Medal" was clicked once; a second click does it.
     pub confirm_unupload: Option<PathBuf>,
     /// Picking several clips on the Clips page (Select), and the ones picked.
     pub select_mode: bool,
     pub picked: std::collections::HashSet<PathBuf>,
-    /// "Delete" was pressed once for the picked clips (a second press deletes).
-    pub confirm_bulk_delete: bool,
     /// The clip tile being hovered, playing a muted preview.
     pub hover_preview: Option<clips::HoverPreview>,
     /// The big clip on the Clips page, playing muted while the window is focused.
@@ -209,6 +208,10 @@ pub struct AppView {
     last_disk_warning: Option<Instant>,
     last_unread: usize,
     ticks: u64,
+    /// The game the last background check found (see `detect_game`).
+    detected: Option<games::RunningGame>,
+    /// A background game check is running.
+    detecting: bool,
     /// Closed to the tray: the window is gone (and with it everything only
     /// the window needs); recording, hotkeys and the tray keep going.
     pub in_tray: bool,
@@ -375,6 +378,7 @@ impl AppView {
             manual: false,
             paused: false,
             toast: None,
+            undo_toast: false,
             autoclip: AutoClipper::new(),
             event_stop: None,
             event_tx,
@@ -419,11 +423,9 @@ impl AppView {
             hero_path: None,
             more_open: false,
             context_menu: None,
-            confirm_delete: None,
             confirm_unupload: None,
             select_mode: false,
             picked: Default::default(),
-            confirm_bulk_delete: false,
             folder_check_running: false,
             hover_preview: None,
             hero_preview: None,
@@ -448,6 +450,8 @@ impl AppView {
             last_disk_warning: None,
             last_unread: 0,
             ticks: 0,
+            detected: None,
+            detecting: false,
             in_tray: false,
             reopening: false,
             last_bounds: None,
@@ -652,6 +656,7 @@ impl AppView {
     pub fn restart_app(&mut self, cx: &mut Context<Self>) {
         let Ok(exe) = std::env::current_exe() else { return };
         self.recorder.stop();
+        self.finish_deletes(cx);
         match std::process::Command::new(exe).arg("--restarted").spawn() {
             Ok(_) => cx.quit(),
             Err(e) => self.notify(format!("Couldn't restart Luma: {e}"), false, cx),
@@ -667,6 +672,7 @@ impl AppView {
             return;
         };
         self.recorder.stop();
+        self.finish_deletes(cx);
         match crate::updater::apply(&dir, &[]) {
             Ok(()) => cx.quit(),
             Err(e) => self.notify(format!("Couldn't install the update: {e:#}"), false, cx),
@@ -783,7 +789,41 @@ impl AppView {
     }
 
     pub fn notify(&mut self, msg: impl Into<String>, ok: bool, cx: &mut Context<Self>) {
+        // Another notice replaces the one with Undo: the delete goes ahead.
+        if std::mem::take(&mut self.undo_toast) {
+            self.finish_deletes(cx);
+        }
         self.toast = Some((msg.into(), ok, Instant::now()));
+        cx.notify();
+    }
+
+    /// A notice with an Undo button, for clips just deleted.
+    pub fn notify_undo(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some((msg.into(), true, Instant::now()));
+        self.undo_toast = true;
+        cx.notify();
+    }
+
+    /// Sends the clips deleted a moment ago to the Recycle Bin (the time to
+    /// undo is over, or Luma is closing).
+    pub fn finish_deletes(&mut self, cx: &mut Context<Self>) {
+        self.undo_toast = false;
+        let (ok, failed) = self.library.commit_staged();
+        if ok > 0 {
+            self.forget_deleted_in_medal(cx);
+        }
+        if failed > 0 {
+            let what = if failed == 1 { "1 clip".to_string() } else { format!("{failed} clips") };
+            self.toast = Some((format!("Couldn't delete {what}: the file is in use"), false, Instant::now()));
+            cx.notify();
+        }
+    }
+
+    /// Brings back the clips deleted a moment ago.
+    pub fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        self.undo_toast = false;
+        let n = self.library.undo_staged();
+        self.toast = (n > 0).then(|| (if n == 1 { "Clip restored".to_string() } else { format!("{n} clips restored") }, true, Instant::now()));
         cx.notify();
     }
 
@@ -861,7 +901,7 @@ impl AppView {
         if !self.folder_check_running {
             self.folder_check_running = true;
             let dir = PathBuf::from(self.settings.clips_dir());
-            let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+            let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
             spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
                 this.folder_check_running = false;
                 if changed.unwrap_or(false) {
@@ -1061,7 +1101,7 @@ impl AppView {
             return;
         }
         let dir = PathBuf::from(self.settings.clips_dir());
-        let known: Vec<PathBuf> = self.library.clips.iter().map(|c| c.path.clone()).collect();
+        let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
         spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
             if changed.unwrap_or(false) {
                 let dir = PathBuf::from(this.settings.clips_dir());
@@ -1162,10 +1202,35 @@ impl AppView {
         self.game.as_ref().map(|g| g.name.clone()).unwrap_or_default()
     }
 
+    /// Looks for a running game in the background: listing processes and
+    /// their windows can take long enough to stutter the window. A game
+    /// opening or closing is acted on as soon as the check finishes.
+    fn detect_game(&mut self, cx: &mut Context<Self>) {
+        if self.detecting {
+            return;
+        }
+        self.detecting = true;
+        let custom: Vec<(String, String)> = self.settings.custom_games.clone();
+        let unknown = self.settings.recording.record_unknown_games;
+        // Not `spawn_job`: that redraws the window after every check.
+        cx.spawn(async move |this, cx| {
+            let game = cx.background_executor().spawn(async move { games::detect(&custom, unknown) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.detecting = false;
+                let changed = game.as_ref().map(|g| g.pid) != this.game.as_ref().map(|g| g.pid);
+                this.detected = game;
+                if changed {
+                    this.tick(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
-        let custom: Vec<(String, String)> = self.settings.custom_games.clone();
-        let game = games::detect(&custom, self.settings.recording.record_unknown_games);
+        self.detect_game(cx);
+        let game = self.detected.clone();
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
         crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
@@ -1357,6 +1422,9 @@ impl AppView {
         if let Some((_, _, at)) = &self.toast {
             if at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
+                if self.undo_toast {
+                    self.finish_deletes(cx);
+                }
                 cx.notify();
             }
         }
@@ -2389,6 +2457,21 @@ impl Render for AppView {
                         .child(icons::icon(if *ok { "check" } else { "x" }, 14., rgb(ON_ACCENT))),
                 )
                 .child(msg.clone())
+                .when(self.undo_toast, |d| {
+                    d.child(
+                        div()
+                            .id("toast-undo")
+                            .ml(px(4.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SURFACE)))
+                            .child("Undo")
+                            .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
+                    )
+                })
         });
         div()
             .size_full()
@@ -2459,6 +2542,14 @@ impl Render for AppView {
                     clips::end_select(this);
                     cx.notify();
                     return;
+                }
+                // The grid's keys: focus ring, open, favourite, delete, search, pick all, undo.
+                if this.page == Page::Clips && this.rename.is_none() {
+                    let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                    let ctrl = e.keystroke.modifiers.control;
+                    if clips::handle_key(this, e.keystroke.key.as_str(), ctrl, typing, window, cx) {
+                        return;
+                    }
                 }
                 if this.page != Page::Editor || this.editor.is_none() {
                     return;
