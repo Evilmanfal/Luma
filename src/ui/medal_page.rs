@@ -86,7 +86,7 @@ fn load_disk_cache(then_view: bool, cx: &mut Context<AppView>) {
             let text = std::fs::read_to_string(disk_cache_path())?;
             Ok(serde_json::from_str::<DiskCache>(&text)?)
         },
-        |this, r: anyhow::Result<DiskCache>, cx| {
+        move |this, r: anyhow::Result<DiskCache>, cx| {
             let m = &mut this.medal;
             m.restoring = false;
             let me = m.client.try_lock().and_then(|c| c.my_id());
