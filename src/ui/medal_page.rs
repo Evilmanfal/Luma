@@ -1317,7 +1317,7 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         div().flex().flex_col().gap(px(14.)).child(head).child(cards)
     });
     // The coin enlarged over everything, while it's open.
-    let big_coin = match (this.medal.coin_big, this.medal.user.clone()) {
+    let big_coin = match (this.medal.coin_big && !super::perf_mode(), this.medal.user.clone()) {
         (true, Some(u)) => Some(coin_overlay(this, &u, window, cx)),
         _ => None,
     };
@@ -1345,9 +1345,18 @@ const COIN_FONTS: [&[u8]; 2] = [include_bytes!("../../assets/fonts/InterTight-Bo
 /// is drawn at its size); the other just shows the same picture, so the two
 /// sizes never take turns redrawing it.
 fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
-    let live = big == this.medal.coin_big;
+    // Performance mode: a plain coin (no wings or rim stars), drawn once on
+    // the CPU when it changes, no spinning or enlarging; a click flips it
+    // straight to the other face.
+    let perf = super::perf_mode();
+    let live = big == (this.medal.coin_big && !perf);
     let sp = &mut this.medal.spin;
-    if live && sp.moving() {
+    if perf && sp.moving() {
+        sp.angle = sp.target.unwrap_or_else(|| settle_face(sp.angle, sp.vel)).rem_euclid(360.);
+        sp.vel = 0.;
+        sp.target = None;
+        sp.last = None;
+    } else if live && sp.moving() {
         sp.step();
         window.request_animation_frame();
     }
@@ -1367,7 +1376,7 @@ fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::W
     let tier = super::coin::tier_for(clip_total(this, u).map(|(c, _)| c).unwrap_or(0));
     // Your handle on the back, left off in streamer mode (like the card).
     let handle = if this.settings.app.streamer_mode { String::new() } else { u.name.clone() };
-    let key = format!("{}|{}|{n}|{tier}|{handle}", u.avatar, pic.is_some());
+    let key = format!("{}|{}|{n}|{tier}|{handle}|{perf}", u.avatar, pic.is_some());
     if this.medal.coin_key != key {
         this.medal.coin_key = key.clone();
         spawn_job(
@@ -1376,7 +1385,10 @@ fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::W
                 use super::coin;
                 let front = pic.as_deref().and_then(coin::front_face).unwrap_or_else(coin::blank_face);
                 let back = coin::back_face(&handle, &n, tier, &COIN_FONTS).unwrap_or_else(|| image::RgbaImage::from_pixel(coin::TEX, coin::TEX, image::Rgba([0xff, 0x5a, 0x3c, 255])));
-                Ok(Arc::new(coin::Faces { front, back, tier, wings: coin::wings(tier) }))
+                // No wings (or the stars on them) in performance mode: a
+                // smaller picture to draw and no wings texture to keep.
+                let wings = if perf { None } else { coin::wings(tier) };
+                Ok(Arc::new(coin::Faces { front, back, tier, wings }))
             },
             move |this, r: anyhow::Result<Arc<super::coin::Faces>>, cx| {
                 if let (true, Ok(faces)) = (this.medal.coin_key == key, r) {
@@ -1416,8 +1428,15 @@ fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::W
             let used = faces.clone();
             spawn_job(
                 cx,
-                // On the GPU when it can be; on the CPU otherwise.
-                move || Ok(super::coin_gpu::draw(&faces, want, px_n).unwrap_or_else(|| super::coin::draw(&faces, want, px_n))),
+                // On the GPU when it can be; on the CPU otherwise. Always the
+                // CPU in performance mode, which then lets go of the GPU.
+                move || {
+                    if perf {
+                        super::coin_gpu::release();
+                        return Ok(super::coin::draw(&faces, want, px_n));
+                    }
+                    Ok(super::coin_gpu::draw(&faces, want, px_n).unwrap_or_else(|| super::coin::draw(&faces, want, px_n)))
+                },
                 move |this, r: anyhow::Result<image::RgbaImage>, cx| {
                     this.medal.coin_busy = false;
                     let Ok(pixels) = r else { return };
@@ -1470,7 +1489,7 @@ fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::W
         .size_full()
     });
     // On the small coin: a button to see it big.
-    let enlarge = (!big && live).then(|| {
+    let enlarge = (!big && live && !perf).then(|| {
         div()
             .id("coin-enlarge")
             .absolute()
@@ -1510,6 +1529,16 @@ fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::W
         .when(live, |d| {
             d.on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
                 let sp = &mut this.medal.spin;
+                if super::perf_mode() {
+                    // Straight to the other face, no turning in between.
+                    sp.angle = ((sp.angle / 180.).round() * 180. + 180.).rem_euclid(360.);
+                    sp.vel = 0.;
+                    sp.target = None;
+                    sp.last = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 sp.drag = Some((f32::from(e.position.x), std::time::Instant::now()));
                 sp.dragged = 0.;
                 sp.vel = 0.;

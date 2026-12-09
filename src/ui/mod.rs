@@ -2788,8 +2788,8 @@ impl TabSlide {
 /// Settings → App → Performance mode (kept here so any drawing code can check it).
 static PERF_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Performance mode is on: skip animations, smooth scrolling, clip autoplay
-/// and the live sound meters.
+/// Performance mode is on: skip animations, smooth scrolling, clip autoplay,
+/// the live sound meters, and the Medal coin's wings, spinning and GPU drawing.
 pub fn perf_mode() -> bool {
     PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }

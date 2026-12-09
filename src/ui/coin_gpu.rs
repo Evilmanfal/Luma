@@ -54,6 +54,15 @@ pub fn draw(faces: &Arc<Faces>, angle: f32, px: u32) -> Option<RgbaImage> {
     }
 }
 
+/// Lets go of the GPU device and everything on it (performance mode). It's
+/// made again the next time `draw` is called.
+pub fn release() {
+    let mut state = GPU.lock();
+    if matches!(*state, State::Ready(_)) {
+        *state = State::Untried;
+    }
+}
+
 struct Target {
     w: u32,
     h: u32,

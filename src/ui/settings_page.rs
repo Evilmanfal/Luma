@@ -2461,7 +2461,7 @@ fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppVie
                 .child(switch(
                     "perfmode",
                     "Performance mode",
-                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves and live sound meters",
+                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves, live sound meters, and the Medal coin's wings, spinning and GPU drawing",
                     a.performance_mode,
                     cx,
                     |t| t.settings.app.performance_mode = !t.settings.app.performance_mode,
