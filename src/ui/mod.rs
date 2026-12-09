@@ -5,6 +5,7 @@
 pub mod app_icon;
 mod clips;
 mod coin;
+mod coin_gpu;
 mod editor;
 mod images;
 pub mod icons;
@@ -2606,6 +2607,11 @@ impl Render for AppView {
                         "right" if !typing => clips::step_popout(this, true, window, cx),
                         _ => {}
                     }
+                    return;
+                }
+                // Esc closes the enlarged coin on the Medal page.
+                if this.page == Page::Medal && e.keystroke.key == "escape" && medal_page::close_big_coin(this) {
+                    cx.notify();
                     return;
                 }
                 // The same for a Medal clip playing over the Medal page.
