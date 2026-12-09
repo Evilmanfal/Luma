@@ -352,6 +352,13 @@ impl Client {
         Ok(out)
     }
 
+    /// The people the signed-in user follows.
+    pub fn following(&self) -> Result<Vec<User>> {
+        let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
+        let v = self.get(&format!("users/{id}/following?limit=200"))?;
+        Ok(list(&v).iter().map(User::from).collect())
+    }
+
     pub fn friends(&self) -> Result<Vec<User>> {
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
         let v = self.get(&format!("users/{id}/friends?limit=200"))?;

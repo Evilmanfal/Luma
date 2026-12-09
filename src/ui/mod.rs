@@ -7,6 +7,7 @@ mod clips;
 mod discord_copy;
 pub use discord_copy::self_test as discord_copy_self_test;
 mod coin;
+mod coin_gpu;
 mod editor;
 mod images;
 pub mod icons;
@@ -2619,6 +2620,11 @@ impl Render for AppView {
                     }
                     return;
                 }
+                // Esc closes the enlarged coin on the Medal page.
+                if this.page == Page::Medal && e.keystroke.key == "escape" && medal_page::close_big_coin(this) {
+                    cx.notify();
+                    return;
+                }
                 // The same for a Medal clip playing over the Medal page.
                 if this.page == Page::Medal && this.medal.popout.is_some() {
                     let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
@@ -2793,8 +2799,8 @@ impl TabSlide {
 /// Settings → App → Performance mode (kept here so any drawing code can check it).
 static PERF_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Performance mode is on: skip animations, smooth scrolling, clip autoplay
-/// and the live sound meters.
+/// Performance mode is on: skip animations, smooth scrolling, clip autoplay,
+/// the live sound meters, and the Medal coin's wings, spinning and GPU drawing.
 pub fn perf_mode() -> bool {
     PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }

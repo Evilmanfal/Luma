@@ -75,6 +75,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi",
@@ -110,6 +111,12 @@ panic = "abort"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Luma itself, lightly optimized even in debug builds: the Medal coin is
+# ray traced every frame it turns, far too slow unoptimized. Costs a little
+# compile time.
+[profile.dev.package.luma]
+opt-level = 1
 
 [patch.crates-io]
 # GPUI 0.2.2 with Neo's idle-CPU patch (see vendor/gpui/NEO-PATCH.md).

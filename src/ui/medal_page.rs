@@ -20,7 +20,7 @@ pub enum Tab {
     Mine,
     Friends,
     Notifications,
-    /// The feed: your clips and those of people you follow, newest first.
+    /// The feed: public clips of people you follow, newest first.
     Home,
     /// Clips you're tagged in.
     Tagged,
@@ -197,33 +197,67 @@ struct Spin {
 
 impl Spin {
     fn moving(&self) -> bool {
-        self.drag.is_none() && (self.vel != 0. || self.angle % 180. != 0.)
+        self.drag.is_none() && (self.vel != 0. || self.target.is_some() || self.angle % 180. != 0.)
     }
 
-    /// One animation step: friction while fast, then a spring to the
-    /// nearest face.
+    /// One animation step: friction while fast, then a critically damped
+    /// spring onto a face. The face is the next one in the direction it's
+    /// turning, past where it would coast to, so it never swings back, and
+    /// the spring takes over at the speed it's going, so there's no jolt.
+    /// Worked in small steps however long the frame was, so it moves the
+    /// same at any frame rate.
     fn step(&mut self) {
         let now = std::time::Instant::now();
-        let dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(1. / 60.).min(0.05);
+        let mut left = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(1. / 60.).min(0.1);
         self.last = Some(now);
-        match self.target {
-            None if self.vel.abs() > 240. => {
-                self.vel *= (-1.6 * dt).exp();
+        while left > 0. {
+            let dt = left.min(1. / 240.);
+            left -= dt;
+            if self.target.is_none() && self.vel.abs() > SPIN_SETTLE {
+                self.vel *= (-SPIN_FRICTION * dt).exp();
                 self.angle += self.vel * dt;
+                continue;
             }
-            _ => {
-                let target = *self.target.get_or_insert_with(|| (self.angle / 180.).round() * 180.);
-                let acc = 140. * (target - self.angle) - 22. * self.vel;
-                self.vel += acc * dt;
-                self.angle += self.vel * dt;
-                if (target - self.angle).abs() < 0.4 && self.vel.abs() < 8. {
-                    self.angle = target.rem_euclid(360.);
-                    self.vel = 0.;
-                    self.target = None;
-                    self.last = None;
-                }
+            let target = *self.target.get_or_insert_with(|| settle_face(self.angle, self.vel));
+            let acc = SPIN_SPRING * (target - self.angle) - 2. * SPIN_SPRING.sqrt() * self.vel;
+            self.vel += acc * dt;
+            self.angle += self.vel * dt;
+            if (target - self.angle).abs() < 0.05 && self.vel.abs() < 2. {
+                self.angle = target.rem_euclid(360.);
+                self.vel = 0.;
+                self.target = None;
+                self.last = None;
+                return;
             }
         }
+    }
+
+    /// Flips it to the other face, easing there.
+    fn flip(&mut self) {
+        self.target = Some((self.angle / 180.).round() * 180. + 180.);
+        self.last = None;
+    }
+}
+
+/// Degrees a second below which the spring takes over from friction.
+const SPIN_SETTLE: f32 = 360.;
+/// How quickly a fast spin slows (per second).
+const SPIN_FRICTION: f32 = 1.4;
+/// The settling spring's stiffness (critically damped).
+const SPIN_SPRING: f32 = 70.;
+
+/// The face (a multiple of 180°) a coin at `angle` turning at `vel`
+/// settles on: the next one past where it would coast to, in the
+/// direction it's going (the nearest when it's still).
+fn settle_face(angle: f32, vel: f32) -> f32 {
+    // A critically damped spring starting at `vel` travels vel / ω further.
+    let coast = angle + vel / SPIN_SPRING.sqrt();
+    if vel > 1. {
+        (coast / 180.).ceil() * 180.
+    } else if vel < -1. {
+        (coast / 180.).floor() * 180.
+    } else {
+        (angle / 180.).round() * 180.
     }
 }
 
@@ -251,6 +285,17 @@ pub struct MedalState {
     coin_key: String,
     /// The coin as last drawn: (angle, size in pixels, picture).
     coin_img: Option<(f32, u32, Arc<gpui::RenderImage>)>,
+    /// A made-up clip count picked with the test tier buttons (debug
+    /// builds), shown instead of the real one; `None` = the real count.
+    test_clips: Option<i64>,
+    /// The coin is being drawn in the background.
+    coin_busy: bool,
+    /// The coin is enlarged over the dimmed page.
+    coin_big: bool,
+    /// When the last coin picture was started (to keep it to ~60 a second).
+    coin_started: Option<std::time::Instant>,
+    /// Coin pictures replaced, to let go of on the next frame.
+    coin_spare: Vec<Arc<gpui::RenderImage>>,
     user_input: Entity<TextInput>,
     pass_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
@@ -352,6 +397,11 @@ impl MedalState {
             coin_faces: None,
             coin_key: String::new(),
             coin_img: None,
+            test_clips: None,
+            coin_busy: false,
+            coin_big: false,
+            coin_started: None,
+            coin_spare: Vec::new(),
             user_input,
             pass_input,
             code_input,
@@ -770,8 +820,12 @@ fn load_more(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
 
 /// Lets go of the coin's drawn picture (off the dashboard).
 fn drop_coin(this: &mut AppView, window: &mut gpui::Window) {
+    this.medal.coin_big = false;
     if let Some((_, _, picture)) = this.medal.coin_img.take() {
         let _ = window.drop_image(picture);
+    }
+    for old in this.medal.coin_spare.drain(..) {
+        let _ = window.drop_image(old);
     }
 }
 
@@ -809,13 +863,15 @@ fn load_tab(m: &mut MedalState, tab: Tab, cx: &mut Context<AppView>) {
                 cx,
                 move || {
                     let c = crate::medal::Client::snapshot(&client);
-                    Ok((c.following_feed(30)?, c.my_clips(crate::medal::PAGE, 0).unwrap_or_default()))
+                    // The following list too: people whose newest clip is
+                    // too old for Medal's following feed are still in it.
+                    Ok((c.following_feed(30)?, c.my_clips(crate::medal::PAGE, 0).unwrap_or_default(), c.following().unwrap_or_default()))
                 },
-                move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>)>, cx| {
+                move |this, r: anyhow::Result<(Vec<Content>, Vec<Content>, Vec<User>)>, cx| {
                     this.medal.busy_refresh = false;
                     match r {
-                        Ok((feed, mine)) => {
-                            fetch_feed_more(this, &feed, cx);
+                        Ok((feed, mine, following)) => {
+                            fetch_feed_more(this, &feed, &following, cx);
                             // Your newest clips go in front of the whole list, if it's loaded.
                             let mine = match &this.medal.mine {
                                 Load::Ready(old) => merge_newest(old, mine),
@@ -1130,7 +1186,9 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(BORDER))
-                .child(coin(this, &u, 168., window, cx))
+                .child(coin(this, &u, 132., false, window, cx))
+                .children(tier_badge(this, &u))
+                .children(test_tiers(this, cx))
                 .child(
                     div()
                         .w_full()
@@ -1258,6 +1316,11 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         let cards = clip_cards(this, v.into_iter().take(across).collect(), true, avail, cx);
         div().flex().flex_col().gap(px(14.)).child(head).child(cards)
     });
+    // The coin enlarged over everything, while it's open.
+    let big_coin = match (this.medal.coin_big && !super::perf_mode(), this.medal.user.clone()) {
+        (true, Some(u)) => Some(coin_overlay(this, &u, window, cx)),
+        _ => None,
+    };
     div()
         .flex()
         .flex_col()
@@ -1268,6 +1331,7 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
             div().flex().when(!beside, |d| d.flex_col().items_start()).gap(px(SIDE_GAP)).child(profile).child(rows),
         )
         .children(preview)
+        .children(big_coin)
         .into_any_element()
 }
 
@@ -1276,10 +1340,23 @@ const COIN_FONTS: [&[u8]; 2] = [include_bytes!("../../assets/fonts/InterTight-Bo
 
 /// Your picture as a 3D coin you can spin: drag it sideways (or click it to
 /// flip it). Its back shows how many clips you've posted. Drawn by
-/// `coin::draw` again each frame it turns.
-fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+/// `coin::draw` again each frame it turns. `big`: the enlarged one over the
+/// dimmed page. Only the one showing is live (it turns, takes the mouse and
+/// is drawn at its size); the other just shows the same picture, so the two
+/// sizes never take turns redrawing it.
+fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    // Performance mode: a plain coin (no wings or rim stars), drawn once on
+    // the CPU when it changes, no spinning or enlarging; a click flips it
+    // straight to the other face.
+    let perf = super::perf_mode();
+    let live = big == (this.medal.coin_big && !perf);
     let sp = &mut this.medal.spin;
-    if sp.moving() {
+    if perf && sp.moving() {
+        sp.angle = sp.target.unwrap_or_else(|| settle_face(sp.angle, sp.vel)).rem_euclid(360.);
+        sp.vel = 0.;
+        sp.target = None;
+        sp.last = None;
+    } else if live && sp.moving() {
         sp.step();
         window.request_animation_frame();
     }
@@ -1291,13 +1368,15 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
     let pic = images::remote(&u.avatar, cx);
     // Medal's count; if its reply had none, the clips loaded so far ("50+"
     // while there are more pages).
-    let n = match &this.medal.mine {
-        _ if u.clips > 0 => count(u.clips),
-        Load::Ready(v) if this.medal.all_loaded[Tab::Mine as usize] => count(v.len() as i64),
-        Load::Ready(v) => format!("{}+", count(v.len() as i64)),
-        _ => "–".to_string(),
+    let n = match clip_total(this, u) {
+        Some((c, true)) => count(c),
+        Some((c, false)) => format!("{}+", count(c)),
+        None => "–".to_string(),
     };
-    let key = format!("{}|{}|{n}", u.avatar, pic.is_some());
+    let tier = super::coin::tier_for(clip_total(this, u).map(|(c, _)| c).unwrap_or(0));
+    // Your handle on the back, left off in streamer mode (like the card).
+    let handle = if this.settings.app.streamer_mode { String::new() } else { u.name.clone() };
+    let key = format!("{}|{}|{n}|{tier}|{handle}|{perf}", u.avatar, pic.is_some());
     if this.medal.coin_key != key {
         this.medal.coin_key = key.clone();
         spawn_job(
@@ -1305,8 +1384,11 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
             move || {
                 use super::coin;
                 let front = pic.as_deref().and_then(coin::front_face).unwrap_or_else(coin::blank_face);
-                let back = coin::back_face(&n, &COIN_FONTS).unwrap_or_else(|| image::RgbaImage::from_pixel(coin::TEX, coin::TEX, image::Rgba([0xff, 0x5a, 0x3c, 255])));
-                Ok(Arc::new(coin::Faces { front, back }))
+                let back = coin::back_face(&handle, &n, tier, &COIN_FONTS).unwrap_or_else(|| image::RgbaImage::from_pixel(coin::TEX, coin::TEX, image::Rgba([0xff, 0x5a, 0x3c, 255])));
+                // No wings (or the stars on them) in performance mode: a
+                // smaller picture to draw and no wings texture to keep.
+                let wings = if perf { None } else { coin::wings(tier) };
+                Ok(Arc::new(coin::Faces { front, back, tier, wings }))
             },
             move |this, r: anyhow::Result<Arc<super::coin::Faces>>, cx| {
                 if let (true, Ok(faces)) = (this.medal.coin_key == key, r) {
@@ -1320,18 +1402,60 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
             },
         );
     }
+    // Pictures replaced since the last frame: let go of them here, where
+    // the window is to hand.
+    for old in this.medal.coin_spare.drain(..) {
+        let _ = window.drop_image(old);
+    }
+    // Ray traced in the background, one picture at a time: the page keeps
+    // showing the newest one finished, and the next starts from wherever
+    // the coin has got to by then. So rendering never waits on it, and it
+    // never draws more than one frame's worth at once. Turns of under a
+    // tenth of a degree aren't drawn again.
     let px_n = (size * window.scale_factor()).round().max(1.) as u32;
-    if let Some(faces) = this.medal.coin_faces.clone() {
-        let stale = this.medal.coin_img.as_ref().map(|(a, p, _)| *a != angle || *p != px_n).unwrap_or(true);
-        if stale {
-            let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(super::coin::draw(&faces, angle, px_n))]));
-            if let Some((_, _, old)) = this.medal.coin_img.replace((angle, px_n, picture)) {
-                let _ = window.drop_image(old);
-            }
+    let want = (angle * 10.).round() / 10.;
+    if let (Some(faces), false, true) = (this.medal.coin_faces.clone(), this.medal.coin_busy, live) {
+        let stale = this.medal.coin_img.as_ref().map(|(a, p, _)| *a != want || *p != px_n).unwrap_or(true);
+        // At most about 60 a second while it turns: a faster screen would
+        // otherwise have it traced every refresh. Too soon: look again
+        // next frame, so the last angle still gets drawn.
+        let soon = this.medal.coin_started.map(|t| t.elapsed() < std::time::Duration::from_millis(16)).unwrap_or(false);
+        if stale && soon {
+            window.request_animation_frame();
+        } else if stale {
+            this.medal.coin_started = Some(std::time::Instant::now());
+            this.medal.coin_busy = true;
+            let used = faces.clone();
+            spawn_job(
+                cx,
+                // On the GPU when it can be; on the CPU otherwise. Always the
+                // CPU in performance mode, which then lets go of the GPU.
+                move || {
+                    if perf {
+                        super::coin_gpu::release();
+                        return Ok(super::coin::draw(&faces, want, px_n));
+                    }
+                    Ok(super::coin_gpu::draw(&faces, want, px_n).unwrap_or_else(|| super::coin::draw(&faces, want, px_n)))
+                },
+                move |this, r: anyhow::Result<image::RgbaImage>, cx| {
+                    this.medal.coin_busy = false;
+                    let Ok(pixels) = r else { return };
+                    // Made from faces since replaced: shown, but drawn again.
+                    let current = this.medal.coin_faces.as_ref().map(|f| Arc::ptr_eq(f, &used)).unwrap_or(false);
+                    let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]));
+                    if let Some((_, _, old)) = this.medal.coin_img.replace((if current { want } else { f32::NAN }, px_n, picture)) {
+                        this.medal.coin_spare.push(old);
+                    }
+                    cx.notify();
+                },
+            );
         }
     }
+    // With wings the picture is wider and taller than the coin, spilling
+    // out round it (the coin keeps its place in the layout).
+    let (l, t, w, h) = this.medal.coin_faces.as_deref().map(super::coin::picture_rect).unwrap_or((0., 0., 1., 1.));
     let drawn: AnyElement = match &this.medal.coin_img {
-        Some((_, _, picture)) => img(picture.clone()).size(px(size)).into_any_element(),
+        Some((_, _, picture)) => img(picture.clone()).absolute().left(px(size * l)).top(px(size * t)).w(px(size * w)).h(px(size * h)).into_any_element(),
         None => div().size(px(size)).rounded(px(size)).bg(rgb(PANEL_2)).into_any_element(),
     };
     // While dragging, follow the mouse anywhere in the window.
@@ -1364,25 +1488,238 @@ fn coin(this: &mut AppView, u: &User, size: f32, window: &mut gpui::Window, cx: 
         .absolute()
         .size_full()
     });
+    // On the small coin: a button to see it big.
+    let enlarge = (!big && live && !perf).then(|| {
+        div()
+            .id("coin-enlarge")
+            .absolute()
+            .right(px(-6.))
+            .bottom(px(-2.))
+            .size(px(28.))
+            .rounded(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BORDER_2)))
+            .child(icon("maximize", 13., rgb(SOFT)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.medal.coin_big = true;
+                // Focused, so Esc reaches the app's keys to close it.
+                this.focus.focus(window);
+                cx.notify();
+            }))
+    });
     div()
-        .id("coin")
+        .id(if big { "coin-big" } else { "coin" })
         .relative()
         .size(px(size))
+        // Room above for wings that sweep up past the coin.
+        .mt(px((-t * size - 16.).max(0.)))
         .flex_none()
-        .when(dragging, |d| d.cursor_grabbing())
-        .when(!dragging, |d| d.cursor_grab())
+        .when(live && dragging, |d| d.cursor_grabbing())
+        .when(live && !dragging, |d| d.cursor_grab())
         .child(drawn)
-        .children(watcher)
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-            let sp = &mut this.medal.spin;
-            sp.drag = Some((f32::from(e.position.x), std::time::Instant::now()));
-            sp.dragged = 0.;
-            sp.vel = 0.;
-            sp.target = None;
-            sp.last = None;
-            cx.notify();
-        }))
+        .children(live.then_some(watcher).flatten())
+        .children(enlarge)
+        .when(live, |d| {
+            d.on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                let sp = &mut this.medal.spin;
+                if super::perf_mode() {
+                    // Straight to the other face, no turning in between.
+                    sp.angle = ((sp.angle / 180.).round() * 180. + 180.).rem_euclid(360.);
+                    sp.vel = 0.;
+                    sp.target = None;
+                    sp.last = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                sp.drag = Some((f32::from(e.position.x), std::time::Instant::now()));
+                sp.dragged = 0.;
+                sp.vel = 0.;
+                sp.target = None;
+                sp.last = None;
+                // Not a click on the dimmed page behind the big one.
+                cx.stop_propagation();
+                cx.notify();
+            }))
+        })
         .into_any_element()
+}
+
+/// Closes the enlarged coin (Esc); `false` if it wasn't open.
+pub fn close_big_coin(this: &mut AppView) -> bool {
+    let open = this.medal.coin_big;
+    this.medal.coin_big = false;
+    this.medal.spin.drag = None;
+    open
+}
+
+/// The coin enlarged over the dimmed page, to spin it big: drag to spin,
+/// click to flip; click outside it or the close button to go back.
+fn coin_overlay(this: &mut AppView, u: &User, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    let vp = window.viewport_size();
+    let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+    // As big as fits with room for the wings and the badge under it.
+    let (_, _, pw, ph) = this.medal.coin_faces.as_deref().map(super::coin::picture_rect).unwrap_or((0., 0., 1., 1.));
+    let size = (vw * 0.82 / pw).min(vh * 0.62 / ph).clamp(120., 560.);
+    let close = |this: &mut AppView, cx: &mut Context<AppView>| {
+        this.medal.coin_big = false;
+        // Let go of a drag in progress, so the small coin doesn't think
+        // it's still being held.
+        this.medal.spin.drag = None;
+        cx.notify();
+    };
+    let backdrop = div()
+        .id("coin-backdrop")
+        .w(px(vw))
+        .h(px(vh))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(18.))
+        .bg(gpui::rgba(0x000000c0))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
+        .child(
+            div()
+                .id("coin-big-close")
+                .absolute()
+                .top(px(20.))
+                .right(px(20.))
+                .size(px(36.))
+                .rounded(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(PANEL_2))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BORDER_2)))
+                .child(icon("x", 16., rgb(TEXT)))
+                .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
+        )
+        .child(
+            // The coin and its badge: clicks here don't close it.
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(18.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(coin(this, u, size, true, window, cx))
+                .children(tier_badge(this, u))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("Drag to spin · click to flip · Esc to close")),
+        );
+    gpui::deferred(gpui::anchored().position(gpui::point(px(0.), px(0.))).child(backdrop)).with_priority(3).into_any_element()
+}
+
+/// How many clips you've posted on Medal: Medal's count, else the clips
+/// loaded so far. `true` when it's exact (not "at least").
+fn clip_total(this: &AppView, u: &User) -> Option<(i64, bool)> {
+    if let Some(c) = this.medal.test_clips {
+        return Some((c, true));
+    }
+    match &this.medal.mine {
+        _ if u.clips > 0 => Some((u.clips, true)),
+        Load::Ready(v) => Some((v.len() as i64, this.medal.all_loaded[Tab::Mine as usize])),
+        _ => None,
+    }
+}
+
+/// For testing (debug builds only): a button per tier that shows the coin
+/// and badge as if you had that many clips, and "Real" to go back.
+fn test_tiers(this: &AppView, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    use super::coin::TIERS;
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    // A count partway into each tier, so the progress bar shows too.
+    let pick = |i: usize| match TIERS.get(i + 1) {
+        Some(next) => TIERS[i].min + (next.min - TIERS[i].min) * 2 / 5,
+        None => TIERS[i].min + 204,
+    };
+    let chip = |id: SharedString, label: SharedString, color: u32, on: bool, clips: Option<i64>| {
+        div()
+            .id(id)
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(px(99.))
+            .border_1()
+            .border_color(rgb(if on { color } else { BORDER_2 }))
+            .text_size(px(11.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(if on { color } else { MUTED }))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(color)))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.medal.test_clips = clips;
+                cx.notify();
+            }))
+    };
+    let mut row = div().flex().flex_wrap().justify_center().gap(px(4.)).child(chip("test-tier-real".into(), "Real".into(), TEXT, this.medal.test_clips.is_none(), None));
+    for (i, t) in TIERS.iter().enumerate() {
+        let clips = pick(i);
+        let on = this.medal.test_clips.map(super::coin::tier_for) == Some(i);
+        row = row.child(chip(format!("test-tier-{i}").into(), t.name.into(), t.color, on, Some(clips)));
+    }
+    Some(div().flex().flex_col().items_center().gap(px(4.)).child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("Test tier (debug build)")).child(row).into_any_element())
+}
+
+/// Under the coin: its tier, and how far it is to the next one.
+fn tier_badge(this: &AppView, u: &User) -> Option<AnyElement> {
+    use super::coin::{tier_for, TIERS};
+    let (clips, _) = clip_total(this, u)?;
+    let i = tier_for(clips);
+    let t = &TIERS[i];
+    let next = TIERS.get(i + 1);
+    let (frac, note) = match next {
+        Some(nx) => {
+            let span = (nx.min - t.min).max(1) as f32;
+            (((clips - t.min) as f32 / span).clamp(0., 1.), format!("{} more to {}", count(nx.min - clips), nx.name))
+        }
+        None => (1., "Top tier".to_string()),
+    };
+    const BAR_W: f32 = 180.;
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(99.))
+                    .border_1()
+                    .border_color(rgb(t.color))
+                    .text_color(rgb(t.color))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                    .child(icon("star-filled", 12., rgb(t.color)))
+                    .child(format!("{} coin", t.name)),
+            )
+            .child(
+                div()
+                    .w(px(BAR_W))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(rgb(BORDER_2))
+                    .child(div().h_full().w(px(BAR_W * frac)).rounded(px(2.)).bg(rgb(t.color))),
+            )
+            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(note))
+            .into_any_element(),
+    )
 }
 
 /// Degrees the coin turns for each pixel the mouse moves.
@@ -1405,16 +1742,20 @@ fn coin_move(this: &mut AppView, x: f32, cx: &mut Context<AppView>) {
 fn coin_up(this: &mut AppView, cx: &mut Context<AppView>) {
     let sp = &mut this.medal.spin;
     let Some((_, last_t)) = sp.drag.take() else { return };
+    sp.last = None;
     if sp.dragged < 3. {
         // A click: flip it over.
-        sp.vel = 900.;
-    } else if last_t.elapsed().as_millis() > 80 {
+        sp.vel = 0.;
+        sp.flip();
+        cx.notify();
+        return;
+    }
+    if last_t.elapsed().as_millis() > 80 {
         // Held still before letting go: no spin.
         sp.vel = 0.;
     }
     sp.vel = sp.vel.clamp(-2400., 2400.);
     sp.target = None;
-    sp.last = None;
     cx.notify();
 }
 
@@ -2763,7 +3104,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     holder.into_any_element()
 }
 
-/// The feed: your clips and those of people you follow, newest first, one
+/// The feed: public clips of the people you follow, newest first, one
 /// under the other (like Medal's). Click a clip to play it with its comments.
 fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     let feed = match &this.medal.feed {
@@ -2771,24 +3112,22 @@ fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         Load::Failed(e) => return muted(format!("Couldn't load the feed: {e}")).text_color(rgb(RED)).into_any_element(),
         Load::Ready(v) => v.clone(),
     };
-    let mine = match &this.medal.mine {
-        Load::Ready(v) => v.clone(),
-        _ => Vec::new(),
-    };
-    let me = this.medal.user.clone();
+    // Only other people's posted (public) clips: your own are on your
+    // profile tiles, and your Medal library also holds clips you never
+    // posted (private, or only saved to the cloud), which don't belong here.
+    let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
     let mut posts: Vec<(Content, bool)> = Vec::new();
-    for c in mine {
-        posts.push((c, true));
-    }
     for c in feed.into_iter().chain(this.medal.feed_more.iter().cloned()) {
-        if !posts.iter().any(|(p, _)| p.id == c.id) {
-            let own = me.as_ref().map(|u| u.id == c.author_id).unwrap_or(false);
-            posts.push((c, own));
+        let own = !me.is_empty() && c.author_id == me;
+        let public = c.privacy.map(|p| p == 0).unwrap_or(true);
+        if !own && public && !posts.iter().any(|(p, _)| p.id == c.id) {
+            posts.push((c, false));
         }
     }
     posts.sort_by(|a, b| b.0.created.cmp(&a.0.created));
     if posts.is_empty() {
-        return muted("Nothing here yet: clips you and the people you follow post show up here.").into_any_element();
+        let msg = if this.medal.feed_more_busy { "Loading clips from people you follow…" } else { "Nothing here yet: clips the people you follow post show up here." };
+        return muted(msg).into_any_element();
     }
     // As wide as the page allows, at most 820 px, with the video at 16:9.
     let w = (f32::from(window.viewport_size().width) - 56. - 24.).clamp(320., 820.);
@@ -3015,8 +3354,8 @@ const FEED_PER_PERSON: u32 = 10;
 /// Fetches the recent uploads of everyone in the following feed, when the
 /// feed changed (someone posted) or a minute went by; the feed shows them
 /// with your own, newest first.
-fn fetch_feed_more(this: &mut AppView, feed: &[Content], cx: &mut Context<AppView>) {
-    let mut key: Vec<String> = feed.iter().map(|c| c.id.clone()).collect();
+fn fetch_feed_more(this: &mut AppView, feed: &[Content], following: &[User], cx: &mut Context<AppView>) {
+    let mut key: Vec<String> = feed.iter().map(|c| c.id.clone()).chain(following.iter().map(|u| format!("u:{}", u.id))).collect();
     key.sort();
     // It asks Medal once per person followed: only when someone posts, or
     // once the cache is old.
@@ -3029,6 +3368,12 @@ fn fetch_feed_more(this: &mut AppView, feed: &[Content], cx: &mut Context<AppVie
     for c in feed {
         if !c.author_id.is_empty() && !people.iter().any(|p| p.0 == c.author_id) {
             people.push((c.author_id.clone(), c.author.clone(), c.author_avatar.clone()));
+        }
+    }
+    for u in following {
+        if !u.id.is_empty() && !people.iter().any(|p| p.0 == u.id) {
+            let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+            people.push((u.id.clone(), name, u.avatar.clone()));
         }
     }
     let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
