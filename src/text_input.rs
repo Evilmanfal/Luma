@@ -51,6 +51,12 @@ pub struct TextInput {
     /// narrow for all of it.
     scroll_x: Pixels,
     is_selecting: bool,
+    /// While selecting with the mouse: where it is across the box, and
+    /// whether the text is scrolling because it's past an edge.
+    drag_x: Option<Pixels>,
+    autoscrolling: bool,
+    /// The box's left and right edges on screen, as last drawn.
+    box_edges: Option<(Pixels, Pixels)>,
     /// When the cursor last moved (it shows solid, then blinks from there).
     blink_from: Instant,
     /// Redraws the cursor at each blink while the box has focus.
@@ -102,6 +108,9 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            drag_x: None,
+            autoscrolling: false,
+            box_edges: None,
             masked: false,
             select_on_focus: false,
             blink_from: Instant::now(),
@@ -249,12 +258,80 @@ impl TextInput {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.drag_x = None;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            // Past an edge (beside the box, not above or below it), the
+            // scrolling moves the selection instead of the mouse.
+            let beside = self.last_bounds.is_some_and(|b| event.position.y >= b.top() - px(12.) && event.position.y <= b.bottom() + px(12.));
+            self.drag_x = beside.then_some(event.position.x);
+            if beside && self.past_edge() != px(0.) {
+                if !self.autoscrolling {
+                    self.start_autoscroll(cx);
+                }
+            } else {
+                self.select_to(self.index_for_mouse_position(event.position), cx);
+            }
         }
+    }
+
+    /// How far the mouse is past the box's left edge (negative) or right
+    /// edge (positive) while selecting; zero inside it.
+    fn past_edge(&self) -> Pixels {
+        let (Some(x), Some((left, right))) = (self.drag_x, self.box_edges) else { return px(0.) };
+        if x < left {
+            x - left
+        } else if x > right {
+            x - right
+        } else {
+            px(0.)
+        }
+    }
+
+    /// Selecting with the mouse held past an edge: the text keeps
+    /// scrolling that way (faster the further out the mouse is) and the
+    /// selection grows with it, until the mouse comes back, the button is
+    /// let go, or the text's start or end is reached.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscrolling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let go = this.update(cx, |this, cx| this.autoscroll_step(cx)).unwrap_or(false);
+            if !go {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// One step of `start_autoscroll`. Returns false when it's done.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let past = self.past_edge();
+        let (Some((left, right)), Some(line)) = (self.box_edges, self.last_layout.as_ref()) else {
+            self.autoscrolling = false;
+            return false;
+        };
+        if !self.is_selecting || past == px(0.) {
+            self.autoscrolling = false;
+            return false;
+        }
+        // About a character a step just past the edge, up to 30 px far out.
+        let step = (f32::from(past).abs() / 4.).clamp(1.5, 30.);
+        let width = right - left - px(2.);
+        let max = (line.width - width).max(px(0.));
+        let forward = past > px(0.);
+        let scroll = if forward { (self.scroll_x + px(step)).min(max) } else { (self.scroll_x - px(step)).max(px(0.)) };
+        // The selection ends at the edge the mouse is past.
+        let index = self.from_display(line.closest_index_for_x(if forward { scroll + width } else { scroll }));
+        self.scroll_x = scroll;
+        self.select_to(index, cx);
+        let done = if forward { index >= self.content.len() } else { index == 0 };
+        if done {
+            self.autoscrolling = false;
+        }
+        !done
     }
 
     fn show_character_palette(
@@ -745,6 +822,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(text_bounds);
+            input.box_edges = Some((bounds.left(), bounds.right()));
             input.scroll_x = scroll_x;
         });
     }
