@@ -334,7 +334,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     let first_index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
     let mut index = first_index;
     let mut surface_i = 0usize;
-    let mut last_probe = Instant::now() - Duration::from_secs(1);
+    let mut probes = ProbeReader::default();
     // Keyboard & mouse overlay: drawn on a copy of the frame, so frames that
     // repeat (nothing new on screen) don't get it drawn twice.
     let mut kbm: Option<super::kbm::KbmOverlay> = None;
@@ -373,7 +373,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         let surf = &surfaces[surface_i % surfaces.len()];
         surface_i += 1;
         // Screenshots and the kill detector see the game without the overlay.
-        side_jobs(&gpu, src, &shared, &mut last_probe, clock)?;
+        side_jobs(&gpu, src, &shared, &mut probes, clock)?;
         let overlay = shared.input_overlay.load(Ordering::Relaxed);
         let mut drawn = false;
         if overlay > 0 && !kbm_failed {
@@ -456,52 +456,120 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     result
 }
 
+/// The event detector's screen probes, read back from the GPU without
+/// waiting for it. The regions are copied into staging textures on one frame
+/// and read on a later one, once the GPU has finished the copy: reading right
+/// after copying made the video thread wait for the GPU (busy with the game)
+/// five times a second. The staging textures are kept and reused.
+#[derive(Default)]
+struct ProbeReader {
+    last: Option<Instant>,
+    /// Copied and not read yet: when, the frame's size, and each region with its texture.
+    pending: Option<(i64, (u32, u32), Vec<((u32, u32, u32, u32), ID3D11Texture2D)>)>,
+    /// Staging textures not in use, by size.
+    spare: Vec<((u32, u32), ID3D11Texture2D)>,
+}
+
+impl ProbeReader {
+    /// Reads the pending copies if the GPU is done with them. Returns false
+    /// (and keeps them pending) if it isn't yet.
+    fn collect(&mut self, gpu: &Gpu, shared: &VideoShared) -> Result<bool> {
+        let Some((time, size, copies)) = self.pending.take() else { return Ok(true) };
+        let mut out = Vec::with_capacity(copies.len());
+        for (i, (r, tex)) in copies.iter().enumerate() {
+            match map_rows(gpu, tex, r.2, r.3, true) {
+                Ok(Some(pixels)) => out.push((*r, pixels)),
+                Ok(None) if i == 0 => {
+                    // Still drawing (the first copy, so none are done): next frame.
+                    self.pending = Some((time, size, copies));
+                    return Ok(false);
+                }
+                // A later one still drawing: this time, wait for it.
+                Ok(None) => out.push((*r, map_rows(gpu, tex, r.2, r.3, false)?.unwrap_or_default())),
+                Err(e) => return Err(e),
+            }
+        }
+        self.spare.extend(copies.into_iter().map(|(r, t)| ((r.2, r.3), t)));
+        *shared.probes.lock() = Some(ProbeFrame { time, size, regions: out });
+        Ok(true)
+    }
+
+    fn staging(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        if let Some(i) = self.spare.iter().position(|(s, _)| *s == (w, h)) {
+            return Ok(self.spare.swap_remove(i).1);
+        }
+        // Regions of other sizes (the game changed resolution): let them go.
+        if self.spare.len() >= 16 {
+            self.spare.clear();
+        }
+        gpu.texture(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_FLAG(0), true)
+    }
+}
+
 /// Screenshots and the event detector's screen probes, read from the BGRA frame.
-fn side_jobs(gpu: &Gpu, src: &ID3D11Texture2D, shared: &VideoShared, last_probe: &mut Instant, clock: Instant) -> Result<()> {
+fn side_jobs(gpu: &Gpu, src: &ID3D11Texture2D, shared: &VideoShared, probes: &mut ProbeReader, clock: Instant) -> Result<()> {
     let (sw, sh) = texture_size(src);
     if shared.want_screenshot.swap(false, Ordering::Relaxed) {
         let pixels = read_region(gpu, src, (0, 0, sw, sh))?;
         *shared.screenshot.lock() = Some((sw, sh, pixels));
     }
-    if last_probe.elapsed() >= Duration::from_millis(200) {
-        let regions = shared.probe_regions.lock().clone();
-        if !regions.is_empty() {
-            *last_probe = Instant::now();
-            let mut out = Vec::new();
-            for f in regions {
-                let x = ((f.0.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - 1);
-                let y = ((f.1.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - 1);
-                let w = ((f.2.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - x);
-                let h = ((f.3.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - y);
-                let r = (x, y, w, h);
-                if r.2 == 0 || r.3 == 0 {
-                    continue;
-                }
-                out.push((r, read_region(gpu, src, r)?));
-            }
-            *shared.probes.lock() = Some(ProbeFrame { time: clock.elapsed().as_nanos() as i64 / 100, size: (sw, sh), regions: out });
-        }
+    if !probes.collect(gpu, shared)? {
+        return Ok(());
     }
+    if probes.last.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+        return Ok(());
+    }
+    let regions = shared.probe_regions.lock().clone();
+    if regions.is_empty() {
+        // Nothing wants them: let go of the textures too.
+        probes.spare.clear();
+        return Ok(());
+    }
+    probes.last = Some(Instant::now());
+    let mut copies = Vec::with_capacity(regions.len());
+    for f in regions {
+        let x = ((f.0.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - 1);
+        let y = ((f.1.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - 1);
+        let w = ((f.2.clamp(0.0, 1.0) * sw as f32) as u32).min(sw - x);
+        let h = ((f.3.clamp(0.0, 1.0) * sh as f32) as u32).min(sh - y);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let tex = probes.staging(gpu, w, h)?;
+        let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        unsafe { gpu.context.CopySubresourceRegion(&tex, 0, 0, 0, 0, src, 0, Some(&bx)) };
+        copies.push(((x, y, w, h), tex));
+    }
+    probes.pending = Some((clock.elapsed().as_nanos() as i64 / 100, (sw, sh), copies));
     Ok(())
 }
 
-/// Copies a region of a BGRA texture to the CPU (tightly packed rows).
-pub fn read_region(gpu: &Gpu, src: &ID3D11Texture2D, (x, y, w, h): (u32, u32, u32, u32)) -> Result<Vec<u8>> {
-    let staging = gpu.texture(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_FLAG(0), true)?;
+/// A staging texture's pixels, tightly packed. With `try_only`, None if the
+/// GPU hasn't finished writing it yet (instead of waiting).
+fn map_rows(gpu: &Gpu, staging: &ID3D11Texture2D, w: u32, h: u32, try_only: bool) -> Result<Option<Vec<u8>>> {
     unsafe {
-        let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
-        gpu.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&bx));
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let flags = if try_only { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 } else { 0 };
+        if let Err(e) = gpu.context.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut map)) {
+            if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
         let mut out = vec![0u8; (w * h * 4) as usize];
         for row in 0..h as usize {
-            std::ptr::copy_nonoverlapping(
-                (map.pData as *const u8).add(row * map.RowPitch as usize),
-                out.as_mut_ptr().add(row * w as usize * 4),
-                w as usize * 4,
-            );
+            std::ptr::copy_nonoverlapping((map.pData as *const u8).add(row * map.RowPitch as usize), out.as_mut_ptr().add(row * w as usize * 4), w as usize * 4);
         }
-        gpu.context.Unmap(&staging, 0);
-        Ok(out)
+        gpu.context.Unmap(staging, 0);
+        Ok(Some(out))
     }
+}
+
+/// Copies a region of a BGRA texture to the CPU (tightly packed rows),
+/// waiting for the GPU. Used for screenshots, which are rare.
+pub fn read_region(gpu: &Gpu, src: &ID3D11Texture2D, (x, y, w, h): (u32, u32, u32, u32)) -> Result<Vec<u8>> {
+    let staging = gpu.texture(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_FLAG(0), true)?;
+    let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+    unsafe { gpu.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&bx)) };
+    Ok(map_rows(gpu, &staging, w, h, false)?.unwrap_or_default())
 }
