@@ -324,7 +324,7 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         }
     };
     let controls = super::editor::popout_controls(this, &path, cx);
-    let (info, actions) = clip_details(this, &clip, cx);
+    let (info, actions) = clip_details(this, &clip, true, cx);
     let (_, mt) = menu_fx("more");
     let more_shown = if this.more_open { mt } else { 1. - mt };
     let more = (!closing && more_shown > 0.).then(|| more_holder(clip_menu(this, &clip, cx), this.more_open, more_shown, 20.));
@@ -581,19 +581,12 @@ pub fn close_popout(this: &mut AppView) {
 
 /// Clicking a clip in the lists: the newest is already big at the top, so
 /// scroll up to it; an older one opens in the popout and plays there.
+/// Opens a clip in the popout: from the grid, the Recent list or the big
+/// clip alike.
 fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
-    let newest = this.hero_path.clone();
     close_menus(this);
     this.rename = None;
-    if newest.as_ref() == Some(&path) {
-        this.popout = None;
-        if this.scroll.pos() > 0.0 {
-            super::scroller::glide_to(this, 0.0, cx);
-        }
-        cx.notify();
-    } else {
-        show_in_popout(this, path, window, cx);
-    }
+    show_in_popout(this, path, window, cx);
 }
 
 /// The big clip view: the newest clip at the top of the page.
@@ -618,8 +611,13 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     };
     let path = c.path.clone();
     let key = path.to_string_lossy().to_string();
-    let (info, actions) = clip_details(this, c, cx);
-    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).child(info).child(actions);
+    let (info, actions) = clip_details(this, c, false, cx);
+    // Its own clicks (buttons, tags, title) stay with it: the picture behind opens the popout.
+    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).occlude().child(info).child(actions);
+    let open_it = div().id("featured-open").absolute().top_0().left_0().right_0().bottom_0().cursor_pointer().on_click(cx.listener({
+        let path = path.clone();
+        move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
+    }));
 
     // The "…" menu shows on the popout while it's open, else on the big clip.
     let (_, mt) = menu_fx("more");
@@ -644,6 +642,7 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
+        .child(open_it)
         .child(bottom)
         .child(corner_mask(14.))
         // The same ring marks this clip in the Tonight list and the grid.
@@ -677,8 +676,9 @@ fn accent_ring(radius: f32) -> Div {
 }
 
 /// A clip's tags, title (or rename box), details and upload error, and its
-/// buttons (Edit, copy, share, "…"): for the big clip and the popout.
-fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div, Div) {
+/// buttons (Edit, copy, share, "…"): for the big clip and the popout
+/// (`in_popout`; both can show the same clip).
+fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<AppView>) -> (Div, Div) {
     let path = c.path.clone();
     let (tag, hot) = tag_of(c);
     let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == RenameSpot::Big).map(|(_, i)| i.clone());
@@ -799,10 +799,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                 )
                 .into_any_element()
         }
-        (None, Some((p, false, _))) => {
-            let p = *p;
-            icon_button("f-up", "upload", 44.).bg(rgba(0xff5a3c40)).tooltip(move |_, cx| cx.new(|_| Tip(if trimming { format!("Trimming the clip… {}%", p / 10) } else { format!("Making a share link… {}%", p / 10) })).into()).into_any_element()
-        }
+        (None, Some((p, false, _))) => progress_button(*p, trimming),
         _ => icon_button("f-up", "upload", 44.).tooltip(|_, cx| cx.new(|_| Tip("Get a Medal share link".into())).into()).on_click(cx.listener({
             let path = path.clone();
             move |this, _, _, cx| {
@@ -818,10 +815,37 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         })).into_any_element(),
     };
 
+    // "Save trim": the trim becomes the clip. While trimming, the progress
+    // shows on the upload button.
+    let save_trim = (!c.screenshot && c.trimmed_parts().is_some() && upload.as_ref().map_or(true, |(_, done, _)| *done)).then(|| {
+        div()
+            .id("f-save-trim")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(44.))
+            .px(px(14.))
+            .rounded(px(10.))
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .cursor_pointer()
+            .bg(rgba(0x0a0a0bb0))
+            .border_1()
+            .border_color(rgb(BORDER_2))
+            .hover(|s| s.bg(rgba(0x0a0a0bd8)))
+            .child(icon("check", 16., rgb(TEXT)))
+            .child(format!("Save trim ({})", duration(c.play_length())))
+            .tooltip(|_, cx| cx.new(|_| Tip("Keep only the trim. The full clip goes to the Recycle Bin".into())).into())
+            .on_click(cx.listener({
+                let path = path.clone();
+                move |this, _, _, cx| this.apply_trim(path.clone(), false, cx)
+            }))
+    });
     let actions = div()
         .flex()
         .gap(px(8.))
         .flex_none()
+        .children(save_trim)
         .child(
             div()
                 .id("f-edit")
@@ -859,16 +883,51 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         .child(tags)
         .child(title_el)
         .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
-        .child(tag_row(this, c, cx))
+        .child(tag_row(this, c, in_popout, cx))
         .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
     (info, actions)
 }
 
+/// The upload button while a clip uploads (or is trimmed first): a bar that
+/// fills with the progress (`p` in tenths of a percent).
+fn progress_button(p: u32, trimming: bool) -> AnyElement {
+    let frac = (p as f32 / 1000.).clamp(0., 1.);
+    let label = if trimming { format!("Trimming {}%", p / 10) } else { format!("Uploading {}%", p / 10) };
+    div()
+        .id("f-up")
+        .relative()
+        .h(px(44.))
+        .w(px(150.))
+        .flex_none()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(rgba(0x0a0a0bb0))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .child(div().absolute().top_0().left_0().bottom_0().w(gpui::relative(frac)).bg(rgb(ACCENT)).opacity(0.45))
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(icon("upload", 16., rgb(TEXT)))
+                .child(label),
+        )
+        .into_any_element()
+}
+
 /// The people tagged in a clip, each with an "x" over their picture on
 /// hover to untag them, and the button that opens the tag picker.
-fn tag_row(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> AnyElement {
+fn tag_row(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<AppView>) -> AnyElement {
     let path = c.path.clone();
-    let open = this.tag_open.as_ref() == Some(&path);
+    // One picker at a time: in the popout while it's open (the big clip
+    // behind may be the same clip), else on the big clip.
+    let open = this.tag_open.as_ref() == Some(&path) && (in_popout || this.popout.is_none());
     let mut row = div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(6.));
     for (i, t) in c.tagged.iter().enumerate() {
         let group = SharedString::from(format!("tagged-{i}"));
@@ -3080,7 +3139,7 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let latest = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    if std::env::var_os("LUMA_PERF").is_some() {
+    if perf_log() {
         crate::paths::log(format!("perf preview: start {}", path.display()));
     }
     let preview = HoverPreview { path: path.clone(), latest: latest.clone(), seq: seq.clone(), shown_seq: 0, image: None, stop: stop.clone(), perf_n: 0, perf_t: std::time::Instant::now() };
@@ -3089,16 +3148,28 @@ fn start_preview(path: PathBuf, max_w: u32, delay: std::time::Duration, cx: &mut
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        // The decoder nudges this loop once per new picture, and the page
+        // redraws then (not with every refresh of the monitor). It ends when
+        // the decoder stops (the preview was dropped, or the clip can't be read).
+        let (wake, woken) = async_channel::bounded::<()>(1);
         {
             let (path, latest, seq, stop) = (path.clone(), latest.clone(), seq.clone(), stop.clone());
-            std::thread::spawn(move || preview_decoder(path, max_w, latest, seq, stop));
+            std::thread::spawn(move || preview_decoder(path, max_w, latest, seq, stop, wake));
         }
-        // From here the page redraws with the monitor while the preview
-        // plays (see show_preview_frame): one nudge starts that.
-        let _ = this.update(cx, |_, cx| cx.notify());
+        while woken.recv().await.is_ok() {
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
     })
     .detach();
     preview
+}
+
+/// LUMA_PERF is set (read once).
+fn perf_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUMA_PERF").is_some())
 }
 
 /// The big clip plays by itself, muted and looping, while Luma's window is
@@ -3132,7 +3203,7 @@ pub fn hero_stop(this: &mut AppView, window: &mut Window) {
 /// The mouse left the tile: stop its preview and free its picture.
 fn hover_stop(this: &mut AppView, window: &mut Window) {
     if let Some(mut h) = this.hover_preview.take() {
-        if std::env::var_os("LUMA_PERF").is_some() {
+        if perf_log() {
             crate::paths::log("perf preview: stop");
         }
         if let Some(img) = h.image.take() {
@@ -3156,7 +3227,6 @@ fn advance_preview(h: &mut HoverPreview, window: &mut Window) {
     if h.stop.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    window.request_animation_frame();
     let seq = h.seq.load(std::sync::atomic::Ordering::Relaxed);
     if seq == h.shown_seq {
         return;
@@ -3169,7 +3239,7 @@ fn advance_preview(h: &mut HoverPreview, window: &mut Window) {
     if let Some(old) = h.image.replace(img) {
         let _ = window.drop_image(old);
     }
-    if std::env::var_os("LUMA_PERF").is_some() {
+    if perf_log() {
         h.perf_n += 1;
         if h.perf_t.elapsed() >= std::time::Duration::from_secs(2) {
             crate::paths::log(format!("perf preview: {:.0} frames/s shown", h.perf_n as f64 / h.perf_t.elapsed().as_secs_f64()));
@@ -3186,6 +3256,7 @@ fn preview_decoder(
     latest: std::sync::Arc<parking_lot::Mutex<Option<crate::media::Frame>>>,
     seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: async_channel::Sender<()>,
 ) {
     use std::sync::atomic::Ordering;
     let Ok(reader) = crate::media::FrameReader::open_scaled(&path, max_w) else { return };
@@ -3215,6 +3286,8 @@ fn preview_decoder(
                     next_show = f.time + gap + 0.02 - 0.005;
                     *latest.lock() = Some(f);
                     seq.fetch_add(1, Ordering::Relaxed);
+                    // (Full: a redraw is already on its way, and it takes the newest picture.)
+                    let _ = wake.try_send(());
                 }
                 // The end: start over (unless nothing could be read at all).
                 _ if first.is_none() => return,

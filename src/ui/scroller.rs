@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{canvas, div, point, prelude::*, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle};
 
@@ -24,8 +23,6 @@ pub struct Scroller {
     auto: Option<(Point<Pixels>, Point<Pixels>)>,
     /// The clip grid's top, in page coordinates (unaffected by scrolling).
     pub grid_top: Rc<Cell<Option<f32>>>,
-    /// Bumped to cancel a running glide.
-    glide_gen: u64,
     /// Autoscroll's previous frame (it moves by real time, so speed doesn't depend on frame rate).
     last_frame: Option<std::time::Instant>,
 }
@@ -226,39 +223,4 @@ pub fn wrap(this: &mut AppView, body: impl IntoElement, window: &mut gpui::Windo
         ));
     }
     root.into_any_element()
-}
-
-/// Glides to scroll position `to` (about a quarter of a second).
-pub fn glide_to(this: &mut AppView, to: f32, cx: &mut Context<AppView>) {
-    this.scroll.glide_gen += 1;
-    let gen = this.scroll.glide_gen;
-    let from = this.scroll.pos();
-    this.scroll.auto = None;
-    if super::perf_mode() {
-        this.scroll.set_pos(to);
-        cx.notify();
-        return;
-    }
-    cx.spawn(async move |this, cx| {
-        const FRAMES: u32 = 16;
-        for i in 1..=FRAMES {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
-            let alive = this
-                .update(cx, |this, cx| {
-                    if this.scroll.glide_gen != gen {
-                        return false;
-                    }
-                    let t = i as f32 / FRAMES as f32;
-                    let ease = 1.0 - (1.0 - t).powi(3);
-                    this.scroll.set_pos(from + (to - from) * ease);
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !alive {
-                break;
-            }
-        }
-    })
-    .detach();
 }
