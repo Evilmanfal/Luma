@@ -1336,6 +1336,34 @@ fn star_button(c: &Clip, id: SharedString, cx: &mut Context<AppView>) -> Statefu
         }))
 }
 
+/// A grid tile's star, top right: gold on a favourite, else shown on hover
+/// to make it one.
+fn tile_star(c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let path = c.path.clone();
+    let fav = c.favorite;
+    div()
+        .id(SharedString::from(format!("st-star-{}", c.path.display())))
+        .absolute()
+        .right(px(6.))
+        .top(px(6.))
+        .size(px(28.))
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0x0a0a0b99)))
+        .when(!fav, |d| d.invisible().group_hover("tile", |s| s.visible()))
+        .child(if fav { icon("star-filled", 18., rgb(GOLD)) } else { icon("star", 18., rgba(0xf4f1ecd0)) })
+        .tooltip(move |_, cx| cx.new(|_| Tip(if fav { "Remove favourite".into() } else { "Favourite".into() })).into())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            // Don't also open the clip underneath.
+            cx.stop_propagation();
+            toggle_favorite(this, &path);
+            cx.notify();
+        }))
+}
+
 /// Right-click on a clip: open the clip menu where the mouse is.
 fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &mut Context<AppView>) {
     this.more_open = false;
@@ -2030,15 +2058,22 @@ const TILE_MIN_W_LARGE: f32 = 260.;
 #[derive(Clone, Copy)]
 struct GridShape {
     cols: usize,
+    /// A tile's picture (16:9), and the whole tile with its title and
+    /// details under it.
+    thumb_h: f32,
     row_h: f32,
 }
+
+/// The title and details under a grid tile's picture.
+const TILE_TEXT_H: f32 = 48.;
 
 impl GridShape {
     fn fit(width: f32, large: bool) -> Self {
         let (min_w, min_cols) = if large { (TILE_MIN_W_LARGE, 2) } else { (TILE_MIN_W, 3) };
         let cols = (((width + GRID_GAP) / (min_w + GRID_GAP)).floor() as usize).max(min_cols);
         let tile_w = (width - (cols - 1) as f32 * GRID_GAP) / cols as f32;
-        GridShape { cols, row_h: tile_w * 9. / 16. }
+        let thumb_h = tile_w * 9. / 16.;
+        GridShape { cols, thumb_h, row_h: thumb_h + TILE_TEXT_H }
     }
 }
 
@@ -2048,15 +2083,40 @@ impl GridShape {
 /// A tile's Medal mark: the upload's progress while it runs, a link icon
 /// once the clip has a share link. None otherwise.
 fn upload_mark(this: &AppView, c: &Clip) -> Option<Div> {
-    let tag = |ic: &'static str, color: u32| small_tag("").flex().items_center().gap(px(3.)).child(icon(ic, 11., rgb(color)));
     match this.upload_state(&c.path) {
         Some(u) if !u.done && u.error.is_none() => {
             let p = u.progress.load(std::sync::atomic::Ordering::Relaxed);
-            Some(tag("upload", ACCENT).child(format!("{}%", p / 10)))
+            let label = if u.trimming { "Trimming" } else { "Uploading" };
+            Some(tile_badge(format!("{label} {}%", p / 10)).text_color(rgb(ACCENT)))
         }
-        Some(u) if u.error.is_some() => Some(tag("x", RED)),
-        _ => c.medal_id.is_some().then(|| tag("link", TEXT)),
+        Some(u) if u.error.is_some() => Some(tile_badge(if u.trimming { "Trim failed" } else { "Upload failed" }).text_color(rgb(RED))),
+        _ => c.medal_id.is_some().then(|| tile_badge("On Medal").text_color(rgb(BLUE))),
     }
+}
+
+/// A label on a grid tile's picture: the length, "On Medal".
+fn tile_badge(text: impl Into<SharedString>) -> Div {
+    div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x0a0a0bbf)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
+}
+
+/// "Marathon · Today · 84 MB"
+fn tile_meta(c: &Clip) -> String {
+    let (y, m, d) = local_date(c.created);
+    let now = crate::paths::unix_now();
+    let day = if (y, m, d) == local_date(now) {
+        "Today".to_string()
+    } else if (y, m, d) == local_date(now - 86_400) {
+        "Yesterday".to_string()
+    } else {
+        short_date(c.created)
+    };
+    let mut parts = vec![c.game.clone(), day];
+    if c.size_bytes > 0 {
+        let mb = c.size_bytes as f64 / 1e6;
+        parts.push(if mb >= 1000. { format!("{:.1} GB", mb / 1000.) } else { format!("{mb:.0} MB") });
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" · ")
 }
 
 fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
@@ -2077,7 +2137,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
             })))
             .into_any_element();
     }
-    let (cols, row_h) = (shape.cols, shape.row_h);
+    let (cols, row_h, thumb_h) = (shape.cols, shape.row_h, shape.thumb_h);
     const HEAD_H: f32 = 34.;
     const GAP: f32 = GRID_GAP;
     enum Item {
@@ -2217,6 +2277,45 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
             let path = c.path.clone();
             let path_r = c.path.clone();
             let id = SharedString::from(format!("st-{}", c.path.display()));
+            let fav_star = (!selecting).then(|| tile_star(c, cx));
+            let thumb = div()
+                .relative()
+                .w_full()
+                .h(px(thumb_h))
+                .flex_none()
+                .rounded(px(12.))
+                .overflow_hidden()
+                .child(cover(c, 12., cx))
+                // Hovered for a moment: the clip plays here, muted.
+                .children(this.hover_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone()).map(|i| {
+                    div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(12.)).object_fit(ObjectFit::Contain))
+                }))
+                // Picked: dimmed a little, so the tick and the outline stand out.
+                .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(12.)).bg(rgba(0xff5a3c22))))
+                // Bottom left: the length. Bottom right: on Medal (or uploading).
+                .when(!c.screenshot && c.duration > 0.0, |d| d.child(tile_badge(duration(c.play_length())).absolute().left(px(8.)).bottom(px(8.))))
+                .children(mark.map(|m| m.absolute().right(px(8.)).bottom(px(8.))))
+                .when(selecting, |d| d.child(pick_mark(picked)))
+                .children(fav_star)
+                // The outline: picked or open, the keys' ring, else on hover.
+                .child(if is_sel {
+                    accent_ring(12.)
+                } else if ringed {
+                    div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(12.)).border_2().border_color(rgb(TEXT))
+                } else {
+                    accent_ring(12.).invisible().group_hover("tile", |s| s.visible())
+                });
+            let details = div()
+                .w_full()
+                .h(px(TILE_TEXT_H))
+                .flex_none()
+                .pt(px(10.))
+                .px(px(2.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().flex().min_w(px(0.)).child(rename_label(this, c, RenameSpot::Tile, 14., cx)))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(tile_meta(c)));
             r = r.child(
                 div()
                     .id(id)
@@ -2225,54 +2324,11 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(row_h))
-                    .rounded(px(10.))
-                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
                     .cursor_pointer()
-                    .child(cover(c, 10., cx))
-                    // Hovered for a moment: the clip plays here, muted.
-                    .children(this.hover_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone()).map(|i| {
-                        div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(10.)).object_fit(ObjectFit::Contain))
-                    }))
-                    // Darkens the bottom for the title, exactly over the picture.
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(56.))
-                            .rounded_b(px(10.))
-                            .bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.0), linear_color_stop(rgba(0x000000c0), 1.0))),
-                    )
-                    .when(is_sel, |d| d.child(accent_ring(10.)))
-                    .when(ringed, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).border_2().border_color(rgb(TEXT))))
-                    // Title on the left, the date it was clipped on the right.
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(8.))
-                            .right(px(8.))
-                            .bottom(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_1().min_w(px(0.)).flex().child(rename_label(this, c, RenameSpot::Tile, 12., cx)))
-                            .child(div().flex_none().text_size(px(11.)).text_color(rgb(SOFT)).child(short_date(c.created))),
-                    )
-                    // Top right: on Medal (or uploading), then the length.
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(6.))
-                            .top(px(6.))
-                            .flex()
-                            .gap(px(4.))
-                            .children(mark)
-                            .when(!c.screenshot && c.duration > 0.0, |d| d.child(small_tag(duration(c.play_length())))),
-                    )
-                    // Picked: dimmed a little, so the tick and the outline stand out.
-                    .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(10.)).bg(rgba(0xff5a3c22))))
-                    .child(if selecting { pick_mark(picked) } else { star_button(c, SharedString::from(format!("st-star-{}", c.path.display())), cx).into_any_element() })
+                    .child(thumb)
+                    .child(details)
                     .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                         // The click that ends a drawn box isn't also a click on this clip.
                         if std::mem::take(&mut this.clips_ui.swallow_click) {
