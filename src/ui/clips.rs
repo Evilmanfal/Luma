@@ -748,22 +748,33 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         // Hover the name for a pencil; click it to type a new one right there.
         None => {
             let path = path.clone();
+            let title = c.display_title();
+            // Long names get a smaller font; past that, they end in "…".
+            let (size, line) = match title.chars().count() {
+                0..=28 => (40., 42.),
+                29..=44 => (32., 36.),
+                _ => (26., 30.),
+            };
+            // The pencil sits in the row's right padding, out of the text's
+            // way: the text is the row's only child, so it's measured
+            // against the room there is and the "…" lands where it's cut.
             div()
                 .id("big-title")
                 .group("big-title")
+                .relative()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .h(px(42.))
                 .min_w(px(0.))
                 .max_w_full()
-                .px(px(6.))
+                .pl(px(6.))
+                .pr(px(38.))
                 .mx(px(-6.))
                 .rounded(px(8.))
                 .cursor_text()
                 .hover(|s| s.bg(rgba(0xf4f1ec1a)))
-                .child(div().min_w(px(0.)).text_size(px(40.)).line_height(px(42.)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(c.display_title()))
-                .child(div().flex_none().invisible().group_hover("big-title", |s| s.visible()).child(icon("pencil", 22., rgb(SOFT))))
-                .tooltip(|_, cx| cx.new(|_| Tip("Click to rename".into())).into())
+                .child(div().min_w(px(0.)).text_size(px(size)).line_height(px(line)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(title))
+                .child(div().absolute().right(px(8.)).top(px(10.)).invisible().group_hover("big-title", |s| s.visible()).child(icon("pencil", 22., rgb(SOFT))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     close_menus(this);
@@ -2180,7 +2191,9 @@ fn tile_badge(text: impl Into<SharedString>) -> Div {
 }
 
 /// "Marathon · Today · 84 MB"
-fn tile_meta(c: &Clip) -> String {
+/// "Marathon · Today · 84 MB" under a grid tile. Resting the mouse on the
+/// day shows the full date and time it was clipped.
+fn tile_meta(c: &Clip) -> Div {
     let (y, m, d) = local_date(c.created);
     let now = crate::paths::unix_now();
     let day = if (y, m, d) == local_date(now) {
@@ -2190,13 +2203,25 @@ fn tile_meta(c: &Clip) -> String {
     } else {
         short_date(c.created)
     };
-    let mut parts = vec![c.game.clone(), day];
-    if c.size_bytes > 0 {
+    let size = (c.size_bytes > 0).then(|| {
         let mb = c.size_bytes as f64 / 1e6;
-        parts.push(if mb >= 1000. { format!("{:.1} GB", mb / 1000.) } else { format!("{mb:.0} MB") });
-    }
-    parts.retain(|p| !p.is_empty());
-    parts.join(" · ")
+        if mb >= 1000. { format!("{:.1} GB", mb / 1000.) } else { format!("{mb:.0} MB") }
+    });
+    let when = full_date_time(c.created);
+    let dot = || div().flex_none().child(" · ");
+    div()
+        .flex()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .when(!c.game.is_empty(), |d| d.child(div().min_w(px(0.)).flex_shrink().truncate().child(c.game.clone())).child(dot()))
+        .child(
+            div()
+                .id(SharedString::from(format!("st-date-{}", c.path.display())))
+                .flex_none()
+                .child(day)
+                .when(!when.is_empty(), |d| d.tooltip(move |_, cx| cx.new(|_| super::LateTip::new(when.clone())).into())),
+        )
+        .children(size.map(|s| div().flex_none().flex().child(dot()).child(s)))
 }
 
 fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
@@ -2394,7 +2419,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                 .flex()
                 .flex_col()
                 .child(div().h(px(26.)).flex_none().flex().items_center().min_w(px(0.)).line_height(px(18.)).child(rename_label(this, c, RenameSpot::Tile, 13., cx)))
-                .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).truncate().child(tile_meta(c)));
+                .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).child(tile_meta(c)));
             r = r.child(
                 div()
                     .id(id)
@@ -3223,6 +3248,7 @@ fn rename_label(this: &AppView, c: &Clip, spot: RenameSpot, text_size: f32, cx: 
             .flex()
             .items_center()
             .rounded(px(6.))
+            .overflow_hidden()
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(ACCENT))
@@ -3239,19 +3265,21 @@ fn rename_label(this: &AppView, c: &Clip, spot: RenameSpot, text_size: f32, cx: 
     div()
         .id(SharedString::from(format!("name-{prefix}-{key}")))
         .group(group.clone())
+        .relative()
         .flex()
         .items_center()
-        .gap(px(4.))
         .min_w(px(0.))
         .max_w_full()
-        .px(px(3.))
+        // Room on the right for the pencil, which is out of the text's way
+        // (see the big clip's title).
+        .pl(px(3.))
+        .pr(px(text_size + 7.))
         .mx(px(-3.))
         .rounded(px(4.))
         .cursor_text()
         .hover(|s| s.bg(rgba(0xf4f1ec1f)))
         .child(div().min_w(px(0.)).text_size(px(text_size)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
-        .child(div().flex_none().invisible().group_hover(group, |s| s.visible()).child(icon("pencil", text_size, rgb(SOFT))))
-        .tooltip(|_, cx| cx.new(|_| Tip("Click to rename".into())).into())
+        .child(div().absolute().right(px(3.)).top_0().bottom_0().flex().items_center().invisible().group_hover(group, |s| s.visible()).child(icon("pencil", text_size, rgb(SOFT))))
         .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
             // While picking clips (or Ctrl-clicking), the click picks the clip instead.
             if this.select_mode || e.modifiers().control || this.clips_ui.swallow_click {

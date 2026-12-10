@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -45,7 +45,11 @@ pub struct TextInput {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
+    /// Where the text starts (moved left by `scroll_x`), for mouse clicks.
     last_bounds: Option<Bounds<Pixels>>,
+    /// How far the text is moved left so the cursor stays in a box too
+    /// narrow for all of it.
+    scroll_x: Pixels,
     is_selecting: bool,
     /// When the cursor last moved (it shows solid, then blinks from there).
     blink_from: Instant,
@@ -96,6 +100,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
             masked: false,
             select_on_focus: false,
@@ -546,6 +551,9 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    /// The text's bounds, moved left by the scroll.
+    text_bounds: Bounds<Pixels>,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -646,6 +654,22 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // Text wider than the box: move it left just enough to show the
+        // cursor, and no further than its end.
+        let width = bounds.size.width - px(2.);
+        let mut scroll_x = input.scroll_x;
+        if input.content.is_empty() || line.width <= width {
+            scroll_x = px(0.);
+        } else {
+            if cursor_pos - scroll_x > width {
+                scroll_x = cursor_pos - width;
+            }
+            if cursor_pos < scroll_x {
+                scroll_x = cursor_pos;
+            }
+            scroll_x = scroll_x.min(line.width - width).max(px(0.));
+        }
+        let bounds = Bounds::new(point(bounds.left() - scroll_x, bounds.top()), size(bounds.size.width + scroll_x, bounds.size.height));
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -677,6 +701,8 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            text_bounds: bounds,
+            scroll_x,
             cursor,
             selection,
         }
@@ -693,27 +719,33 @@ impl Element for TextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let text_bounds = prepaint.text_bounds;
         window.handle_input(
             &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
+            ElementInputHandler::new(text_bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
-
-        if focus_handle.is_focused(window) && self.input.read(cx).cursor_visible() {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        // Only inside the box (and the cursor's width past its right edge).
+        let mask = Bounds::new(bounds.origin, size(bounds.size.width + px(2.), bounds.size.height));
+        let visible = focus_handle.is_focused(window) && self.input.read(cx).cursor_visible();
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
             }
-        }
+            line.paint(text_bounds.origin, window.line_height(), window, cx).unwrap();
+            if visible {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
 
+        let scroll_x = prepaint.scroll_x;
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
+            input.last_bounds = Some(text_bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }

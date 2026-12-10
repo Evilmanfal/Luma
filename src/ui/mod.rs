@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{WindowControlArea, div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
@@ -2474,8 +2474,42 @@ impl Focusable for AppView {
 /// A small tooltip bubble.
 pub struct Tip(pub String);
 
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+/// A tooltip that shows only after the mouse rests for `LateTip::DELAY`
+/// (GPUI's own tooltips show at once). Until then it draws nothing.
+pub struct LateTip {
+    text: String,
+    since: std::time::Instant,
+    waiting: bool,
+}
+
+impl LateTip {
+    pub const DELAY: Duration = Duration::from_millis(1750);
+
+    pub fn new(text: String) -> Self {
+        LateTip { text, since: std::time::Instant::now(), waiting: false }
+    }
+}
+
+impl Render for LateTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let left = Self::DELAY.saturating_sub(self.since.elapsed());
+        if !left.is_zero() {
+            if !self.waiting {
+                self.waiting = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(left).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return div();
+        }
+        Tip(self.text.clone()).render_tip()
+    }
+}
+
+impl Tip {
+    fn render_tip(&self) -> Div {
         div()
             .px(px(10.))
             .py(px(6.))
@@ -2487,6 +2521,12 @@ impl Render for Tip {
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .child(self.0.clone())
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.render_tip()
     }
 }
 

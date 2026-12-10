@@ -2560,7 +2560,6 @@ fn title_editor(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
         .rounded(px(8.))
         .cursor_text()
         .hover(|s| s.bg(rgb(PANEL_2)))
-        .tooltip(|_, cx| cx.new(|_| super::Tip("Click to rename".into())).into())
         .child(title(ed.clip.display_title()).max_w(px(560.)).truncate())
         .child(icon("pencil", 15., rgb(MUTED)))
         .on_click(cx.listener(|this, _, window, cx| begin_rename(this, window, cx)))
