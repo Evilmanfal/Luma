@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{WindowControlArea, div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
@@ -136,6 +136,9 @@ pub struct AppView {
     /// The clip whose tag picker is open, and the picker's search box.
     pub tag_open: Option<PathBuf>,
     pub tag_search: Entity<TextInput>,
+    /// The tag picker's search of everyone on Medal: what was searched, and
+    /// the answer (None while it runs).
+    pub tag_found: Option<(String, Option<Result<Vec<crate::medal::User>, String>>)>,
     /// Clips whose tags were fetched from Medal since Luma started.
     tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
@@ -178,6 +181,8 @@ pub struct AppView {
     pub picked: std::collections::HashSet<PathBuf>,
     /// The clip tile being hovered, playing a muted preview.
     pub hover_preview: Option<clips::HoverPreview>,
+    /// The redraw loop for upload progress is running (see `watch_uploads`).
+    upload_ticker: bool,
     /// The big clip on the Clips page, playing muted while the window is focused.
     pub hero_preview: Option<clips::HoverPreview>,
     /// The clip whose under-20 MB copy for Discord is being made, and how far along.
@@ -353,7 +358,7 @@ impl AppView {
         // The Games filter's search box (filters the game list as you type).
         let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
-        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
+        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends or anyone on Medal", ""));
         cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
@@ -416,6 +421,7 @@ impl AppView {
             rename: None,
             tag_open: None,
             tag_search,
+            tag_found: None,
             tags_fetched: Default::default(),
             custom_edit: None,
             color_pick: None,
@@ -438,6 +444,7 @@ impl AppView {
             picked: Default::default(),
             folder_check_running: false,
             hover_preview: None,
+            upload_ticker: false,
             hero_preview: None,
             discord_copy: None,
             copy_menu: None,
@@ -1567,6 +1574,11 @@ impl AppView {
 
     pub fn save_clip(&mut self, trigger: &str, seconds: u32, cx: &mut Context<Self>) {
         if !self.recorder.is_recording() {
+            // From a hotkey or by voice while playing, Luma's own window isn't
+            // in sight: say it over the game too, or nothing seems to happen.
+            if matches!(trigger, "hotkey" | "voice") && (self.in_tray || self.game.is_some()) {
+                self.overlay.pill("Not recording, no clip saved");
+            }
             self.notify("Not recording right now", false, cx);
             return;
         }
@@ -1700,16 +1712,24 @@ impl AppView {
         cx.notify();
     }
 
-    /// Uploads only the clip's trim: makes the trimmed file, puts it in
-    /// place of the clip's file (the full one goes to the Recycle Bin), so
-    /// from then on only the trim is kept, then uploads it.
+    /// Uploads only the clip's trim: makes the trim the clip (see
+    /// `apply_trim`), then uploads it.
     pub fn upload_trim(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.apply_trim(path, true, cx);
+    }
+
+    /// "Save trim": makes the trimmed file and puts it in place of the
+    /// clip's file (the full one goes to the Recycle Bin), so from then on
+    /// only the trim is kept. With `then_upload`, uploads it after.
+    pub fn apply_trim(&mut self, path: PathBuf, then_upload: bool, cx: &mut Context<Self>) {
         if self.uploads.iter().any(|u| u.path == path && !u.done) {
             return;
         }
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let Some(keep) = clip.trimmed_parts() else {
-            self.upload(path, cx);
+            if then_upload {
+                self.upload(path, cx);
+            }
             return;
         };
         // Nothing may hold the file open while it's replaced.
@@ -1759,10 +1779,14 @@ impl AppView {
                         this.library.save();
                         let _ = std::fs::remove_file(crate::media::thumb_path(&path));
                         images::forget_thumb(&path, cx);
-                        this.upload(path.clone(), cx);
+                        if then_upload {
+                            this.upload(path.clone(), cx);
+                        } else {
+                            this.notify("Trim saved. The full clip is in the Recycle Bin.", true, cx);
+                        }
                     }
                     Err(e) => {
-                        crate::paths::log(format!("trimming for upload: {e:#}"));
+                        crate::paths::log(format!("saving a trim: {e:#}"));
                         this.uploads.push(Upload { path: path.clone(), progress: Arc::default(), error: Some(format!("{e:#}")), done: true, trimming: false });
                         this.notify(format!("Couldn't trim the clip: {e:#}"), false, cx);
                     }
@@ -1770,7 +1794,34 @@ impl AppView {
                 cx.notify();
             },
         );
+        self.watch_uploads(cx);
         cx.notify();
+    }
+
+    /// Redraws a few times a second while an upload or trim runs, so its
+    /// progress bar fills smoothly. Stops when none is left.
+    fn watch_uploads(&mut self, cx: &mut Context<Self>) {
+        if self.upload_ticker {
+            return;
+        }
+        self.upload_ticker = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let more = this
+                .update(cx, |this, cx| {
+                    let running = this.uploads.iter().any(|u| !u.done);
+                    if running && !this.in_tray {
+                        cx.notify();
+                    }
+                    this.upload_ticker = running;
+                    running
+                })
+                .unwrap_or(false);
+            if !more {
+                break;
+            }
+        })
+        .detach();
     }
 
     /// Closes every player that has `path` open (popout, previews, editor),
@@ -1796,6 +1847,7 @@ impl AppView {
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let progress = Arc::new(AtomicU32::new(0));
         self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: false });
+        self.watch_uploads(cx);
         let client = self.medal.client.clone();
         let privacy = self.settings.upload.privacy.clone();
         let public = privacy == "public";
@@ -2422,8 +2474,42 @@ impl Focusable for AppView {
 /// A small tooltip bubble.
 pub struct Tip(pub String);
 
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+/// A tooltip that shows only after the mouse rests for `LateTip::DELAY`
+/// (GPUI's own tooltips show at once). Until then it draws nothing.
+pub struct LateTip {
+    text: String,
+    since: std::time::Instant,
+    waiting: bool,
+}
+
+impl LateTip {
+    pub const DELAY: Duration = Duration::from_millis(1750);
+
+    pub fn new(text: String) -> Self {
+        LateTip { text, since: std::time::Instant::now(), waiting: false }
+    }
+}
+
+impl Render for LateTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let left = Self::DELAY.saturating_sub(self.since.elapsed());
+        if !left.is_zero() {
+            if !self.waiting {
+                self.waiting = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(left).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return div();
+        }
+        Tip(self.text.clone()).render_tip()
+    }
+}
+
+impl Tip {
+    fn render_tip(&self) -> Div {
         div()
             .px(px(10.))
             .py(px(6.))
@@ -2435,6 +2521,12 @@ impl Render for Tip {
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .child(self.0.clone())
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.render_tip()
     }
 }
 

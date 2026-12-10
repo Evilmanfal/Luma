@@ -1802,6 +1802,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // Export.
     let kept = ed.kept_length();
+    // A local clip with a trim or cuts (not a Medal stream or someone's clip).
+    let trimmed = ed.watch.is_none() && ed.stream.is_none() && kept < ed.duration() - 0.05;
     let exporting = ed.export.as_ref().map(|(t, _)| t.progress.load(Ordering::Relaxed));
     let mut sizes = div().flex().gap(px(6.));
     for (label, h) in [("Original", 0u32), ("1080p", 1080), ("720p", 720)] {
@@ -1834,6 +1836,18 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     Err(e) => this.notify(format!("Couldn't save the frame: {e}"), false, cx),
                 }
             })))
+            // The trim becomes the clip (the full one goes to the Recycle Bin).
+            .when(trimmed, |d| {
+                d.child(button("save-trim", "Save trim").flex_1().on_click(cx.listener(|this, _, _, cx| {
+                    save_trim(this);
+                    let Some(path) = this.editor.as_ref().map(|e| e.clip.path.clone()) else { return };
+                    this.apply_trim(path.clone(), false, cx);
+                    // Watch it trim in the popout, over the Clips page.
+                    if this.uploads.iter().any(|u| u.path == path && u.trimming) {
+                        super::clips::show_trimming_in_popout(this, path, cx);
+                    }
+                })))
+            })
             .child(primary("export", "Export clip").flex_1().on_click(cx.listener(|this, _, _, cx| {
                 let Some(ed) = this.editor.as_mut() else { return };
                 ed.pause();
@@ -2546,7 +2560,6 @@ fn title_editor(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
         .rounded(px(8.))
         .cursor_text()
         .hover(|s| s.bg(rgb(PANEL_2)))
-        .tooltip(|_, cx| cx.new(|_| super::Tip("Click to rename".into())).into())
         .child(title(ed.clip.display_title()).max_w(px(560.)).truncate())
         .child(icon("pencil", 15., rgb(MUTED)))
         .on_click(cx.listener(|this, _, window, cx| begin_rename(this, window, cx)))

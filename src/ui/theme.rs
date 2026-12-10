@@ -465,6 +465,33 @@ pub fn local_date(unix: i64) -> (i32, u32, u32) {
     (local.wYear as i32, local.wMonth as u32, local.wDay as u32)
 }
 
+/// "Wednesday, December 10, 2026 at 9:41 PM", in local time.
+pub fn full_date_time(unix: i64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut t) == 0 {
+            return String::new();
+        }
+    }
+    let (h, am) = (t.wHour as u32, t.wHour < 12);
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    format!(
+        "{}, {} {}, {} at {h12}:{:02} {}",
+        DAYS[(t.wDayOfWeek as usize).min(6)],
+        MONTHS[(t.wMonth.clamp(1, 12) - 1) as usize],
+        t.wDay,
+        t.wYear,
+        t.wMinute,
+        if am { "AM" } else { "PM" }
+    )
+}
+
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// "November 2026".
