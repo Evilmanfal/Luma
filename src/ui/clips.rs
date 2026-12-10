@@ -2143,7 +2143,9 @@ struct GridShape {
 }
 
 /// The title and details under a grid tile's picture.
-const TILE_TEXT_H: f32 = 48.;
+/// Set heights (not the font's line height), so nothing is cut off and
+/// the rename box (26 px) fits in the title's row.
+const TILE_TEXT_H: f32 = 52.;
 
 impl GridShape {
     fn fit(width: f32, large: bool) -> Self {
@@ -2387,13 +2389,12 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                 .w_full()
                 .h(px(TILE_TEXT_H))
                 .flex_none()
-                .pt(px(10.))
+                .pt(px(6.))
                 .px(px(2.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
-                .child(div().flex().min_w(px(0.)).child(rename_label(this, c, RenameSpot::Tile, 14., cx)))
-                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(tile_meta(c)));
+                .child(div().h(px(26.)).flex_none().flex().items_center().min_w(px(0.)).line_height(px(18.)).child(rename_label(this, c, RenameSpot::Tile, 13., cx)))
+                .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).truncate().child(tile_meta(c)));
             r = r.child(
                 div()
                     .id(id)
