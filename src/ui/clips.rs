@@ -302,7 +302,8 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .size_full()
                 .relative()
                 .child(pic)
-                .when(!clip.screenshot, |d| {
+                // Not while a trim replaces the file: the player would hold it open.
+                .when(!clip.screenshot && !this.uploads.iter().any(|u| u.path == path && u.trimming), |d| {
                     d.child(
                         div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().child(
                             div()
@@ -567,6 +568,19 @@ fn show_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &m
     this.refresh_tags(&path, cx);
     this.fill_tag_names(&path, cx);
     super::editor::play_in_popout(this, path, window, cx);
+    cx.notify();
+}
+
+/// Shows `path` in the popout without playing it: after Save trim in the
+/// editor, while the trim replaces the file. Its play button comes back
+/// when the trim is done.
+pub fn show_trimming_in_popout(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
+    close_menus(this);
+    this.rename = None;
+    this.page = super::Page::Clips;
+    this.popout = Some(path.clone());
+    this.refresh_tags(&path, cx);
+    this.fill_tag_names(&path, cx);
     cx.notify();
 }
 
@@ -893,18 +907,33 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
 fn progress_button(p: u32, trimming: bool) -> AnyElement {
     let frac = (p as f32 / 1000.).clamp(0., 1.);
     let label = if trimming { format!("Trimming {}%", p / 10) } else { format!("Uploading {}%", p / 10) };
+    const W: f32 = 150.;
+    const INNER: f32 = 9.;
     div()
         .id("f-up")
         .relative()
         .h(px(44.))
-        .w(px(150.))
+        .w(px(W))
         .flex_none()
-        .rounded(px(10.))
+        .rounded(px(INNER + 1.))
         .overflow_hidden()
         .bg(rgba(0x0a0a0bb0))
         .border_1()
         .border_color(rgb(BORDER_2))
-        .child(div().absolute().top_0().left_0().bottom_0().w(gpui::relative(frac)).bg(rgb(ACCENT)).opacity(0.45))
+        // GPUI clips children to a rectangle, not to the rounded corners,
+        // so the fill is rounded itself: on the left always, on the right as
+        // it reaches the end.
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .bottom_0()
+                .w(gpui::relative(frac))
+                .rounded_l(px(INNER))
+                .rounded_r(px((INNER - (W - 2.) * (1. - frac)).max(0.)))
+                .bg(rgba((ACCENT << 8) | 0x73)),
+        )
         .child(
             div()
                 .relative()

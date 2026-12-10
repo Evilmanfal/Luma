@@ -1841,7 +1841,11 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 d.child(button("save-trim", "Save trim").flex_1().on_click(cx.listener(|this, _, _, cx| {
                     save_trim(this);
                     let Some(path) = this.editor.as_ref().map(|e| e.clip.path.clone()) else { return };
-                    this.apply_trim(path, false, cx);
+                    this.apply_trim(path.clone(), false, cx);
+                    // Watch it trim in the popout, over the Clips page.
+                    if this.uploads.iter().any(|u| u.path == path && u.trimming) {
+                        super::clips::show_trimming_in_popout(this, path, cx);
+                    }
                 })))
             })
             .child(primary("export", "Export clip").flex_1().on_click(cx.listener(|this, _, _, cx| {
