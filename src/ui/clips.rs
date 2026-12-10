@@ -278,7 +278,9 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // The video at 16:9, as big as the window allows with the details under it.
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min((vh - 2. * POPOUT_MARGIN - POPOUT_DETAILS_H) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
+    // The card's 1px border, top and bottom, is part of its height too.
+    let details_h = POPOUT_DETAILS.with(|d| d.get()) + 2.;
+    let w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min((vh - 2. * POPOUT_MARGIN - details_h) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
     let video_h = w * 9. / 16.;
 
     // The card's top corners, inside its 1px border. GPUI doesn't clip to a
@@ -349,10 +351,27 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(div().relative().w_full().h(px(video_h)).flex_none().rounded_t(px(r)).bg(rgb(0x000000)).child(video))
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(16.))
                 .p(px(20.))
+                // Measured, so the next frame sizes the video to leave it room.
+                .child(
+                    canvas(
+                        |b, window, _| {
+                            let h = f32::from(b.size.height);
+                            if (POPOUT_DETAILS.with(|d| d.replace(h)) - h).abs() > 1. {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
                 .children(controls)
                 .child(div().flex().items_end().gap(px(24.)).child(info).child(actions)),
         )
@@ -512,6 +531,13 @@ const POPOUT_MARGIN: f32 = 48.;
 const POPOUT_RADIUS: f32 = 14.;
 const POPOUT_MAX_W: f32 = 1400.;
 const POPOUT_DETAILS_H: f32 = 210.;
+
+thread_local! {
+    /// How tall the popout's controls and details were last drawn. They
+    /// grow with tags, a long title or an error, and the video is sized
+    /// to leave them room, so the card always fits in the window.
+    static POPOUT_DETAILS: std::cell::Cell<f32> = const { std::cell::Cell::new(POPOUT_DETAILS_H) };
+}
 /// The popout's arrow buttons, and the space each one takes beside the card.
 const POPOUT_ARROW: f32 = 48.;
 const POPOUT_ARROW_SPACE: f32 = 64.;
@@ -1093,68 +1119,120 @@ fn tag_picker(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> Statef
         }
         Some(Ok(v)) => v,
     };
-    if friends.is_empty() {
-        return panel.child(muted("No friends on Medal yet."));
-    }
-    let query = this.tag_search.read(cx).text().trim().to_lowercase();
+    let raw = this.tag_search.read(cx).text().trim().to_string();
+    let query = raw.to_lowercase();
     let mut list = div().id("tag-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col().gap(px(2.));
     let mut any = false;
-    for u in friends {
-        let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+    for u in &friends {
+        let name = if u.display_name.is_empty() { &u.name } else { &u.display_name };
         if !query.is_empty() && !name.to_lowercase().contains(&query) && !u.name.to_lowercase().contains(&query) {
             continue;
         }
         any = true;
-        let on = c.tagged.iter().any(|t| t.id == u.id);
-        let path = c.path.clone();
-        let tag = crate::library::Tagged::from(&u);
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("tag-{}", u.id)))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(PANEL_2)))
-                .child(images::avatar(&u.avatar, 28., cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(div().text_size(px(14.)).truncate().child(name))
-                        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!("@{}", u.name))),
-                )
-                .child(
-                    div()
-                        .size(px(20.))
-                        .rounded(px(99.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_2()
-                        .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 12., rgb(ON_ACCENT))))
-                        .when(!on, |d| d.border_color(rgb(BORDER_2))),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
-                    let mut next = c.tagged.clone();
-                    match next.iter().position(|t| t.id == tag.id) {
-                        Some(i) => {
-                            next.remove(i);
-                        }
-                        None => next.push(tag.clone()),
-                    }
-                    this.set_tagged(path.clone(), next, cx);
-                })),
-        );
+        list = list.child(tag_person(c, u, cx));
     }
-    if !any {
-        list = list.child(div().px(px(8.)).child(muted("No friend matches.")));
+    // Two letters or more: anyone on Medal with that name, under your friends.
+    if query.chars().count() >= 2 {
+        search_medal_users(this, raw, cx);
+        let others: Vec<crate::medal::User> = match this.tag_found.as_ref().and_then(|(_, r)| r.as_ref()) {
+            Some(Ok(v)) => v.iter().filter(|u| !friends.iter().any(|f| f.id == u.id)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let note = match this.tag_found.as_ref().map(|(_, r)| r) {
+            Some(None) => Some(muted("Searching Medal…")),
+            Some(Some(Err(e))) => Some(muted(format!("Couldn't search Medal: {e}")).text_color(rgb(RED))),
+            Some(Some(Ok(_))) if others.is_empty() && !any => Some(muted("Nobody on Medal has that name.")),
+            _ => None,
+        };
+        if !others.is_empty() || note.is_some() {
+            list = list.child(div().px(px(8.)).pt(px(if any { 8. } else { 0. })).pb(px(2.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("On Medal"));
+        }
+        for u in &others {
+            list = list.child(tag_person(c, u, cx));
+        }
+        if let Some(n) = note {
+            list = list.child(div().px(px(8.)).child(n));
+        }
+    } else if !any {
+        let text = if friends.is_empty() { "No friends on Medal yet. Type a name to find anyone." } else { "No friend matches. Type two letters or more to search Medal." };
+        list = list.child(div().px(px(8.)).child(muted(text)));
     }
     panel.child(field(this.tag_search.clone())).child(list)
+}
+
+/// Searches Medal for `query` a moment after the typing stops (each new
+/// letter starts over). The result lands in `tag_found`.
+fn search_medal_users(this: &mut AppView, query: String, cx: &mut Context<AppView>) {
+    if this.tag_found.as_ref().is_some_and(|(q, _)| *q == query) {
+        return;
+    }
+    this.tag_found = Some((query.clone(), None));
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+        // Typed on since: a newer search runs instead.
+        let client = this.update(cx, |this, _| this.tag_found.as_ref().is_some_and(|(q, _)| *q == query).then(|| this.medal.client.clone())).ok().flatten();
+        let Some(client) = client else { return };
+        let q = query.clone();
+        let r = cx.background_executor().spawn(async move { crate::medal::Client::snapshot(&client).search_users(&q) }).await;
+        let _ = this.update(cx, |this, cx| {
+            if let Some((q, slot)) = this.tag_found.as_mut() {
+                if *q == query {
+                    *slot = Some(r.map_err(|e| format!("{e:#}")));
+                    cx.notify();
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// One person in the tag picker, with a tick when they're tagged in `c`.
+/// A click tags or untags them.
+fn tag_person(c: &Clip, u: &crate::medal::User, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let name = if u.display_name.is_empty() { u.name.clone() } else { u.display_name.clone() };
+    let on = c.tagged.iter().any(|t| t.id == u.id);
+    let path = c.path.clone();
+    let tag = crate::library::Tagged::from(u);
+    div()
+        .id(SharedString::from(format!("tag-{}", u.id)))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(PANEL_2)))
+        .child(images::avatar(&u.avatar, 28., cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(div().text_size(px(14.)).truncate().child(name))
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!("@{}", u.name))),
+        )
+        .child(
+            div()
+                .size(px(20.))
+                .rounded(px(99.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_2()
+                .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 12., rgb(ON_ACCENT))))
+                .when(!on, |d| d.border_color(rgb(BORDER_2))),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let Some(c) = this.library.clips.iter().find(|c| c.path == path) else { return };
+            let mut next = c.tagged.clone();
+            match next.iter().position(|t| t.id == tag.id) {
+                Some(i) => {
+                    next.remove(i);
+                }
+                None => next.push(tag.clone()),
+            }
+            this.set_tagged(path.clone(), next, cx);
+        }))
 }
 
 /// The "…" menu under the big clip.

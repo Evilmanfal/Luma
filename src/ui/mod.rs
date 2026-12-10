@@ -136,6 +136,9 @@ pub struct AppView {
     /// The clip whose tag picker is open, and the picker's search box.
     pub tag_open: Option<PathBuf>,
     pub tag_search: Entity<TextInput>,
+    /// The tag picker's search of everyone on Medal: what was searched, and
+    /// the answer (None while it runs).
+    pub tag_found: Option<(String, Option<Result<Vec<crate::medal::User>, String>>)>,
     /// Clips whose tags were fetched from Medal since Luma started.
     tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
@@ -355,7 +358,7 @@ impl AppView {
         // The Games filter's search box (filters the game list as you type).
         let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
-        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
+        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends or anyone on Medal", ""));
         cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
@@ -418,6 +421,7 @@ impl AppView {
             rename: None,
             tag_open: None,
             tag_search,
+            tag_found: None,
             tags_fetched: Default::default(),
             custom_edit: None,
             color_pick: None,
