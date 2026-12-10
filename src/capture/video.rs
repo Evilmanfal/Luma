@@ -225,7 +225,7 @@ impl Encoder {
     }
 
     fn store(&mut self, sample: &IMFSample, ring: &Mutex<Ring>) -> Result<()> {
-        let data = mf::sample_bytes(sample)?;
+        let data = mf::sample_data(sample)?;
         let (time, dur, key) = unsafe {
             (
                 sample.GetSampleTime().unwrap_or(0),
@@ -252,7 +252,7 @@ impl Encoder {
             return Ok(());
         }
         let keep = ring.keep;
-        let p = Packet { data: data.into(), time, dur, key };
+        let p = Packet { data, time, dur, key };
         ring.send_tap(0, &p);
         ring.video.push(p, keep);
         Ok(())

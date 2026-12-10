@@ -87,6 +87,8 @@ pub fn free_space(dir: &str) -> Option<u64> {
 /// Pages still in use come back on their own when they're touched.
 pub fn trim_memory() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // Free heap pages first, so they leave "private" memory too, not just RAM.
+    crate::capture::heap::compact();
     unsafe {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }

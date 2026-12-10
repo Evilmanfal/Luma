@@ -49,6 +49,20 @@ pub fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
     }
 }
 
+/// Copies a sample's bytes straight onto the packet heap (for the replay
+/// buffer; see `heap.rs`).
+pub fn sample_data(sample: &IMFSample) -> Result<super::heap::Data> {
+    unsafe {
+        let buf = sample.ConvertToContiguousBuffer()?;
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        buf.Lock(&mut ptr, None, Some(&mut len))?;
+        let out = super::heap::Data::copy_from(std::slice::from_raw_parts(ptr, len as usize));
+        buf.Unlock()?;
+        Ok(out)
+    }
+}
+
 /// A sample holding a copy of `data` in system memory.
 pub fn sample_from_bytes(data: &[u8], time: i64, dur: i64) -> Result<IMFSample> {
     unsafe {
