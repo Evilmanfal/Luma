@@ -2907,17 +2907,17 @@ pub type Shared<T> = Arc<Mutex<T>>;
 const LOGO_W: f32 = 88.;
 
 /// Luma's name as the logo writes it: lowercase "luma" in Inter Tight
-/// ExtraBold, its letters 0.04 em closer than usual. GPUI has no letter
-/// spacing, so each letter is its own box, pulled left by that much.
+/// ExtraBold, its letters 0.04 em closer than usual and the "a" closer
+/// still. GPUI has no letter spacing, so each letter is its own box, pulled
+/// left by its share (in em).
 fn wordmark(size: f32) -> gpui::Div {
-    let pull = size * 0.04;
     div()
         .flex()
         .flex_none()
         .text_size(px(size))
         .line_height(px(size))
         .font_weight(gpui::FontWeight::EXTRA_BOLD)
-        .children(["l", "u", "m", "a"].into_iter().enumerate().map(|(i, letter)| div().when(i > 0, |d| d.ml(px(-pull))).child(letter)))
+        .children([("l", 0.), ("u", 0.04), ("m", 0.04), ("a", 0.07)].into_iter().map(|(letter, pull)| div().ml(px(-size * pull)).child(letter)))
 }
 
 fn kit_badge(scale: f32) -> gpui::Div {
