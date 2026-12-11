@@ -2363,7 +2363,7 @@ impl AppView {
                         (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
                         (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
-                    .child(wordmark(19.))
+                    .child(wordmark(19., window))
                     .into_any_element()
             })
             .child(
@@ -2908,16 +2908,23 @@ const LOGO_W: f32 = 88.;
 
 /// Luma's name as the logo writes it: lowercase "luma" in Inter Tight
 /// ExtraBold, its letters 0.04 em closer than usual and the "a" closer
-/// still. GPUI has no letter spacing, so each letter is its own box, pulled
-/// left by its share (in em).
-fn wordmark(size: f32) -> gpui::Div {
-    div()
-        .flex()
-        .flex_none()
-        .text_size(px(size))
-        .line_height(px(size))
-        .font_weight(gpui::FontWeight::EXTRA_BOLD)
-        .children([("l", 0.), ("u", 0.04), ("m", 0.04), ("a", 0.05)].into_iter().map(|(letter, pull)| div().ml(px(-size * pull)).child(letter)))
+/// still. GPUI has no letter spacing, so the word is shaped once (keeping
+/// the font's kerning) and each letter is placed where the shaping put it,
+/// less its pull (in em). Letters in their own boxes don't work: GPUI rounds
+/// each box's width up to a whole pixel, which pushes them apart.
+fn wordmark(size: f32, window: &Window) -> gpui::Div {
+    const WORD: &str = "luma";
+    const PULL: [f32; 4] = [0., 0.04, 0.04, 0.05];
+    let font = gpui::Font { weight: gpui::FontWeight::EXTRA_BOLD, ..gpui::font(FONT) };
+    let run = gpui::TextRun { len: WORD.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let line = window.text_system().shape_line(WORD.into(), px(size), &[run], None);
+    let mut pulled = 0.;
+    let mut word = div().relative().flex_none().h(px(size)).text_size(px(size)).line_height(px(size)).font_weight(gpui::FontWeight::EXTRA_BOLD);
+    for (i, letter) in WORD.char_indices() {
+        pulled += size * PULL[i];
+        word = word.child(div().absolute().top_0().left(line.x_for_index(i) - px(pulled)).child(letter.to_string()));
+    }
+    word.w(line.width - px(pulled))
 }
 
 fn kit_badge(scale: f32) -> gpui::Div {
