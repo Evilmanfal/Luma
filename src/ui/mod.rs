@@ -2363,7 +2363,7 @@ impl AppView {
                         (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
                         (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
-                    .child("Luma")
+                    .child(wordmark(19.))
                     .into_any_element()
             })
             .child(
@@ -2905,6 +2905,20 @@ pub type Shared<T> = Arc<Mutex<T>>;
 /// The top bar's first slot: the logo (icon and "Luma"), or the Medal
 /// page's back and forward arrows.
 const LOGO_W: f32 = 88.;
+
+/// Luma's name as the logo writes it: lowercase "luma" in Inter Tight
+/// ExtraBold, its letters 0.04 em closer than usual. GPUI has no letter
+/// spacing, so each letter is its own box, pulled left by that much.
+fn wordmark(size: f32) -> gpui::Div {
+    let pull = size * 0.04;
+    div()
+        .flex()
+        .flex_none()
+        .text_size(px(size))
+        .line_height(px(size))
+        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+        .children(["l", "u", "m", "a"].into_iter().enumerate().map(|(i, letter)| div().when(i > 0, |d| d.ml(px(-pull))).child(letter)))
+}
 
 fn kit_badge(scale: f32) -> gpui::Div {
     if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {
