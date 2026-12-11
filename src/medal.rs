@@ -547,9 +547,9 @@ impl Client {
     pub fn upload(&self, u: &UploadClip, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
         use std::sync::atomic::Ordering;
         let size = std::fs::metadata(&u.path)?.len();
-        // Only the file's name: the full path would show the Windows user
-        // name and folders.
-        let local = u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // The full path: Medal turns down the upload ("Some input data was
+        // in an unexpected format") when this is only the file's name.
+        let local = u.path.to_string_lossy().to_string();
         let created = self.post(
             "users/@me/content",
             json!({
