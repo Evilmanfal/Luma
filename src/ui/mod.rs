@@ -2917,7 +2917,7 @@ fn wordmark(size: f32) -> gpui::Div {
         .text_size(px(size))
         .line_height(px(size))
         .font_weight(gpui::FontWeight::EXTRA_BOLD)
-        .children([("l", 0.), ("u", 0.04), ("m", 0.04), ("a", 0.07)].into_iter().map(|(letter, pull)| div().ml(px(-size * pull)).child(letter)))
+        .children([("l", 0.), ("u", 0.04), ("m", 0.04), ("a", 0.05)].into_iter().map(|(letter, pull)| div().ml(px(-size * pull)).child(letter)))
 }
 
 fn kit_badge(scale: f32) -> gpui::Div {
