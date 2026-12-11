@@ -547,15 +547,13 @@ impl Client {
     pub fn upload(&self, u: &UploadClip, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
         use std::sync::atomic::Ordering;
         let size = std::fs::metadata(&u.path)?.len();
-        // The full path: Medal turns down the upload ("Some input data was
-        // in an unexpected format") when this is only the file's name.
-        let local = u.path.to_string_lossy().to_string();
+        // No localContentUrl: it's the full path, which shows the Windows user
+        // name, and Luma never reads it back.
         let created = self.post(
             "users/@me/content",
             json!({
                 "categoryId": if u.category_id.is_empty() { "3_6Tqqmcd" } else { u.category_id.as_str() },
                 "videoLengthSeconds": u.duration,
-                "localContentUrl": local,
                 "contentTitle": if u.title.is_empty() { "Untitled" } else { u.title.as_str() },
                 "contentType": 15,
                 "clientId": self.device_id,
@@ -566,13 +564,14 @@ impl Client {
                 "metadata": { "triggerType": if u.auto { "Auto" } else { "Keyboard" } },
                 "privacy": 3, // saved to library until the file is up
             }),
-        )?;
+        )
+        .context("creating the clip on Medal")?;
         let id = created["contentId"].as_str().map(String::from).or_else(|| created["contentId"].as_i64().map(|n| n.to_string())).ok_or_else(|| anyhow!("Medal didn't create the clip"))?;
         progress.store(30, Ordering::Relaxed);
         let _ = self.post(&format!("content/{id}"), json!({ "publishType": if u.auto { "auto" } else { "manual" }, "commentPermission": u.comments }));
 
         // The video: a resumable Google Cloud Storage upload, sent in one go.
-        let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" }))?;
+        let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" })).context("asking Medal for an upload address")?;
         let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("Medal gave no upload address"))?;
         let task_id = s(&res, &["taskId"]);
         if task_id.is_empty() {
@@ -599,7 +598,7 @@ impl Client {
         progress.store(980, Ordering::Relaxed);
 
         // Now it's up: its real privacy and details.
-        self.post(&format!("content/{id}"), json!({ "privacy": privacy_code(&u.privacy), "localContentUrl": local, "videoLengthSeconds": u.duration }))?;
+        self.post(&format!("content/{id}"), json!({ "privacy": privacy_code(&u.privacy), "videoLengthSeconds": u.duration })).context("setting the clip's privacy on Medal")?;
         if let Some(thumb) = u.thumbnail.as_ref().filter(|t| t.exists()) {
             if let Err(e) = self.upload_thumbnail(&id, thumb) {
                 crate::paths::log(format!("thumbnail upload failed: {e:#}"));
