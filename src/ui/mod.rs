@@ -210,6 +210,8 @@ pub struct AppView {
     pub settings_section: settings_page::Section,
     /// The settings dropdown that's open (its id).
     pub settings_menu: Option<&'static str>,
+    /// The search box above the settings sections.
+    pub settings_search: Entity<TextInput>,
     voice: Option<crate::voice::VoiceClipper>,
     pub voice_error: Option<String>,
     voice_rx: async_channel::Receiver<()>,
@@ -354,6 +356,13 @@ impl AppView {
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
         cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
+        let settings_search = cx.new(|cx| TextInput::new(cx, "Search settings", ""));
+        cx.observe(&settings_search, |_: &mut AppView, _, cx| cx.notify()).detach();
+        cx.subscribe(&settings_search, |_: &mut AppView, _, _: &crate::text_input::Submitted, cx| {
+            settings_page::search_submitted();
+            cx.notify();
+        })
+        .detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -455,6 +464,7 @@ impl AppView {
             sound_input,
             settings_section: settings_page::Section::Recorder,
             settings_menu: None,
+            settings_search,
             voice: None,
             voice_error: None,
             voice_rx: voice_rx.clone(),
