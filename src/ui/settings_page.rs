@@ -61,6 +61,18 @@ thread_local! {
     static BODY_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
 }
 
+thread_local! {
+    /// While searching, the page shows the top result: (the section that was
+    /// open before the search, the result shown now as (section, label)).
+    /// Emptying the box without picking goes back to that section.
+    static PREVIEW: RefCell<Option<(Section, Option<(Section, String)>)>> = const { RefCell::new(None) };
+}
+
+/// The setting shown as the top result while typing, if any.
+fn previewed() -> Option<String> {
+    PREVIEW.with(|p| p.borrow().as_ref().and_then(|(_, shown)| shown.as_ref().map(|(_, l)| l.clone())))
+}
+
 /// How long a picked setting stays lit.
 const FIND_FLASH: Duration = Duration::from_millis(1800);
 
@@ -82,6 +94,17 @@ fn note_found(label: &str, hint: &str, heading: bool) {
 /// A row or heading labelled `label`: lit up, with its place noted, when
 /// it's the one just picked from the search.
 fn find_mark(el: Div, label: &str) -> Div {
+    let place = || canvas(|b, _, _| FIND_AT.set(Some(f32::from(b.origin.y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.));
+    // The top result while typing: lit for as long as it's the top one.
+    if previewed().as_deref() == Some(label) {
+        let glow = div().absolute().top(px(2.)).bottom(px(2.)).left(px(-12.)).right(px(-12.)).rounded(px(10.)).bg(rgb(ACCENT));
+        let glow: AnyElement = if ANIMATE.get() {
+            glow.with_animation(SharedString::from(format!("preview-{label}")), anim(200), |d, t| d.opacity(0.16 * ease_out(t))).into_any_element()
+        } else {
+            glow.opacity(0.16).into_any_element()
+        };
+        return el.relative().child(glow).child(place());
+    }
     let picked = FIND.with(|f| f.borrow().as_ref().filter(|(l, at, _)| l == label && at.elapsed() < FIND_FLASH).map(|(_, at, _)| *at));
     let Some(at) = picked else { return el };
     let glow = div().absolute().top(px(2.)).bottom(px(2.)).left(px(-12.)).right(px(-12.)).rounded(px(10.)).bg(rgb(ACCENT));
@@ -222,6 +245,8 @@ fn open_found(this: &mut AppView, f: &Found, window: &mut Window, cx: &mut Conte
     let whole_section = f.heading && f.label == section_name(f.section);
     FIND.with(|x| *x.borrow_mut() = (!whole_section).then(|| (f.label.clone(), Instant::now(), false)));
     FIND_AT.set(None);
+    // Picked: the page stays here when the box empties.
+    PREVIEW.with(|p| *p.borrow_mut() = None);
     this.settings_search.update(cx, |i, cx| i.clear(cx));
     window.focus(&this.focus);
     cx.notify();
@@ -262,6 +287,12 @@ fn search_nav(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .into_any_element();
     if query.trim().is_empty() {
         INDEX.with(|i| *i.borrow_mut() = None);
+        // Emptied without picking a result: back to where the search began.
+        if let Some((before, _)) = PREVIEW.with(|p| p.borrow_mut().take()) {
+            this.settings_section = before;
+            FIND.with(|f| *f.borrow_mut() = None);
+            BODY_SCROLL.with(|h| h.set_offset(gpui::Point::default()));
+        }
         return (boxed, None);
     }
     build_index(this, window, cx);
@@ -271,6 +302,29 @@ fn search_nav(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             open_found(this, &f, window, cx);
             return (boxed, None);
         }
+    }
+    // The page follows the top result as you type (nothing matching: it stays put).
+    let before = PREVIEW.with(|p| p.borrow().as_ref().map(|x| x.0)).unwrap_or(this.settings_section);
+    let shown = PREVIEW.with(|p| p.borrow().as_ref().and_then(|x| x.1.clone()));
+    if let Some(top) = results.first() {
+        let now = Some((top.section, top.label.clone()));
+        if now != shown {
+            this.settings_section = top.section;
+            this.settings_menu = None;
+            if top.section == Section::Medal && shown.as_ref().map(|s| s.0) != Some(Section::Medal) {
+                this.medal.load_connections(cx);
+            }
+            let whole_section = top.heading && top.label == section_name(top.section);
+            // Scrolled to on the next frames (once drawn); a section's own name shows its top.
+            FIND.with(|f| *f.borrow_mut() = (!whole_section).then(|| (top.label.clone(), Instant::now(), false)));
+            FIND_AT.set(None);
+            if whole_section {
+                BODY_SCROLL.with(|h| h.set_offset(gpui::Point::default()));
+            }
+            PREVIEW.with(|p| *p.borrow_mut() = Some((before, now)));
+        }
+    } else if shown.is_none() {
+        PREVIEW.with(|p| *p.borrow_mut() = Some((before, None)));
     }
     let mut list = div().flex().flex_col().gap(px(2.));
     if results.is_empty() {
