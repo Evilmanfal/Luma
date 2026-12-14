@@ -2871,12 +2871,7 @@ fn local_kit_badge(px: u32) -> Option<Arc<gpui::RenderImage>> {
 /// Running a test build: straight from the project's build folder
 /// (target/release or target/debug), not an installed or downloaded copy.
 fn is_test_build() -> bool {
-    static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TEST.get_or_init(|| {
-        std::env::current_exe()
-            .map(|p| p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target")))
-            .unwrap_or(false)
-    })
+    crate::updater::is_test_build()
 }
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
