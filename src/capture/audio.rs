@@ -202,12 +202,12 @@ impl Aac {
             match r {
                 Ok(()) => {
                     let s = s.unwrap();
-                    let data = mf::sample_bytes(&s)?;
+                    let data = mf::sample_data(&s)?;
                     if data.is_empty() {
                         continue;
                     }
                     let (t, d) = unsafe { (s.GetSampleTime().unwrap_or(time), s.GetSampleDuration().unwrap_or(1024 * SEC / RATE as i64)) };
-                    out.push(Packet { data: data.into(), time: t, dur: d, key: true });
+                    out.push(Packet { data, time: t, dur: d, key: true });
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(e) => return Err(e.into()),

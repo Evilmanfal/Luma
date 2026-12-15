@@ -958,13 +958,10 @@ fn side_for(this: &AppView, sec: Section) -> Option<Div> {
             )
         }
         Section::Games => {
-            let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
-            names.extend(s.custom_games.iter().map(|(_, n)| n.clone()));
-            names.sort();
-            names.dedup();
+            let names = games_listed(this);
             let rec = names.iter().filter(|n| s.game(n).record).count();
             let ac = names.iter().filter(|n| s.game(n).autoclip).count();
-            side_card("Your games", names.len().to_string(), "games Luma knows", vec![
+            side_card("Your games", names.len().to_string(), if names.len() == 1 { "game on this PC" } else { "games on this PC" }, vec![
                 ("Recorded".into(), rec.to_string()),
                 ("Auto-clipped".into(), ac.to_string()),
                 ("Added by you".into(), s.custom_games.len().to_string()),
@@ -2437,16 +2434,21 @@ fn games_on_this_pc(cx: &mut Context<AppView>) -> Option<std::sync::Arc<Vec<Stri
     found
 }
 
-fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    // Only games on this PC: the installed ones found, the one running now
-    // (it may be somewhere the scan doesn't look), and those added by hand.
-    let found = games_on_this_pc(cx);
-    let looking = found.is_none();
-    let mut names: Vec<String> = found.map(|l| l.to_vec()).unwrap_or_default();
+/// The games the Games section lists, only ones on this PC: the installed
+/// ones found, the one running now (it may be somewhere the scan doesn't
+/// look), and those added by hand.
+fn games_listed(this: &AppView) -> Vec<String> {
+    let mut names: Vec<String> = crate::launchers::on_this_pc().0.map(|l| l.to_vec()).unwrap_or_default();
     names.extend(this.game.iter().map(|g| g.name.clone()));
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let looking = games_on_this_pc(cx).is_none();
+    let names = games_listed(this);
     let unknown = this.settings.recording.record_unknown_games;
     let others = group("").child(switch("rec-unknown", "Record games Luma doesn't know", "Also record any full-screen program that isn't a browser, video player or the like", unknown, cx, |t| {
         t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
@@ -2921,7 +2923,7 @@ fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppVie
                 .child(switch(
                     "perfmode",
                     "Performance mode",
-                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves and live sound meters",
+                    "A lighter Luma: turns off smooth scrolling, animations, clips playing by themselves, live sound meters, and the Medal coin's wings, spinning and GPU drawing",
                     a.performance_mode,
                     cx,
                     |t| t.settings.app.performance_mode = !t.settings.app.performance_mode,

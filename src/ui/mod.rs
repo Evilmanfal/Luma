@@ -7,6 +7,7 @@ mod clips;
 mod discord_copy;
 pub use discord_copy::self_test as discord_copy_self_test;
 mod coin;
+mod coin_gpu;
 mod editor;
 mod images;
 pub mod icons;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{WindowControlArea, div, prelude::*, px, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
 use parking_lot::Mutex;
 
 use crate::capture::d3d::Source;
@@ -135,6 +136,9 @@ pub struct AppView {
     /// The clip whose tag picker is open, and the picker's search box.
     pub tag_open: Option<PathBuf>,
     pub tag_search: Entity<TextInput>,
+    /// The tag picker's search of everyone on Medal: what was searched, and
+    /// the answer (None while it runs).
+    pub tag_found: Option<(String, Option<Result<Vec<crate::medal::User>, String>>)>,
     /// Clips whose tags were fetched from Medal since Luma started.
     tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
@@ -177,6 +181,8 @@ pub struct AppView {
     pub picked: std::collections::HashSet<PathBuf>,
     /// The clip tile being hovered, playing a muted preview.
     pub hover_preview: Option<clips::HoverPreview>,
+    /// The redraw loop for upload progress is running (see `watch_uploads`).
+    upload_ticker: bool,
     /// The big clip on the Clips page, playing muted while the window is focused.
     pub hero_preview: Option<clips::HoverPreview>,
     /// The clip whose under-20 MB copy for Discord is being made, and how far along.
@@ -364,7 +370,7 @@ impl AppView {
         // The Games filter's search box (filters the game list as you type).
         let games_search = cx.new(|cx| TextInput::new(cx, "Search games", ""));
         cx.observe(&games_search, |_: &mut AppView, _, cx| cx.notify()).detach();
-        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends", ""));
+        let tag_search = cx.new(|cx| TextInput::new(cx, "Search friends or anyone on Medal", ""));
         cx.observe(&tag_search, |_: &mut AppView, _, cx| cx.notify()).detach();
         let settings_search = cx.new(|cx| TextInput::new(cx, "Search settings", ""));
         cx.observe(&settings_search, |_: &mut AppView, _, cx| cx.notify()).detach();
@@ -437,6 +443,7 @@ impl AppView {
             rename: None,
             tag_open: None,
             tag_search,
+            tag_found: None,
             tags_fetched: Default::default(),
             custom_edit: None,
             color_pick: None,
@@ -464,6 +471,7 @@ impl AppView {
             info_running: false,
             info_tried: Default::default(),
             hover_preview: None,
+            upload_ticker: false,
             hero_preview: None,
             discord_copy: None,
             copy_menu: None,
@@ -1675,6 +1683,11 @@ impl AppView {
 
     pub fn save_clip(&mut self, trigger: &str, seconds: u32, cx: &mut Context<Self>) {
         if !self.recorder.is_recording() {
+            // From a hotkey or by voice while playing, Luma's own window isn't
+            // in sight: say it over the game too, or nothing seems to happen.
+            if matches!(trigger, "hotkey" | "voice") && (self.in_tray || self.game.is_some()) {
+                self.overlay.pill("Not recording, no clip saved");
+            }
             self.notify("Not recording right now", false, cx);
             return;
         }
@@ -1808,16 +1821,24 @@ impl AppView {
         cx.notify();
     }
 
-    /// Uploads only the clip's trim: makes the trimmed file, puts it in
-    /// place of the clip's file (the full one goes to the Recycle Bin), so
-    /// from then on only the trim is kept, then uploads it.
+    /// Uploads only the clip's trim: makes the trim the clip (see
+    /// `apply_trim`), then uploads it.
     pub fn upload_trim(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.apply_trim(path, true, cx);
+    }
+
+    /// "Save trim": makes the trimmed file and puts it in place of the
+    /// clip's file (the full one goes to the Recycle Bin), so from then on
+    /// only the trim is kept. With `then_upload`, uploads it after.
+    pub fn apply_trim(&mut self, path: PathBuf, then_upload: bool, cx: &mut Context<Self>) {
         if self.uploads.iter().any(|u| u.path == path && !u.done) {
             return;
         }
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let Some(keep) = clip.trimmed_parts() else {
-            self.upload(path, cx);
+            if then_upload {
+                self.upload(path, cx);
+            }
             return;
         };
         // Nothing may hold the file open while it's replaced.
@@ -1867,10 +1888,14 @@ impl AppView {
                         this.library.save();
                         let _ = std::fs::remove_file(crate::media::thumb_path(&path));
                         images::forget_thumb(&path, cx);
-                        this.upload(path.clone(), cx);
+                        if then_upload {
+                            this.upload(path.clone(), cx);
+                        } else {
+                            this.notify("Trim saved. The full clip is in the Recycle Bin.", true, cx);
+                        }
                     }
                     Err(e) => {
-                        crate::paths::log(format!("trimming for upload: {e:#}"));
+                        crate::paths::log(format!("saving a trim: {e:#}"));
                         this.uploads.push(Upload { path: path.clone(), progress: Arc::default(), error: Some(format!("{e:#}")), done: true, trimming: false });
                         this.notify(format!("Couldn't trim the clip: {e:#}"), false, cx);
                     }
@@ -1878,7 +1903,34 @@ impl AppView {
                 cx.notify();
             },
         );
+        self.watch_uploads(cx);
         cx.notify();
+    }
+
+    /// Redraws a few times a second while an upload or trim runs, so its
+    /// progress bar fills smoothly. Stops when none is left.
+    fn watch_uploads(&mut self, cx: &mut Context<Self>) {
+        if self.upload_ticker {
+            return;
+        }
+        self.upload_ticker = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let more = this
+                .update(cx, |this, cx| {
+                    let running = this.uploads.iter().any(|u| !u.done);
+                    if running && !this.in_tray {
+                        cx.notify();
+                    }
+                    this.upload_ticker = running;
+                    running
+                })
+                .unwrap_or(false);
+            if !more {
+                break;
+            }
+        })
+        .detach();
     }
 
     /// Closes every player that has `path` open (popout, previews, editor),
@@ -1904,6 +1956,7 @@ impl AppView {
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let progress = Arc::new(AtomicU32::new(0));
         self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: false });
+        self.watch_uploads(cx);
         let client = self.medal.client.clone();
         let privacy = self.settings.upload.privacy.clone();
         let public = privacy == "public";
@@ -2419,7 +2472,7 @@ impl AppView {
                         (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
                         (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
                     })
-                    .child("Luma")
+                    .child(wordmark(19., window))
                     .into_any_element()
             })
             .child(
@@ -2530,8 +2583,42 @@ impl Focusable for AppView {
 /// A small tooltip bubble.
 pub struct Tip(pub String);
 
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+/// A tooltip that shows only after the mouse rests for `LateTip::DELAY`
+/// (GPUI's own tooltips show at once). Until then it draws nothing.
+pub struct LateTip {
+    text: String,
+    since: std::time::Instant,
+    waiting: bool,
+}
+
+impl LateTip {
+    pub const DELAY: Duration = Duration::from_millis(1750);
+
+    pub fn new(text: String) -> Self {
+        LateTip { text, since: std::time::Instant::now(), waiting: false }
+    }
+}
+
+impl Render for LateTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let left = Self::DELAY.saturating_sub(self.since.elapsed());
+        if !left.is_zero() {
+            if !self.waiting {
+                self.waiting = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(left).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return div();
+        }
+        Tip(self.text.clone()).render_tip()
+    }
+}
+
+impl Tip {
+    fn render_tip(&self) -> Div {
         div()
             .px(px(10.))
             .py(px(6.))
@@ -2543,6 +2630,12 @@ impl Render for Tip {
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .child(self.0.clone())
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.render_tip()
     }
 }
 
@@ -2728,6 +2821,11 @@ impl Render for AppView {
                     }
                     return;
                 }
+                // Esc closes the enlarged coin on the Medal page.
+                if this.page == Page::Medal && e.keystroke.key == "escape" && medal_page::close_big_coin(this) {
+                    cx.notify();
+                    return;
+                }
                 // The same for a Medal clip playing over the Medal page.
                 if this.page == Page::Medal && this.medal.popout.is_some() {
                     let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
@@ -2902,8 +3000,8 @@ impl TabSlide {
 /// Settings → App → Performance mode (kept here so any drawing code can check it).
 static PERF_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Performance mode is on: skip animations, smooth scrolling, clip autoplay
-/// and the live sound meters.
+/// Performance mode is on: skip animations, smooth scrolling, clip autoplay,
+/// the live sound meters, and the Medal coin's wings, spinning and GPU drawing.
 pub fn perf_mode() -> bool {
     PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2916,6 +3014,27 @@ pub type Shared<T> = Arc<Mutex<T>>;
 /// The top bar's first slot: the logo (icon and "Luma"), or the Medal
 /// page's back and forward arrows.
 const LOGO_W: f32 = 88.;
+
+/// Luma's name as the logo writes it: lowercase "luma" in Inter Tight
+/// ExtraBold, its letters 0.04 em closer than usual and the "a" closer
+/// still. GPUI has no letter spacing, so the word is shaped once (keeping
+/// the font's kerning) and each letter is placed where the shaping put it,
+/// less its pull (in em). Letters in their own boxes don't work: GPUI rounds
+/// each box's width up to a whole pixel, which pushes them apart.
+fn wordmark(size: f32, window: &Window) -> gpui::Div {
+    const WORD: &str = "luma";
+    const PULL: [f32; 4] = [0., 0.04, 0.04, 0.05];
+    let font = gpui::Font { weight: gpui::FontWeight::EXTRA_BOLD, ..gpui::font(FONT) };
+    let run = gpui::TextRun { len: WORD.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let line = window.text_system().shape_line(WORD.into(), px(size), &[run], None);
+    let mut pulled = 0.;
+    let mut word = div().relative().flex_none().h(px(size)).text_size(px(size)).line_height(px(size)).font_weight(gpui::FontWeight::EXTRA_BOLD);
+    for (i, letter) in WORD.char_indices() {
+        pulled += size * PULL[i];
+        word = word.child(div().absolute().top_0().left(line.x_for_index(i) - px(pulled)).child(letter.to_string()));
+    }
+    word.w(line.width - px(pulled))
+}
 
 fn kit_badge(scale: f32) -> gpui::Div {
     if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {

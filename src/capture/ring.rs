@@ -2,14 +2,16 @@
 //! in memory. Saving a clip copies a time range out of it (no re-encoding).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+
+pub use super::heap::Data;
 
 /// 100-nanosecond units, Media Foundation's time base.
 pub const SEC: i64 = 10_000_000;
 
 #[derive(Clone)]
 pub struct Packet {
-    pub data: Arc<[u8]>,
+    /// On the packet heap (see `heap.rs`), not the process heap.
+    pub data: Data,
     /// Presentation time since the recorder started (100 ns).
     pub time: i64,
     pub dur: i64,
@@ -224,7 +226,7 @@ mod tests {
     use super::*;
 
     fn pkt(t: i64, key: bool) -> Packet {
-        Packet { data: Arc::from(vec![0u8; 10]), time: t, dur: SEC / 60, key }
+        Packet { data: Data::copy_from(&[0u8; 10]), time: t, dur: SEC / 60, key }
     }
 
     #[test]

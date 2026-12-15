@@ -104,7 +104,7 @@ impl Client {
     pub fn new() -> Client {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("Luma/", env!("CARGO_PKG_VERSION")))
+            // No User-Agent: requests don't name the app.
             .build()
             .expect("http client");
         Client { http, session: credentials::load(), device_id: device_id() }
@@ -352,7 +352,7 @@ impl Client {
         Ok(out)
     }
 
-    /// The people the user follows (up to 200).
+    /// The people the signed-in user follows.
     pub fn following(&self) -> Result<Vec<User>> {
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
         let v = self.get(&format!("users/{id}/following?limit=200"))?;
@@ -363,6 +363,58 @@ impl Client {
         let id = self.session.as_ref().map(|s| s.user_id.clone()).ok_or_else(|| anyhow!("not signed in"))?;
         let v = self.get(&format!("users/{id}/friends?limit=200"))?;
         Ok(list(&v).iter().map(User::from).collect())
+    }
+
+    /// Medal users whose name matches `query`, for tagging people who
+    /// aren't your friends. Medal doesn't document a user search, so this
+    /// tries the requests its apps are known to make, in turn, and keeps
+    /// the first that answers with users for later searches.
+    pub fn search_users(&self, query: &str) -> Result<Vec<User>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static WORKS: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let q = encode_query(query.trim());
+        let tries = [
+            format!("users/search?query={q}&limit=15"),
+            format!("search?query={q}&type=users&limit=15"),
+            format!("users?search={q}&limit=15"),
+            format!("users?username={q}&limit=15"),
+        ];
+        let first = WORKS.load(Ordering::Relaxed);
+        let order = std::iter::once(first).filter(|i| *i < tries.len()).chain((0..tries.len()).filter(|i| *i != first));
+        let mut last_err = None;
+        for i in order {
+            match self.get(&tries[i]) {
+                Ok(v) => {
+                    // A request that ignores the query answers with anyone:
+                    // only names that contain it count.
+                    let needle = query.trim().to_lowercase();
+                    let found: Vec<User> = users_in(&v).into_iter().filter(|u| u.name.to_lowercase().contains(&needle) || u.display_name.to_lowercase().contains(&needle)).collect();
+                    // An empty answer from the request that worked before
+                    // is a real "nobody": don't try the others.
+                    if !found.is_empty() || i == first {
+                        if i != first {
+                            crate::paths::log(format!("Medal user search: request {i} works"));
+                            WORKS.store(i, Ordering::Relaxed);
+                        }
+                        return Ok(found);
+                    }
+                }
+                Err(e) => {
+                    // Signed out: the other requests won't work either.
+                    if e.to_string().contains("signed you out") {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        match last_err {
+            Some(e) => {
+                crate::paths::log(format!("Medal user search: no request worked ({e:#})"));
+                Err(anyhow!("Medal didn't answer the search"))
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Accounts linked to the profile: (provider, name).
@@ -495,13 +547,13 @@ impl Client {
     pub fn upload(&self, u: &UploadClip, progress: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<Content> {
         use std::sync::atomic::Ordering;
         let size = std::fs::metadata(&u.path)?.len();
-        let local = u.path.to_string_lossy().to_string();
+        // No localContentUrl: it's the full path, which shows the Windows user
+        // name, and Luma never reads it back.
         let created = self.post(
             "users/@me/content",
             json!({
                 "categoryId": if u.category_id.is_empty() { "3_6Tqqmcd" } else { u.category_id.as_str() },
                 "videoLengthSeconds": u.duration,
-                "localContentUrl": local,
                 "contentTitle": if u.title.is_empty() { "Untitled" } else { u.title.as_str() },
                 "contentType": 15,
                 "clientId": self.device_id,
@@ -512,13 +564,14 @@ impl Client {
                 "metadata": { "triggerType": if u.auto { "Auto" } else { "Keyboard" } },
                 "privacy": 3, // saved to library until the file is up
             }),
-        )?;
+        )
+        .context("creating the clip on Medal")?;
         let id = created["contentId"].as_str().map(String::from).or_else(|| created["contentId"].as_i64().map(|n| n.to_string())).ok_or_else(|| anyhow!("Medal didn't create the clip"))?;
         progress.store(30, Ordering::Relaxed);
         let _ = self.post(&format!("content/{id}"), json!({ "publishType": if u.auto { "auto" } else { "manual" }, "commentPermission": u.comments }));
 
         // The video: a resumable Google Cloud Storage upload, sent in one go.
-        let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" }))?;
+        let res = self.post(&format!("uploads/content?contentId={id}"), json!({ "resumable": true, "contentLength": size, "contentType": "video/mp4" })).context("asking Medal for an upload address")?;
         let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("Medal gave no upload address"))?;
         let task_id = s(&res, &["taskId"]);
         if task_id.is_empty() {
@@ -545,7 +598,7 @@ impl Client {
         progress.store(980, Ordering::Relaxed);
 
         // Now it's up: its real privacy and details.
-        self.post(&format!("content/{id}"), json!({ "privacy": privacy_code(&u.privacy), "localContentUrl": local, "videoLengthSeconds": u.duration }))?;
+        self.post(&format!("content/{id}"), json!({ "privacy": privacy_code(&u.privacy), "videoLengthSeconds": u.duration })).context("setting the clip's privacy on Medal")?;
         if let Some(thumb) = u.thumbnail.as_ref().filter(|t| t.exists()) {
             if let Err(e) = self.upload_thumbnail(&id, thumb) {
                 crate::paths::log(format!("thumbnail upload failed: {e:#}"));
@@ -761,6 +814,28 @@ fn privacy_code(p: &str) -> u32 {
 }
 
 /// Medal lists come either bare or wrapped (`{"items": [...]}`, `{"contentObjects": [...]}`...).
+/// The users in a search answer: a list (in any of Medal's wrappers), or a
+/// single profile for an exact name. Entries without an id are left out.
+fn users_in(v: &Value) -> Vec<User> {
+    let mut items = list(v);
+    if items.is_empty() && (v["userId"].is_string() || v["userId"].is_number() || v["user"].is_object()) {
+        items.push(v.clone());
+    }
+    items.iter().map(User::from).filter(|u| !u.id.is_empty()).collect()
+}
+
+/// `text` made safe for a URL's query string.
+fn encode_query(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn list(v: &Value) -> Vec<Value> {
     if let Some(a) = v.as_array() {
         return a.clone();

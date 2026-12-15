@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -45,8 +45,18 @@ pub struct TextInput {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
+    /// Where the text starts (moved left by `scroll_x`), for mouse clicks.
     last_bounds: Option<Bounds<Pixels>>,
+    /// How far the text is moved left so the cursor stays in a box too
+    /// narrow for all of it.
+    scroll_x: Pixels,
     is_selecting: bool,
+    /// While selecting with the mouse: where it is across the box, and
+    /// whether the text is scrolling because it's past an edge.
+    drag_x: Option<Pixels>,
+    autoscrolling: bool,
+    /// The box's left and right edges on screen, as last drawn.
+    box_edges: Option<(Pixels, Pixels)>,
     /// When the cursor last moved (it shows solid, then blinks from there).
     blink_from: Instant,
     /// Redraws the cursor at each blink while the box has focus.
@@ -96,7 +106,11 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
+            drag_x: None,
+            autoscrolling: false,
+            box_edges: None,
             masked: false,
             select_on_focus: false,
             blink_from: Instant::now(),
@@ -244,12 +258,80 @@ impl TextInput {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.drag_x = None;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            // Past an edge (beside the box, not above or below it), the
+            // scrolling moves the selection instead of the mouse.
+            let beside = self.last_bounds.is_some_and(|b| event.position.y >= b.top() - px(12.) && event.position.y <= b.bottom() + px(12.));
+            self.drag_x = beside.then_some(event.position.x);
+            if beside && self.past_edge() != px(0.) {
+                if !self.autoscrolling {
+                    self.start_autoscroll(cx);
+                }
+            } else {
+                self.select_to(self.index_for_mouse_position(event.position), cx);
+            }
         }
+    }
+
+    /// How far the mouse is past the box's left edge (negative) or right
+    /// edge (positive) while selecting; zero inside it.
+    fn past_edge(&self) -> Pixels {
+        let (Some(x), Some((left, right))) = (self.drag_x, self.box_edges) else { return px(0.) };
+        if x < left {
+            x - left
+        } else if x > right {
+            x - right
+        } else {
+            px(0.)
+        }
+    }
+
+    /// Selecting with the mouse held past an edge: the text keeps
+    /// scrolling that way (faster the further out the mouse is) and the
+    /// selection grows with it, until the mouse comes back, the button is
+    /// let go, or the text's start or end is reached.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscrolling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let go = this.update(cx, |this, cx| this.autoscroll_step(cx)).unwrap_or(false);
+            if !go {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// One step of `start_autoscroll`. Returns false when it's done.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let past = self.past_edge();
+        let (Some((left, right)), Some(line)) = (self.box_edges, self.last_layout.as_ref()) else {
+            self.autoscrolling = false;
+            return false;
+        };
+        if !self.is_selecting || past == px(0.) {
+            self.autoscrolling = false;
+            return false;
+        }
+        // About a character a step just past the edge, up to 30 px far out.
+        let step = (f32::from(past).abs() / 4.).clamp(1.5, 30.);
+        let width = right - left - px(2.);
+        let max = (line.width - width).max(px(0.));
+        let forward = past > px(0.);
+        let scroll = if forward { (self.scroll_x + px(step)).min(max) } else { (self.scroll_x - px(step)).max(px(0.)) };
+        // The selection ends at the edge the mouse is past.
+        let index = self.from_display(line.closest_index_for_x(if forward { scroll + width } else { scroll }));
+        self.scroll_x = scroll;
+        self.select_to(index, cx);
+        let done = if forward { index >= self.content.len() } else { index == 0 };
+        if done {
+            self.autoscrolling = false;
+        }
+        !done
     }
 
     fn show_character_palette(
@@ -546,6 +628,9 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    /// The text's bounds, moved left by the scroll.
+    text_bounds: Bounds<Pixels>,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -646,6 +731,22 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // Text wider than the box: move it left just enough to show the
+        // cursor, and no further than its end.
+        let width = bounds.size.width - px(2.);
+        let mut scroll_x = input.scroll_x;
+        if input.content.is_empty() || line.width <= width {
+            scroll_x = px(0.);
+        } else {
+            if cursor_pos - scroll_x > width {
+                scroll_x = cursor_pos - width;
+            }
+            if cursor_pos < scroll_x {
+                scroll_x = cursor_pos;
+            }
+            scroll_x = scroll_x.min(line.width - width).max(px(0.));
+        }
+        let bounds = Bounds::new(point(bounds.left() - scroll_x, bounds.top()), size(bounds.size.width + scroll_x, bounds.size.height));
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -677,6 +778,8 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            text_bounds: bounds,
+            scroll_x,
             cursor,
             selection,
         }
@@ -693,27 +796,34 @@ impl Element for TextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let text_bounds = prepaint.text_bounds;
         window.handle_input(
             &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
+            ElementInputHandler::new(text_bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
-
-        if focus_handle.is_focused(window) && self.input.read(cx).cursor_visible() {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        // Only inside the box (and the cursor's width past its right edge).
+        let mask = Bounds::new(bounds.origin, size(bounds.size.width + px(2.), bounds.size.height));
+        let visible = focus_handle.is_focused(window) && self.input.read(cx).cursor_visible();
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
             }
-        }
+            line.paint(text_bounds.origin, window.line_height(), window, cx).unwrap();
+            if visible {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
 
+        let scroll_x = prepaint.scroll_x;
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
+            input.last_bounds = Some(text_bounds);
+            input.box_edges = Some((bounds.left(), bounds.right()));
+            input.scroll_x = scroll_x;
         });
     }
 }
