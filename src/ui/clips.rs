@@ -201,7 +201,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // With "Recent" hidden, a button on the big clip's corner brings it back.
     let show_recent_btn = (show_top && !show_recent && !leaving).then(|| {
-        div().absolute().top(px(14.)).right(px(14.)).child(
+        div().absolute().top(px(14.)).right(px(14.)).occlude().child(
             icon_button("recent-show", "sidebar", 36.)
                 .bg(rgba(0x0a0a0bb0))
                 .tooltip(|_, cx| cx.new(|_| Tip("Show recent clips".into())).into())
@@ -324,7 +324,7 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         }
     };
     let controls = super::editor::popout_controls(this, &path, cx);
-    let (info, actions) = clip_details(this, &clip, cx);
+    let (info, actions) = clip_details(this, &clip, true, cx);
     let (_, mt) = menu_fx("more");
     let more_shown = if this.more_open { mt } else { 1. - mt };
     let more = (!closing && more_shown > 0.).then(|| more_holder(clip_menu(this, &clip, cx), this.more_open, more_shown, 20.));
@@ -579,21 +579,12 @@ pub fn close_popout(this: &mut AppView) {
     close_menus(this);
 }
 
-/// Clicking a clip in the lists: the newest is already big at the top, so
-/// scroll up to it; an older one opens in the popout and plays there.
+/// Opens a clip in the popout: from the grid, the Recent list or the big
+/// clip alike.
 fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
-    let newest = this.hero_path.clone();
     close_menus(this);
     this.rename = None;
-    if newest.as_ref() == Some(&path) {
-        this.popout = None;
-        if this.scroll.pos() > 0.0 {
-            super::scroller::glide_to(this, 0.0, cx);
-        }
-        cx.notify();
-    } else {
-        show_in_popout(this, path, window, cx);
-    }
+    show_in_popout(this, path, window, cx);
 }
 
 /// The big clip view: the newest clip at the top of the page.
@@ -618,8 +609,13 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     };
     let path = c.path.clone();
     let key = path.to_string_lossy().to_string();
-    let (info, actions) = clip_details(this, c, cx);
-    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).child(info).child(actions);
+    let (info, actions) = clip_details(this, c, false, cx);
+    // Its own clicks (buttons, tags, title) stay with it: the picture behind opens the popout.
+    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).occlude().child(info).child(actions);
+    let open_it = div().id("featured-open").absolute().top_0().left_0().right_0().bottom_0().cursor_pointer().on_click(cx.listener({
+        let path = path.clone();
+        move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
+    }));
 
     // The "…" menu shows on the popout while it's open, else on the big clip.
     let (_, mt) = menu_fx("more");
@@ -644,6 +640,7 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
+        .child(open_it)
         .child(bottom)
         .child(corner_mask(14.))
         // The same ring marks this clip in the Tonight list and the grid.
@@ -677,11 +674,12 @@ fn accent_ring(radius: f32) -> Div {
 }
 
 /// A clip's tags, title (or rename box), details and upload error, and its
-/// buttons (Edit, copy, share, "…"): for the big clip and the popout.
-fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div, Div) {
+/// buttons (Edit, copy, share, "…"): for the big clip and the popout
+/// (`in_popout`; both can show the same clip).
+fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<AppView>) -> (Div, Div) {
     let path = c.path.clone();
     let (tag, hot) = tag_of(c);
-    let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == RenameSpot::Big).map(|(_, i)| i.clone());
+    let renaming = this.rename.as_ref().filter(|(p, _)| p == &c.path && this.clips_ui.rename_spot == RenameSpot::Big && (in_popout || this.popout.is_none())).map(|(_, i)| i.clone());
     let upload = this.upload_state(&c.path).map(|u| (u.progress.load(std::sync::atomic::Ordering::Relaxed), u.done, u.error.clone()));
     let trimming = this.upload_state(&c.path).is_some_and(|u| u.trimming && !u.done);
 
@@ -842,7 +840,7 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
                     move |this, _, _, cx| this.open_editor(path.clone(), cx)
                 })),
         )
-        .child(super::discord_copy::copy_button(this, &path, c.screenshot, cx))
+        .child(super::discord_copy::copy_button(this, &path, c.screenshot, in_popout, cx))
         .when(!c.screenshot, |d| d.child(upload_btn))
         .child(icon_button("f-more", "more", 44.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
             this.more_open = !this.more_open;
@@ -859,16 +857,18 @@ fn clip_details(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> (Div
         .child(tags)
         .child(title_el)
         .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
-        .child(tag_row(this, c, cx))
+        .child(tag_row(this, c, in_popout, cx))
         .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
     (info, actions)
 }
 
 /// The people tagged in a clip, each with an "x" over their picture on
 /// hover to untag them, and the button that opens the tag picker.
-fn tag_row(this: &mut AppView, c: &Clip, cx: &mut Context<AppView>) -> AnyElement {
+fn tag_row(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<AppView>) -> AnyElement {
     let path = c.path.clone();
-    let open = this.tag_open.as_ref() == Some(&path);
+    // One picker at a time: in the popout while it's open (the big clip
+    // behind may be the same clip), else on the big clip.
+    let open = this.tag_open.as_ref() == Some(&path) && (in_popout || this.popout.is_none());
     let mut row = div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(6.));
     for (i, t) in c.tagged.iter().enumerate() {
         let group = SharedString::from(format!("tagged-{i}"));
@@ -1084,7 +1084,8 @@ fn more_lit(this: &AppView) -> f32 {
 /// lower than its place. While fading out it can't be clicked.
 fn more_holder(menu: Stateful<Div>, open: bool, shown: f32, right: f32) -> Div {
     let menu = if open { menu } else { menu.relative().child(div().absolute().top_0().left_0().size_full().occlude()) };
-    div().absolute().right(px(right)).bottom(px(80. - 8. * (1. - shown))).opacity(shown).child(menu)
+    // (Over the big clip, its clicks aren't the picture's.)
+    div().absolute().right(px(right)).bottom(px(80. - 8. * (1. - shown))).opacity(shown).occlude().child(menu)
 }
 
 /// The clip menu (rename, favourite, show in folder, delete), shared by the
