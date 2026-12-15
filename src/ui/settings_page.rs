@@ -176,6 +176,11 @@ fn build_index(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView
     INDEX.with(|i| *i.borrow_mut() = Some(all));
 }
 
+/// The section called `name` ("Clips").
+pub fn section_called(name: &str) -> Option<Section> {
+    SECTIONS.iter().find(|(_, l, _)| l.eq_ignore_ascii_case(name)).map(|(s, _, _)| *s)
+}
+
 fn section_name(sec: Section) -> &'static str {
     SECTIONS.iter().find(|(s, _, _)| *s == sec).map(|(_, l, _)| *l).unwrap_or("")
 }
@@ -493,7 +498,7 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::AutoClip, "Auto-clip", "Clipping"),
     (Section::Games, "Games", ""),
     (Section::Storage, "Storage", "Library"),
-    (Section::ClipsPage, "Clips page", ""),
+    (Section::ClipsPage, "Clips", ""),
     (Section::Alerts, "Alerts and overlay", "General"),
     (Section::Medal, "Medal", ""),
     (Section::App, "App", ""),
@@ -2768,9 +2773,122 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
+/// The added folders: each with what's in it, and adding and removing them.
+fn folders(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    // Streamer mode hides paths (they can show your Windows user name).
+    let hidden = this.settings.app.streamer_mode;
+    let mut list = group("Folders");
+    list = list.child(
+        setting_row("Show clips from other folders", "Videos and screenshots in these folders, and the folders inside them, show on the Clips page. Files stay where they are: Luma never moves them or deletes them to free up space")
+            .when(!hidden, |d| d.child(primary("folder-add", "Add folder…").on_click(cx.listener(|_, _, _, cx| pick_folders(cx))))),
+    );
+    for (i, dir) in this.settings.storage.folders.clone().into_iter().enumerate() {
+        let root = std::path::Path::new(&dir);
+        let (mut videos, mut shots) = (0, 0);
+        for c in this.library.clips.iter().filter(|c| c.source == crate::folders::SOURCE && crate::folders::inside(&c.path, root)) {
+            if c.screenshot { shots += 1 } else { videos += 1 }
+        }
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        // Files that aren't shown from here: Luma has them from elsewhere.
+        let seen = this.folders_seen.get(&dir).copied();
+        let already = seen.map(|(_, files)| files.saturating_sub(videos + shots)).unwrap_or(0);
+        let (state, color) = match seen {
+            Some((false, _)) => ("Can't be read right now. Its clips come back when the folder does".to_string(), RED),
+            None if videos + shots == 0 => ("Looking…".to_string(), MUTED),
+            _ if videos + shots + already == 0 => ("No videos or screenshots here yet".to_string(), MUTED),
+            _ => {
+                let mut parts: Vec<String> = [(videos, "video"), (shots, "screenshot")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| count(*n, w)).collect();
+                if already > 0 {
+                    parts.push(format!("{already} already in Luma, shown once"));
+                }
+                (parts.join(", "), MUTED)
+            }
+        };
+        let (open, remove) = (dir.clone(), dir.clone());
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(div().flex_none().child(super::icons::icon("folder", 16., rgb(MUTED))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(13.)).truncate().child(if hidden { format!("Folder {}", i + 1) } else { dir.clone() }))
+                        .child(div().text_size(px(12.)).text_color(rgb(color)).child(state)),
+                )
+                .when(!hidden, |d| d.child(button(SharedString::from(format!("folder-open-{i}")), "Open").on_click(cx.listener(move |_, _, _, _| { crate::win::shell_open(&open); }))))
+                .child(button(SharedString::from(format!("folder-rm-{i}")), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.storage.folders.retain(|d| d != &remove);
+                    this.save_settings(cx);
+                    this.folders_changed(cx);
+                    this.notify("Folder removed from Luma. Its files are still where they were", true, cx);
+                }))),
+        );
+    }
+    if hidden {
+        return list.child(note("Adding folders is off in streamer mode, so paths don't show"));
+    }
+    list.child(
+        div()
+            .flex()
+            .gap(px(6.))
+            .pt(px(6.))
+            .child(field(this.folder_input.clone()).flex_1())
+            .child(button("folder-add-typed", "Add").on_click(cx.listener(|this, _, _, cx| add_typed_folder(this, cx)))),
+    )
+}
+
+/// Adds folders to the Clips page, saying why when one can't be.
+fn add_folders(this: &mut AppView, dirs: Vec<String>, cx: &mut Context<AppView>) -> bool {
+    let mut added = 0;
+    for dir in dirs {
+        let clips_dir = std::path::PathBuf::from(this.settings.clips_dir());
+        if let Some(why) = crate::folders::refuse(&dir, &this.settings.storage.folders, &clips_dir) {
+            this.notify(why, false, cx);
+            continue;
+        }
+        // Folders inside the new one are part of it now.
+        this.settings.storage.folders.retain(|d| !crate::folders::inside(std::path::Path::new(d), std::path::Path::new(&dir)));
+        this.settings.storage.folders.push(dir);
+        added += 1;
+    }
+    if added > 0 {
+        this.save_settings(cx);
+        this.folders_changed(cx);
+    }
+    added > 0
+}
+
+pub fn add_typed_folder(this: &mut AppView, cx: &mut Context<AppView>) {
+    let typed = this.folder_input.read(cx).text().trim().trim_matches('"').trim().replace('/', "\\");
+    if typed.is_empty() {
+        return;
+    }
+    // "C:\Clips\" and "C:\Clips" are the same folder ("D:\" keeps its slash).
+    let dir = if typed.len() > 3 { typed.trim_end_matches('\\').to_string() } else { typed };
+    if add_folders(this, vec![dir], cx) {
+        this.folder_input.update(cx, |i, cx| i.clear(cx));
+    }
+}
+
+fn pick_folders(cx: &mut Context<AppView>) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: true, prompt: Some("Add folder".into()) });
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let _ = this.update(cx, |this, cx| add_folders(this, paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect(), cx));
+    })
+    .detach();
+}
+
 fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let c = this.settings.clips.clone();
     page("")
+        .child(folders(this, cx))
         .child(
             group("Layout")
                 .child(switch("show-top", "Show the big clip and recent clips", "Off: the page starts with the filters and the grid, with more room for clips", !c.hide_top, cx, |t| t.settings.clips.hide_top = !t.settings.clips.hide_top)),

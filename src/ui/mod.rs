@@ -187,6 +187,16 @@ pub struct AppView {
     pub copy_menu: Option<PathBuf>,
     /// A background check of the clips folder is running.
     folder_check_running: bool,
+    /// The added folders (Settings → Clips): when they were last looked
+    /// through, whether that's going on, and for each, whether it could be
+    /// read and how many files it has.
+    folders_at: Option<Instant>,
+    folders_running: bool,
+    pub folders_seen: std::collections::HashMap<String, (bool, usize)>,
+    pub folder_input: Entity<TextInput>,
+    /// Clips whose length is being read, or couldn't be.
+    info_running: bool,
+    info_tried: std::collections::HashSet<PathBuf>,
     /// When Medal's library was last read (its file's time).
     medal_db_seen: Option<std::time::SystemTime>,
 
@@ -342,6 +352,7 @@ impl AppView {
         theme::set_theme(&settings.app.theme, false);
         let mut library = Library::load();
         library.rescan(std::path::Path::new(settings.clips_dir()));
+        library.show_folders(&settings.storage.folders);
         library.save();
 
         // Open the speakers now, so the first Play has sound at once.
@@ -373,6 +384,11 @@ impl AppView {
         })
         .detach();
         let clips_dir_input = cx.new(|cx| TextInput::new(cx, "Clips folder", &settings.storage.clips_dir));
+        // `--settings Clips` opens a test build on that part of Settings.
+        let args: Vec<String> = std::env::args().collect();
+        let opened_at = args.iter().position(|a| a == "--settings").filter(|_| is_test_build()).and_then(|i| settings_page::section_called(args.get(i + 1)?));
+        let folder_input = cx.new(|cx| TextInput::new(cx, "Or paste a folder's path", ""));
+        cx.subscribe(&folder_input, |this: &mut AppView, _, _: &crate::text_input::Submitted, cx| settings_page::add_typed_folder(this, cx)).detach();
         let custom_game_input = cx.new(|cx| TextInput::new(cx, "game.exe", ""));
         let file_name_input = cx.new(|cx| TextInput::new(cx, "{game} {date} {time}", &settings.storage.file_name));
         let phrase_input = cx.new(|cx| TextInput::new(cx, "Luma clip that", &settings.voice.phrase));
@@ -389,7 +405,7 @@ impl AppView {
             overlay,
             tray: None,
             hwnd,
-            page: Page::Clips,
+            page: if opened_at.is_some() { Page::Settings } else { Page::Clips },
             game: None,
             game_since: 0,
             game_clips: 0,
@@ -445,6 +461,12 @@ impl AppView {
             select_mode: false,
             picked: Default::default(),
             folder_check_running: false,
+            folders_at: None,
+            folders_running: false,
+            folders_seen: Default::default(),
+            folder_input,
+            info_running: false,
+            info_tried: Default::default(),
             hover_preview: None,
             hero_preview: None,
             discord_copy: None,
@@ -462,7 +484,7 @@ impl AppView {
             file_name_input,
             phrase_input,
             sound_input,
-            settings_section: settings_page::Section::Recorder,
+            settings_section: opened_at.unwrap_or(settings_page::Section::Recorder),
             settings_menu: None,
             settings_search,
             voice: None,
@@ -800,6 +822,7 @@ impl AppView {
         self.in_tray = false;
         self.reopening = false;
         // Folder checks were slower in the tray: catch up now.
+        self.folders_at = None;
         self.refresh_clips(cx);
         if let Some(r) = self.editor_resume.take() {
             if let Some(clip) = self.library.clips.iter().find(|c| c.path == r.path).cloned() {
@@ -941,10 +964,12 @@ impl AppView {
     /// Picks up changes to the clips folder and to Medal's library without
     /// blocking the window; replaces the old Refresh button.
     fn refresh_clips(&mut self, cx: &mut Context<Self>) {
+        self.refresh_folders(cx);
+        self.read_clip_lengths(cx);
         if !self.folder_check_running {
             self.folder_check_running = true;
             let dir = PathBuf::from(self.settings.clips_dir());
-            let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
+            let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).filter(|c| c.source != crate::folders::SOURCE).map(|c| c.path.clone()).collect();
             spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
                 this.folder_check_running = false;
                 if changed.unwrap_or(false) {
@@ -964,6 +989,84 @@ impl AppView {
                 self.check_medal_deletes(cx);
             }
         }
+    }
+
+    /// Looks through the added folders in the background: every 30 seconds
+    /// (they can be big, or on slow drives), or at once after a change to them.
+    pub fn refresh_folders(&mut self, cx: &mut Context<Self>) {
+        let dirs = self.settings.storage.folders.clone();
+        let none = dirs.is_empty() && !self.library.clips.iter().any(|c| c.source == crate::folders::SOURCE);
+        if none || self.folders_running || self.folders_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.folders_running = true;
+        let clips_dir = PathBuf::from(self.settings.clips_dir());
+        let looked = dirs.clone();
+        spawn_job(cx, move || anyhow::Ok(crate::folders::scan(&looked, &clips_dir)), move |this, r, cx| {
+            this.folders_running = false;
+            // The list changed meanwhile: look again with the new one.
+            if this.settings.storage.folders != dirs {
+                this.folders_at = None;
+                return this.refresh_folders(cx);
+            }
+            this.folders_at = Some(Instant::now());
+            let Ok(scans) = r else { return };
+            this.folders_seen = scans.iter().map(|s| (s.dir.clone(), (s.online, s.clips.len()))).collect();
+            if this.library.sync_folders(&dirs, scans) {
+                this.library.save();
+                this.read_clip_lengths(cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// The added folders changed (Settings → Clips): show it now.
+    pub fn folders_changed(&mut self, cx: &mut Context<Self>) {
+        self.library.show_folders(&self.settings.storage.folders);
+        self.folders_at = None;
+        self.refresh_folders(cx);
+        cx.notify();
+    }
+
+    /// Reads the length and size of videos Luma found rather than recorded,
+    /// a few at a time in the background, newest first.
+    fn read_clip_lengths(&mut self, cx: &mut Context<Self>) {
+        if self.info_running {
+            return;
+        }
+        let next: Vec<PathBuf> = self
+            .library
+            .clips
+            .iter()
+            .filter(|c| !c.screenshot && c.duration <= 0.0 && c.source != "medal" && !self.info_tried.contains(&c.path))
+            .take(12)
+            .map(|c| c.path.clone())
+            .collect();
+        if next.is_empty() {
+            return;
+        }
+        self.info_running = true;
+        self.info_tried.extend(next.iter().cloned());
+        spawn_job(
+            cx,
+            move || {
+                crate::capture::mf::init_thread();
+                anyhow::Ok(next.into_iter().filter(|p| !online_only(p)).filter_map(|p| crate::media::info(&p).ok().map(|i| (p, i))).collect::<Vec<_>>())
+            },
+            |this, r, cx| {
+                this.info_running = false;
+                for (p, info) in r.unwrap_or_default() {
+                    if let Some(c) = this.library.get_mut(&p) {
+                        (c.duration, c.width, c.height) = (info.duration, info.width, info.height);
+                    }
+                }
+                this.read_clip_lengths(cx);
+                if !this.info_running {
+                    this.library.save();
+                }
+                cx.notify();
+            },
+        );
     }
 
     /// Shows the Medal app's clips (read from its library on this PC).
@@ -1010,7 +1113,7 @@ impl AppView {
         // Clips already added to this Medal library aren't added again: one
         // that left it was deleted in Medal (see `check_medal_deletes`).
         let db = crate::medal_local::db_name();
-        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.source != "medal" && (db.is_none() || c.in_medal != db)).cloned().collect();
+        let clips: Vec<Clip> = self.library.clips.iter().filter(|c| c.own() && (db.is_none() || c.in_medal != db)).cloned().collect();
         spawn_job(
             cx,
             move || {
@@ -1050,7 +1153,7 @@ impl AppView {
             return;
         }
         let Some(db) = crate::medal_local::db_name() else { return };
-        let mine: Vec<PathBuf> = self.library.clips.iter().filter(|c| c.source != "medal" && c.in_medal.as_deref() == Some(db.as_str()) && c.path.exists()).map(|c| c.path.clone()).collect();
+        let mine: Vec<PathBuf> = self.library.clips.iter().filter(|c| c.own() && c.in_medal.as_deref() == Some(db.as_str()) && c.path.exists()).map(|c| c.path.clone()).collect();
         if mine.is_empty() {
             return;
         }
@@ -1144,7 +1247,7 @@ impl AppView {
             return;
         }
         let dir = PathBuf::from(self.settings.clips_dir());
-        let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).map(|c| c.path.clone()).collect();
+        let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).filter(|c| c.source != crate::folders::SOURCE).map(|c| c.path.clone()).collect();
         spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
             if changed.unwrap_or(false) {
                 let dir = PathBuf::from(this.settings.clips_dir());
@@ -2870,6 +2973,24 @@ fn local_kit_badge(px: u32) -> Option<Arc<gpui::RenderImage>> {
 
 /// Running a test build: straight from the project's build folder
 /// (target/release or target/debug), not an installed or downloaded copy.
+/// A OneDrive-style file that isn't on this PC: reading it would download it.
+fn online_only(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::fs::metadata(p).map(|m| m.file_attributes() & RECALL_ON_DATA_ACCESS != 0).unwrap_or(true)
+}
+
+/// "2 Mar 2025"-style dates and local days, for self-tests.
+pub fn date(unix: i64) -> String {
+    let (y, m, d) = theme::local_date(unix);
+    format!("{y}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+pub fn local_day(unix: i64) -> (i32, u32, u32) {
+    theme::local_date(unix)
+}
+
 fn is_test_build() -> bool {
     crate::updater::is_test_build()
 }
