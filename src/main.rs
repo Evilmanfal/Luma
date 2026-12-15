@@ -401,6 +401,12 @@ fn main() {
         for g in launchers::installed().iter() {
             println!("{}	{}", g.name, g.dir);
         }
+        let t = std::time::Instant::now();
+        let list = launchers::scan_this_pc();
+        println!("--- Settings > Games lists ({} ms):", t.elapsed().as_millis());
+        for n in list.iter() {
+            println!("{n}");
+        }
         return;
     }
     // `luma --audio-levels <clip>`: each audio track's name (as stored) and how

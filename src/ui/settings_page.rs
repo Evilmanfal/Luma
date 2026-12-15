@@ -2323,9 +2323,14 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 
 /// Adds (or renames) a game you picked, recorded and auto-clipped by default.
 fn add_custom_game(this: &mut AppView, exe: String, name: String, cx: &mut Context<AppView>) {
+    let mut name = name;
     if let Some(g) = crate::games::GAMES.iter().find(|g| g.exes.contains(&exe.as_str())) {
-        this.notify(format!("Luma already knows {}", g.name), true, cx);
-        return;
+        // A game Luma knows but didn't find on this PC: listed from now on.
+        if crate::launchers::on_this_pc().0.is_some_and(|l| l.iter().any(|n| n == g.name)) {
+            this.notify(format!("{} is already in the list", g.name), true, cx);
+            return;
+        }
+        name = g.name.to_string();
     }
     this.settings.custom_games.retain(|(e, _)| e != &exe);
     this.settings.custom_games.push((exe, name.clone()));
@@ -2416,16 +2421,35 @@ fn pick_game_exe(cx: &mut Context<AppView>) {
     .detach();
 }
 
+/// The games found on this PC (`None` until the first look is done). Looks
+/// again in the background when that's a minute old.
+fn games_on_this_pc(cx: &mut Context<AppView>) -> Option<std::sync::Arc<Vec<String>>> {
+    thread_local!(static LOOKING: Cell<bool> = const { Cell::new(false) });
+    let (found, old) = crate::launchers::on_this_pc();
+    if old && !LOOKING.replace(true) {
+        super::spawn_job(cx, || Ok(crate::launchers::scan_this_pc()), |_, _, _| LOOKING.set(false));
+    }
+    found
+}
+
 fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
+    // Only games on this PC: the installed ones found, the one running now
+    // (it may be somewhere the scan doesn't look), and those added by hand.
+    let found = games_on_this_pc(cx);
+    let looking = found.is_none();
+    let mut names: Vec<String> = found.map(|l| l.to_vec()).unwrap_or_default();
+    names.extend(this.game.iter().map(|g| g.name.clone()));
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
-    names.sort();
-    names.dedup();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let unknown = this.settings.recording.record_unknown_games;
     let others = group("").child(switch("rec-unknown", "Record games Luma doesn't know", "Also record any full-screen program that isn't a browser, video player or the like", unknown, cx, |t| {
         t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
     }));
     let mut list = group("Your games");
+    if names.is_empty() {
+        list = list.child(note(if looking { "Looking for games on this PC…" } else { "No games found on this PC yet. Install one, or add it above." }));
+    }
     for name in names {
         let gs = this.settings.game(&name);
         let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
