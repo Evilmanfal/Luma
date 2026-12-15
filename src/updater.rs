@@ -71,7 +71,18 @@ fn http(timeout: Option<Duration>) -> Result<reqwest::blocking::Client> {
 }
 
 /// The newest release that's newer than this build, if any.
+/// A build run from the source tree (`target\\...`): it never looks for,
+/// shows or installs updates, which would put a public release over the
+/// build being tested.
+pub fn is_test_build() -> bool {
+    static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TEST.get_or_init(|| std::env::current_exe().map(|p| p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target"))).unwrap_or(false))
+}
+
 pub fn check() -> Result<Option<Available>> {
+    if is_test_build() {
+        return Ok(None);
+    }
     let v: Value = http(Some(Duration::from_secs(20)))?
         .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))
         .header("accept", "application/vnd.github+json")
@@ -142,6 +153,9 @@ fn verify_with<'a>(keys: &[(&'a str, [u8; 32])], data: &[u8], sig: &[u8]) -> Res
 
 /// A downloaded, checked update newer than this build, if one is waiting.
 pub fn staged() -> Option<((u32, u32, u32), PathBuf)> {
+    if is_test_build() {
+        return None;
+    }
     let mut best: Option<((u32, u32, u32), PathBuf)> = None;
     for e in std::fs::read_dir(update_root()).ok()?.flatten() {
         let dir = e.path();
@@ -156,6 +170,9 @@ pub fn staged() -> Option<((u32, u32, u32), PathBuf)> {
 /// Puts the update's files in place of the running ones and starts the new
 /// Luma with `args`. The caller then quits.
 pub fn apply(dir: &Path, args: &[String]) -> Result<()> {
+    if is_test_build() {
+        bail!("test builds don't install updates");
+    }
     let exe = std::env::current_exe()?;
     let home = exe.parent().ok_or_else(|| anyhow!("no exe folder"))?.to_path_buf();
     if !FILES.iter().all(|f| dir.join(f).exists()) {

@@ -26,6 +26,350 @@ thread_local! {
     static ANIMATE: Cell<bool> = const { Cell::new(true) };
 }
 
+// --- Search (the box above the section list) ---
+//
+// Every setting is found by building each section's page without drawing it,
+// with `setting_row`, `line`, `group` and `subhead` noting their labels as
+// they go: the list is always the settings as they are, never a copy that
+// falls behind. Picking a result opens its section, scrolls to it and
+// flashes it.
+
+/// A setting (or a heading) search can find.
+#[derive(Clone)]
+pub struct Found {
+    section: Section,
+    label: String,
+    hint: String,
+    /// The heading it's under ("" at the top of the page).
+    group: String,
+    /// A heading itself, not a setting.
+    heading: bool,
+}
+
+thread_local! {
+    /// While the pages are built for the list: the section, the heading
+    /// being filled, and what's been found.
+    static HARVEST: RefCell<Option<(Section, String, Vec<Found>)>> = const { RefCell::new(None) };
+    /// Every setting, built when a search starts (dropped when the box empties).
+    static INDEX: RefCell<Option<Vec<Found>>> = const { RefCell::new(None) };
+    /// The setting just picked from the results: (label, when), to scroll to
+    /// and flash it; and whether it's been scrolled to.
+    static FIND: RefCell<Option<(String, Instant, bool)>> = const { RefCell::new(None) };
+    /// Where the picked setting was drawn (window y), once it has been.
+    static FIND_AT: Cell<Option<f32>> = const { Cell::new(None) };
+    /// The settings body's scroll position, to bring the picked one into view.
+    static BODY_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+}
+
+thread_local! {
+    /// While searching, the page shows the top result: (the section that was
+    /// open before the search, the result shown now as (section, label)).
+    /// Emptying the box without picking goes back to that section.
+    static PREVIEW: RefCell<Option<(Section, Option<(Section, String)>)>> = const { RefCell::new(None) };
+}
+
+/// The setting shown as the top result while typing, if any.
+fn previewed() -> Option<String> {
+    PREVIEW.with(|p| p.borrow().as_ref().and_then(|(_, shown)| shown.as_ref().map(|(_, l)| l.clone())))
+}
+
+/// How long a picked setting stays lit.
+const FIND_FLASH: Duration = Duration::from_millis(1800);
+
+fn note_found(label: &str, hint: &str, heading: bool) {
+    HARVEST.with(|h| {
+        if let Some((section, group, found)) = h.borrow_mut().as_mut() {
+            let label = label.trim();
+            if label.is_empty() || found.iter().any(|f| f.label == label) {
+                return;
+            }
+            if heading {
+                *group = label.to_string();
+            }
+            found.push(Found { section: *section, label: label.to_string(), hint: hint.to_string(), group: if heading { String::new() } else { group.clone() }, heading });
+        }
+    })
+}
+
+/// A row or heading labelled `label`: lit up, with its place noted, when
+/// it's the one just picked from the search.
+fn find_mark(el: Div, label: &str) -> Div {
+    let place = || canvas(|b, _, _| FIND_AT.set(Some(f32::from(b.origin.y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.));
+    // The top result while typing: lit for as long as it's the top one.
+    if previewed().as_deref() == Some(label) {
+        let glow = div().absolute().top(px(2.)).bottom(px(2.)).left(px(-12.)).right(px(-12.)).rounded(px(10.)).bg(rgb(ACCENT));
+        let glow: AnyElement = if ANIMATE.get() {
+            glow.with_animation(SharedString::from(format!("preview-{label}")), anim(200), |d, t| d.opacity(0.16 * ease_out(t))).into_any_element()
+        } else {
+            glow.opacity(0.16).into_any_element()
+        };
+        return el.relative().child(glow).child(place());
+    }
+    let picked = FIND.with(|f| f.borrow().as_ref().filter(|(l, at, _)| l == label && at.elapsed() < FIND_FLASH).map(|(_, at, _)| *at));
+    let Some(at) = picked else { return el };
+    let glow = div().absolute().top(px(2.)).bottom(px(2.)).left(px(-12.)).right(px(-12.)).rounded(px(10.)).bg(rgb(ACCENT));
+    let glow = glow.with_animation(SharedString::from(format!("find-{label}-{:?}", at)), Animation::new(FIND_FLASH), |d, t| d.opacity(0.22 * (1. - t * t)));
+    el.relative()
+        .child(glow)
+        .child(canvas(|b, _, _| FIND_AT.set(Some(f32::from(b.origin.y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)))
+}
+
+/// The page of a section, as `render` draws it (and as search builds it).
+fn section_body(this: &mut AppView, sec: Section, wide: bool, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
+    let parts = |first: AnyElement, rest: Vec<(&str, AnyElement)>| {
+        let mut d = div().max_w(px(760.)).child(first);
+        for (name, el) in rest {
+            d = d.child(subhead(name)).child(el);
+        }
+        d.into_any_element()
+    };
+    match sec {
+        Section::Recorder => recorder(this, wide, cx),
+        Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
+        Section::Audio => parts(audio(this, cx), vec![]),
+        Section::AutoClip => {
+            let a = auto_clipping(this, cx);
+            let v = voice(this, cx);
+            note_found("Voice clipping", "", true);
+            parts(a, vec![("Voice clipping", v)])
+        }
+        Section::Games => parts(game_settings(this, cx), vec![]),
+        Section::Storage => parts(storage(this, cx), vec![]),
+        Section::ClipsPage => parts(clips_page(this, cx), vec![]),
+        Section::Alerts => {
+            let o = overlay(this, cx);
+            note_found("Sound alerts", "", true);
+            parts(o, vec![("Sound alerts", sound_alerts(this, cx))])
+        }
+        Section::Medal => {
+            let a = account(this, cx);
+            note_found("Sharing", "", true);
+            let u = uploads(this, cx);
+            note_found("Medal app on this PC", "", true);
+            let m = page("").child(medal_app_group(this, cx)).into_any_element();
+            note_found("Notifications", "", true);
+            parts(a, vec![("Sharing", u), ("Medal app on this PC", m), ("Notifications", notifications(this, cx))])
+        }
+        Section::App => {
+            let w = windows_settings(this, window, cx);
+            note_found("Troubleshooting", "", true);
+            parts(w, vec![("Troubleshooting", advanced(this, cx))])
+        }
+    }
+}
+
+/// Builds the list of every setting (once per search).
+fn build_index(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    if INDEX.with(|i| i.borrow().is_some()) {
+        return;
+    }
+    let mut all = Vec::new();
+    for (sec, name, _) in SECTIONS {
+        HARVEST.with(|h| *h.borrow_mut() = Some((*sec, String::new(), Vec::new())));
+        // The section itself is a result too ("Audio" opens Audio).
+        note_found(name, "", true);
+        let _ = section_body(this, *sec, true, window, cx);
+        if let Some((_, _, found)) = HARVEST.with(|h| h.borrow_mut().take()) {
+            all.extend(found);
+        }
+    }
+    INDEX.with(|i| *i.borrow_mut() = Some(all));
+}
+
+/// The section called `name` ("Clips").
+pub fn section_called(name: &str) -> Option<Section> {
+    SECTIONS.iter().find(|(_, l, _)| l.eq_ignore_ascii_case(name)).map(|(s, _, _)| *s)
+}
+
+fn section_name(sec: Section) -> &'static str {
+    SECTIONS.iter().find(|(s, _, _)| *s == sec).map(|(_, l, _)| *l).unwrap_or("")
+}
+
+/// How well `f` matches `q` (lowercase), or `None` when a word of it is
+/// nowhere in its label, note, heading or section.
+fn match_score(f: &Found, q: &str) -> Option<i32> {
+    let label = f.label.to_lowercase();
+    let hint = f.hint.to_lowercase();
+    let place = format!("{} {}", f.group, section_name(f.section)).to_lowercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() || !words.iter().all(|w| label.contains(w) || hint.contains(w) || place.contains(w)) {
+        return None;
+    }
+    let starts_word = |text: &str, w: &str| text.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w));
+    let mut score = if label == q {
+        1000
+    } else if label.starts_with(q) {
+        700
+    } else if starts_word(&label, q) {
+        500
+    } else if label.contains(q) {
+        350
+    } else {
+        0
+    };
+    for w in &words {
+        score += if starts_word(&label, w) {
+            60
+        } else if label.contains(w) {
+            40
+        } else if starts_word(&hint, w) {
+            15
+        } else if hint.contains(w) {
+            10
+        } else {
+            3
+        };
+    }
+    // Shorter labels are closer matches; headings rank just under their settings.
+    score -= (label.len() as i32) / 8;
+    if f.heading {
+        score -= 5;
+    }
+    Some(score)
+}
+
+/// The best matches for `query`, best first.
+fn search_results(query: &str) -> Vec<Found> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(i32, Found)> = INDEX.with(|i| i.borrow().iter().flatten().filter_map(|f| match_score(f, &q).map(|s| (s, f.clone()))).collect());
+    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.into_iter().take(8).map(|(_, f)| f).collect()
+}
+
+/// Opens the section of `f`, scrolls to it and flashes it.
+fn open_found(this: &mut AppView, f: &Found, window: &mut Window, cx: &mut Context<AppView>) {
+    this.settings_section = f.section;
+    this.settings_menu = None;
+    if f.section == Section::Medal {
+        this.medal.load_connections(cx);
+    }
+    // A section's own name just opens it, at the top.
+    let whole_section = f.heading && f.label == section_name(f.section);
+    FIND.with(|x| *x.borrow_mut() = (!whole_section).then(|| (f.label.clone(), Instant::now(), false)));
+    FIND_AT.set(None);
+    // Picked: the page stays here when the box empties.
+    PREVIEW.with(|p| *p.borrow_mut() = None);
+    this.settings_search.update(cx, |i, cx| i.clear(cx));
+    window.focus(&this.focus);
+    cx.notify();
+}
+
+thread_local! {
+    /// Enter was pressed in the search box: open the top result on the next draw.
+    static OPEN_TOP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enter in the settings search box: the top result.
+pub fn search_submitted() {
+    OPEN_TOP.set(true);
+}
+
+/// The search box, and while it has text the results in place of the
+/// section list (the best one first, marked).
+fn search_nav(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> (AnyElement, Option<AnyElement>) {
+    let query = this.settings_search.read(cx).text().to_string();
+    let boxed = div()
+        .px(px(4.))
+        .pb(px(14.))
+        .child(
+            // Like `field`, with the magnifier in front.
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(div().flex_none().child(super::icons::icon("search", 15., rgb(MUTED))))
+                .child(div().flex_1().min_w(px(0.)).child(this.settings_search.clone())),
+        )
+        .into_any_element();
+    if query.trim().is_empty() {
+        INDEX.with(|i| *i.borrow_mut() = None);
+        // Emptied without picking a result: back to where the search began.
+        if let Some((before, _)) = PREVIEW.with(|p| p.borrow_mut().take()) {
+            this.settings_section = before;
+            FIND.with(|f| *f.borrow_mut() = None);
+            BODY_SCROLL.with(|h| h.set_offset(gpui::Point::default()));
+        }
+        return (boxed, None);
+    }
+    build_index(this, window, cx);
+    let results = search_results(&query);
+    if OPEN_TOP.replace(false) {
+        if let Some(f) = results.first().cloned() {
+            open_found(this, &f, window, cx);
+            return (boxed, None);
+        }
+    }
+    // The page follows the top result as you type (nothing matching: it stays put).
+    let before = PREVIEW.with(|p| p.borrow().as_ref().map(|x| x.0)).unwrap_or(this.settings_section);
+    let shown = PREVIEW.with(|p| p.borrow().as_ref().and_then(|x| x.1.clone()));
+    if let Some(top) = results.first() {
+        let now = Some((top.section, top.label.clone()));
+        if now != shown {
+            this.settings_section = top.section;
+            this.settings_menu = None;
+            if top.section == Section::Medal && shown.as_ref().map(|s| s.0) != Some(Section::Medal) {
+                this.medal.load_connections(cx);
+            }
+            let whole_section = top.heading && top.label == section_name(top.section);
+            // Scrolled to on the next frames (once drawn); a section's own name shows its top.
+            FIND.with(|f| *f.borrow_mut() = (!whole_section).then(|| (top.label.clone(), Instant::now(), false)));
+            FIND_AT.set(None);
+            if whole_section {
+                BODY_SCROLL.with(|h| h.set_offset(gpui::Point::default()));
+            }
+            PREVIEW.with(|p| *p.borrow_mut() = Some((before, now)));
+        }
+    } else if shown.is_none() {
+        PREVIEW.with(|p| *p.borrow_mut() = Some((before, None)));
+    }
+    let mut list = div().flex().flex_col().gap(px(2.));
+    if results.is_empty() {
+        list = list.child(div().px(px(12.)).py(px(8.)).child(muted("No settings match".to_string())));
+    }
+    for (i, f) in results.into_iter().enumerate() {
+        let top = i == 0;
+        let place = if f.heading && f.label == section_name(f.section) {
+            "Section".to_string()
+        } else if f.group.is_empty() || f.group == section_name(f.section) {
+            section_name(f.section).to_string()
+        } else {
+            format!("{} · {}", section_name(f.section), f.group)
+        };
+        let row = div()
+            .id(SharedString::from(format!("find-{i}")))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .when(top, |d| d.bg(rgb(PANEL_2)))
+            .hover(|s| s.bg(rgb(SURFACE)))
+            .active(|s| s.bg(rgb(BORDER)))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(f.label.clone()))
+            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(place))
+            .on_click(cx.listener(move |this, _, window, cx| open_found(this, &f, window, cx)));
+        if top {
+            list = list.child(div().px(px(12.)).pb(px(4.)).child(caps("TOP RESULT".to_string())));
+            list = list.child(row);
+            list = list.child(div().h(px(10.)));
+        } else {
+            list = list.child(row);
+        }
+    }
+    (boxed, Some(list.into_any_element()))
+}
+
 fn pulse(key: &str) {
     if !ANIMATE.get() {
         return;
@@ -154,7 +498,7 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::AutoClip, "Auto-clip", "Clipping"),
     (Section::Games, "Games", ""),
     (Section::Storage, "Storage", "Library"),
-    (Section::ClipsPage, "Clips page", ""),
+    (Section::ClipsPage, "Clips", ""),
     (Section::Alerts, "Alerts and overlay", "General"),
     (Section::Medal, "Medal", ""),
     (Section::App, "App", ""),
@@ -178,18 +522,21 @@ fn page(hint: &str) -> Div {
 
 /// A heading between the parts of a page that holds more than one.
 fn subhead(text: &str) -> Div {
-    div().pt(px(20.)).pb(px(10.)).child(section(text.to_string()))
+    find_mark(div().pt(px(20.)).pb(px(10.)).child(section(text.to_string())), text)
 }
 
 fn group(name: &str) -> Div {
-    div().flex().flex_col().mb(px(28.)).when(!name.is_empty(), |d| d.child(div().pb(px(12.)).child(section(name.to_string()))))
+    note_found(name, "", true);
+    div().flex().flex_col().mb(px(28.)).when(!name.is_empty(), |d| d.child(find_mark(div().pb(px(12.)).child(section(name.to_string())), name)))
 }
 
 /// A settings line like the Recording tab's: label (and a short note under
 /// it) on the left, the control on the right, a rule above. Shadows the
 /// theme's card-style row.
 fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
-    div()
+    let label: SharedString = label.into();
+    note_found(&label, hint, false);
+    let row = div()
         .flex()
         .flex_wrap()
         .items_center()
@@ -204,9 +551,10 @@ fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).child(label.into()))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).child(label.clone()))
                 .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(hint.to_string()))),
-        )
+        );
+    find_mark(row, &label)
 }
 
 /// A note inside a group, on its own line like the others.
@@ -453,11 +801,15 @@ const SIDE_MIN_WINDOW_W: f32 = 1200.;
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     ANIMATE.set(this.settings.app.animate());
+    // (Searching builds every page once; what that leaves behind is cleared here.)
+    let (search_box, results) = search_nav(this, window, cx);
     SLID.with(|s| s.borrow_mut().clear());
     let current = this.settings_section;
     // The section list stays put; it only scrolls by itself in a window too short for it.
-    let mut nav = div().id("settings-nav").w(px(220.)).flex_none().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).py(px(24.)).pr(px(14.)).border_r_1().border_color(rgb(LINE));
-    for (sec, label, group_label) in SECTIONS {
+    let mut nav = div().id("settings-nav").w(px(220.)).flex_none().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).py(px(24.)).pr(px(14.)).border_r_1().border_color(rgb(LINE)).child(search_box);
+    let searching = results.is_some();
+    nav = nav.children(results);
+    for (sec, label, group_label) in SECTIONS.iter().filter(|_| !searching) {
         let sec = *sec;
         let active = current == sec;
         if !group_label.is_empty() {
@@ -493,42 +845,30 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             item.into_any_element()
         });
     }
-    let title_text = SECTIONS.iter().find(|(s, _, _)| *s == current).map(|(_, l, _)| *l).unwrap_or("");
-    let parts = |first: AnyElement, rest: Vec<(&str, AnyElement)>| {
-        let mut d = div().max_w(px(760.)).child(first);
-        for (name, el) in rest {
-            d = d.child(subhead(name)).child(el);
-        }
-        d.into_any_element()
-    };
+    let title_text = section_name(current);
     let wide = f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W;
     let side = if wide { side_for(this, current) } else { None };
-    let body: AnyElement = match current {
-        Section::Recorder => recorder(this, wide, cx),
-        Section::Hotkeys => parts(hotkeys(this, cx), vec![]),
-        Section::Audio => parts(audio(this, cx), vec![]),
-        Section::AutoClip => {
-            let a = auto_clipping(this, cx);
-            parts(a, vec![("Voice clipping", voice(this, cx))])
+    let body = section_body(this, current, wide, window, cx);
+    // A setting picked from the search: once it's been drawn, scroll it to a
+    // little below the top of the page (and keep drawing while it's lit).
+    let finding = FIND.with(|f| f.borrow().as_ref().map(|(_, at, done)| (at.elapsed() < FIND_FLASH, *done)));
+    if let Some((lit, done)) = finding {
+        if !done {
+            if let Some(y) = FIND_AT.get() {
+                let handle = BODY_SCROLL.with(|h| h.clone());
+                let top = f32::from(handle.bounds().origin.y);
+                let mut off = handle.offset();
+                off.y = (off.y - px(y - top - 90.)).min(px(0.));
+                handle.set_offset(off);
+                FIND.with(|f| if let Some(x) = f.borrow_mut().as_mut() { x.2 = true });
+            }
         }
-        Section::Games => parts(game_settings(this, cx), vec![]),
-        Section::Storage => parts(storage(this, cx), vec![]),
-        Section::ClipsPage => parts(clips_page(this, cx), vec![]),
-        Section::Alerts => {
-            let o = overlay(this, cx);
-            parts(o, vec![("Sound alerts", sound_alerts(this, cx))])
+        if lit {
+            window.request_animation_frame();
+        } else {
+            FIND.with(|f| *f.borrow_mut() = None);
         }
-        Section::Medal => {
-            let a = account(this, cx);
-            let u = uploads(this, cx);
-            let m = page("").child(medal_app_group(this, cx)).into_any_element();
-            parts(a, vec![("Sharing", u), ("Medal app on this PC", m), ("Notifications", notifications(this, cx))])
-        }
-        Section::App => {
-            let w = windows_settings(this, window, cx);
-            parts(w, vec![("Troubleshooting", advanced(this, cx))])
-        }
-    };
+    }
     div()
         .flex_1()
         .min_h(px(0.))
@@ -539,6 +879,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             // An id per section, so each one opens at its top.
             div()
                 .id(SharedString::from(format!("settings-body-{current:?}")))
+                .track_scroll(&BODY_SCROLL.with(|h| h.clone()))
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -617,13 +958,10 @@ fn side_for(this: &AppView, sec: Section) -> Option<Div> {
             )
         }
         Section::Games => {
-            let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
-            names.extend(s.custom_games.iter().map(|(_, n)| n.clone()));
-            names.sort();
-            names.dedup();
+            let names = games_listed(this);
             let rec = names.iter().filter(|n| s.game(n).record).count();
             let ac = names.iter().filter(|n| s.game(n).autoclip).count();
-            side_card("Your games", names.len().to_string(), "games Luma knows", vec![
+            side_card("Your games", names.len().to_string(), if names.len() == 1 { "game on this PC" } else { "games on this PC" }, vec![
                 ("Recorded".into(), rec.to_string()),
                 ("Auto-clipped".into(), ac.to_string()),
                 ("Added by you".into(), s.custom_games.len().to_string()),
@@ -815,7 +1153,8 @@ fn knob_for(key: &str, on: bool) -> Div {
 
 /// A settings line: label on the left, control on the right, a rule above.
 fn line(label: &str, control: impl IntoElement) -> Div {
-    div()
+    note_found(label, "", false);
+    let row = div()
         .flex()
         .flex_wrap()
         .items_center()
@@ -824,7 +1163,8 @@ fn line(label: &str, control: impl IntoElement) -> Div {
         .border_t_1()
         .border_color(rgb(LINE))
         .child(div().flex_1().min_w(px(200.)).text_size(px(14.)).font_weight(FontWeight::BOLD).child(label.to_string()))
-        .child(control)
+        .child(control);
+    find_mark(row, label)
 }
 
 /// A line with an on/off switch; clicking anywhere on it flips the setting.
@@ -1985,9 +2325,14 @@ fn auto_clipping(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 
 /// Adds (or renames) a game you picked, recorded and auto-clipped by default.
 fn add_custom_game(this: &mut AppView, exe: String, name: String, cx: &mut Context<AppView>) {
+    let mut name = name;
     if let Some(g) = crate::games::GAMES.iter().find(|g| g.exes.contains(&exe.as_str())) {
-        this.notify(format!("Luma already knows {}", g.name), true, cx);
-        return;
+        // A game Luma knows but didn't find on this PC: listed from now on.
+        if crate::launchers::on_this_pc().0.is_some_and(|l| l.iter().any(|n| n == g.name)) {
+            this.notify(format!("{} is already in the list", g.name), true, cx);
+            return;
+        }
+        name = g.name.to_string();
     }
     this.settings.custom_games.retain(|(e, _)| e != &exe);
     this.settings.custom_games.push((exe, name.clone()));
@@ -2078,16 +2423,40 @@ fn pick_game_exe(cx: &mut Context<AppView>) {
     .detach();
 }
 
-fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let mut names: Vec<String> = crate::games::GAMES.iter().map(|g| g.name.to_string()).collect();
+/// The games found on this PC (`None` until the first look is done). Looks
+/// again in the background when that's a minute old.
+fn games_on_this_pc(cx: &mut Context<AppView>) -> Option<std::sync::Arc<Vec<String>>> {
+    thread_local!(static LOOKING: Cell<bool> = const { Cell::new(false) });
+    let (found, old) = crate::launchers::on_this_pc();
+    if old && !LOOKING.replace(true) {
+        super::spawn_job(cx, || Ok(crate::launchers::scan_this_pc()), |_, _, _| LOOKING.set(false));
+    }
+    found
+}
+
+/// The games the Games section lists, only ones on this PC: the installed
+/// ones found, the one running now (it may be somewhere the scan doesn't
+/// look), and those added by hand.
+fn games_listed(this: &AppView) -> Vec<String> {
+    let mut names: Vec<String> = crate::launchers::on_this_pc().0.map(|l| l.to_vec()).unwrap_or_default();
+    names.extend(this.game.iter().map(|g| g.name.clone()));
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
-    names.sort();
-    names.dedup();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+fn game_settings(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let looking = games_on_this_pc(cx).is_none();
+    let names = games_listed(this);
     let unknown = this.settings.recording.record_unknown_games;
     let others = group("").child(switch("rec-unknown", "Record games Luma doesn't know", "Also record any full-screen program that isn't a browser, video player or the like", unknown, cx, |t| {
         t.settings.recording.record_unknown_games = !t.settings.recording.record_unknown_games
     }));
     let mut list = group("Your games");
+    if names.is_empty() {
+        list = list.child(note(if looking { "Looking for games on this PC…" } else { "No games found on this PC yet. Install one, or add it above." }));
+    }
     for name in names {
         let gs = this.settings.game(&name);
         let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
@@ -2406,9 +2775,102 @@ fn notifications(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
+/// The added folders: each with what's in it, and adding and removing them.
+fn folders(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
+    // Streamer mode hides paths (they can show your Windows user name).
+    let hidden = this.settings.app.streamer_mode;
+    let mut list = group("Folders");
+    list = list.child(
+        setting_row("Show clips from other folders", "Videos and screenshots in these folders, and the folders inside them, show on the Clips page. Files stay where they are: Luma never moves them or deletes them to free up space")
+            .when(!hidden, |d| d.child(primary("folder-add", "Add folder…").on_click(cx.listener(|_, _, _, cx| pick_folders(cx))))),
+    );
+    for (i, dir) in this.settings.storage.folders.clone().into_iter().enumerate() {
+        let root = std::path::Path::new(&dir);
+        let (mut videos, mut shots) = (0, 0);
+        for c in this.library.clips.iter().filter(|c| c.source == crate::folders::SOURCE && crate::folders::inside(&c.path, root)) {
+            if c.screenshot { shots += 1 } else { videos += 1 }
+        }
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        // Files that aren't shown from here: Luma has them from elsewhere.
+        let seen = this.folders_seen.get(&dir).copied();
+        let already = seen.map(|(_, files)| files.saturating_sub(videos + shots)).unwrap_or(0);
+        let (state, color) = match seen {
+            Some((false, _)) => ("Can't be read right now. Its clips come back when the folder does".to_string(), RED),
+            None if videos + shots == 0 => ("Looking…".to_string(), MUTED),
+            _ if videos + shots + already == 0 => ("No videos or screenshots here yet".to_string(), MUTED),
+            _ => {
+                let mut parts: Vec<String> = [(videos, "video"), (shots, "screenshot")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| count(*n, w)).collect();
+                if already > 0 {
+                    parts.push(format!("{already} already in Luma, shown once"));
+                }
+                (parts.join(", "), MUTED)
+            }
+        };
+        let (open, remove) = (dir.clone(), dir.clone());
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(div().flex_none().child(super::icons::icon("folder", 16., rgb(MUTED))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(13.)).truncate().child(if hidden { format!("Folder {}", i + 1) } else { dir.clone() }))
+                        .child(div().text_size(px(12.)).text_color(rgb(color)).child(state)),
+                )
+                .when(!hidden, |d| d.child(button(SharedString::from(format!("folder-open-{i}")), "Open").on_click(cx.listener(move |_, _, _, _| { crate::win::shell_open(&open); }))))
+                .child(button(SharedString::from(format!("folder-rm-{i}")), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.storage.folders.retain(|d| d != &remove);
+                    this.save_settings(cx);
+                    this.folders_changed(cx);
+                    this.notify("Folder removed from Luma. Its files are still where they were", true, cx);
+                }))),
+        );
+    }
+    if hidden {
+        return list.child(note("Adding folders is off in streamer mode, so paths don't show"));
+    }
+    list
+}
+
+/// Adds folders to the Clips page, saying why when one can't be.
+fn add_folders(this: &mut AppView, dirs: Vec<String>, cx: &mut Context<AppView>) {
+    let mut added = 0;
+    for dir in dirs {
+        let clips_dir = std::path::PathBuf::from(this.settings.clips_dir());
+        if let Some(why) = crate::folders::refuse(&dir, &this.settings.storage.folders, &clips_dir) {
+            this.notify(why, false, cx);
+            continue;
+        }
+        // Folders inside the new one are part of it now.
+        this.settings.storage.folders.retain(|d| !crate::folders::inside(std::path::Path::new(d), std::path::Path::new(&dir)));
+        this.settings.storage.folders.push(dir);
+        added += 1;
+    }
+    if added > 0 {
+        this.save_settings(cx);
+        this.folders_changed(cx);
+    }
+}
+
+fn pick_folders(cx: &mut Context<AppView>) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: true, prompt: Some("Add folder".into()) });
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let _ = this.update(cx, |this, cx| add_folders(this, paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect(), cx));
+    })
+    .detach();
+}
+
 fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let c = this.settings.clips.clone();
     page("")
+        .child(folders(this, cx))
         .child(
             group("Layout")
                 .child(switch("show-top", "Show the big clip and recent clips", "Off: the page starts with the filters and the grid, with more room for clips", !c.hide_top, cx, |t| t.settings.clips.hide_top = !t.settings.clips.hide_top)),

@@ -3112,16 +3112,22 @@ fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<App
         Load::Failed(e) => return muted(format!("Couldn't load the feed: {e}")).text_color(rgb(RED)).into_any_element(),
         Load::Ready(v) => v.clone(),
     };
-    // Only other people's posted (public) clips: your own are on your
-    // profile tiles, and your Medal library also holds clips you never
-    // posted (private, or only saved to the cloud), which don't belong here.
+    // Only posted (public) clips, yours and other people's: your Medal
+    // library also holds clips you never posted (private, or only saved to
+    // the cloud), which don't belong here.
     let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
     let mut posts: Vec<(Content, bool)> = Vec::new();
+    let mut own_posts = match &this.medal.mine {
+        Load::Ready(v) => v.clone(),
+        _ => Vec::new(),
+    };
+    let public = |c: &Content| c.privacy.map(|p| p == 0).unwrap_or(true);
+    own_posts.retain(public);
+    posts.extend(own_posts.into_iter().map(|c| (c, true)));
     for c in feed.into_iter().chain(this.medal.feed_more.iter().cloned()) {
         let own = !me.is_empty() && c.author_id == me;
-        let public = c.privacy.map(|p| p == 0).unwrap_or(true);
-        if !own && public && !posts.iter().any(|(p, _)| p.id == c.id) {
-            posts.push((c, false));
+        if public(&c) && !posts.iter().any(|(p, _)| p.id == c.id) {
+            posts.push((c, own));
         }
     }
     posts.sort_by(|a, b| b.0.created.cmp(&a.0.created));

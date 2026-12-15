@@ -8,6 +8,7 @@
 mod capture;
 mod discord;
 mod events;
+mod folders;
 mod games;
 mod hotkeys;
 mod installer;
@@ -356,7 +357,7 @@ fn main() {
         }
         let mut lib = library::Library::load();
         lib.rescan(std::path::Path::new(settings::load().clips_dir()));
-        let mine: Vec<library::Clip> = lib.clips.iter().filter(|c| c.source != "medal").cloned().collect();
+        let mine: Vec<library::Clip> = lib.clips.iter().filter(|c| c.own()).cloned().collect();
         println!("clips folder: {} ({} clips in the library)", settings::load().clips_dir(), lib.clips.len());
         println!("luma clips: {}", mine.len());
         match medal_local::add_clips(&mine) {
@@ -397,9 +398,27 @@ fn main() {
         return;
     }
     // Lists the games Luma can find through Steam / Epic install folders.
+    // `luma --scan-folder <folder>`: what adding it in Settings would show.
+    if args.get(1).map(|s| s.as_str()) == Some("--scan-folder") {
+        capture::mf::init_thread();
+        let t = std::time::Instant::now();
+        let found = folders::scan(&args[2..], std::path::Path::new(settings::load().clips_dir()));
+        let ms = t.elapsed().as_millis();
+        for c in found.iter().flat_map(|s| &s.clips) {
+            println!("{}	{}	{}	{:.1}s	{}", c.game, ui::date(c.created), if c.screenshot { "screenshot" } else { "video" }, media::info(&c.path).map(|i| i.duration).unwrap_or(0.0), c.path.display());
+        }
+        println!("{} files in {ms} ms", found.iter().map(|s| s.clips.len()).sum::<usize>());
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--installed-games") {
         for g in launchers::installed().iter() {
             println!("{}	{}", g.name, g.dir);
+        }
+        let t = std::time::Instant::now();
+        let list = launchers::scan_this_pc();
+        println!("--- Settings > Games lists ({} ms):", t.elapsed().as_millis());
+        for n in list.iter() {
+            println!("{n}");
         }
         return;
     }

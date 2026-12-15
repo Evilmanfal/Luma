@@ -247,7 +247,7 @@ fn game_name(path: &Path, category: Option<&str>) -> String {
 
 /// "MedalTVValorant20250123200953-tr-edit" → "Valorant";
 /// "Apex-Legends__2025-03-02__21-30-23" → "Apex Legends".
-fn game_from_file(stem: &str) -> Option<String> {
+pub fn game_from_file(stem: &str) -> Option<String> {
     if let Some(rest) = stem.strip_prefix("MedalTV") {
         let name: String = rest.chars().take_while(|c| !c.is_ascii_digit()).collect();
         if !name.is_empty() {
@@ -318,7 +318,7 @@ fn backup_once() -> Result<()> {
 /// Returns how many were added, and the files now in the library (added or
 /// already there).
 pub fn add_clips(clips: &[Clip]) -> Result<(usize, Vec<PathBuf>)> {
-    let mine: Vec<&Clip> = clips.iter().filter(|c| c.source != "medal" && c.path.exists()).collect();
+    let mine: Vec<&Clip> = clips.iter().filter(|c| c.own() && c.path.exists()).collect();
     if mine.is_empty() {
         return Ok((0, Vec::new()));
     }

@@ -295,9 +295,11 @@ fn just_closed(path: &Path) -> bool {
 
 /// The copy button: shows how far along a copy is while it's being made;
 /// otherwise opens the menu of ways to copy (a screenshot just copies).
-pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, cx: &mut Context<AppView>) -> AnyElement {
+pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, in_popout: bool, cx: &mut Context<AppView>) -> AnyElement {
+    // The big clip behind the popout may be the same clip: menus open on the popout's button.
+    let here = in_popout || this.popout.is_none();
     let making = this.discord_copy_progress(path);
-    let open = this.copy_menu.as_deref() == Some(path);
+    let open = here && this.copy_menu.as_deref() == Some(path);
     let btn: Stateful<Div> = match making {
         // How far along; hovered, an X and "Cancel?" instead.
         Some(p) => div()
@@ -361,7 +363,7 @@ pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, cx: &mut C
             }
         }
     }));
-    let menu = if this.copy_ask.as_deref() == Some(path) && this.discord_copy.is_some() {
+    let menu = if here && this.copy_ask.as_deref() == Some(path) && this.discord_copy.is_some() {
         Some(cancel_ask(this, path, cx))
     } else {
         (open && making.is_none()).then(|| copy_menu(this, path, cx))

@@ -164,3 +164,208 @@ mod tests {
         assert!(!helper_exe("Marathon.exe"));
     }
 }
+
+// --- The games on this PC (Settings → Games) ---
+//
+// Wider than `installed`: games Luma knows by exe also come from launchers
+// that keep no list it reads (Riot, Battle.net, EA, Rockstar…), so Windows'
+// installed programs are looked through for them too.
+
+/// The last scan of this PC's games, and when it was made.
+static ON_THIS_PC: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
+
+/// The names of the games found by the last `scan_this_pc`, and whether
+/// that's old enough to look again. Never scans itself (it reads folders).
+pub fn on_this_pc() -> (Option<Arc<Vec<String>>>, bool) {
+    match ON_THIS_PC.lock().as_ref() {
+        Some((at, list)) => (Some(list.clone()), at.elapsed() > Duration::from_secs(60)),
+        None => (None, true),
+    }
+}
+
+/// Looks for the games installed on this PC, named as detection names them
+/// when they run. Reads folders and the registry: not for the UI thread.
+pub fn scan_this_pc() -> Arc<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, dir) in steam().into_iter().chain(epic()).map(|g| (g.name, g.dir)).chain(xbox()) {
+        let dir = Path::new(&dir);
+        if !dir.is_dir() {
+            continue; // a launcher entry left behind by a removed game
+        }
+        // Detection goes by exe first, so "Grand Theft Auto V Legacy" is "Grand Theft Auto V".
+        let known = known_by_name(&name).or_else(|| known_by_exe(dir));
+        names.push(known.map(String::from).unwrap_or(name));
+    }
+    // Any other program on Windows' list could be anything: only games Luma knows.
+    for (name, dir) in windows_programs() {
+        if let Some(known) = known_by_name(&name) {
+            if Path::new(&dir).is_dir() {
+                names.push(known.to_string());
+            }
+        }
+    }
+    if minecraft() {
+        names.push("Minecraft".into());
+    }
+    if roblox() {
+        names.push("Roblox".into());
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let list = Arc::new(names);
+    *ON_THIS_PC.lock() = Some((Instant::now(), list.clone()));
+    list
+}
+
+/// "Tom Clancy's Rainbow Six® Siege" → "tom clancys rainbow six siege".
+fn plain(name: &str) -> String {
+    let s: String = name.to_lowercase().chars().filter(|c| !matches!(c, '\'' | '’' | '®' | '™' | '©')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The game of `games::GAMES` a launcher or Windows calls `name`.
+fn known_by_name(name: &str) -> Option<&'static str> {
+    /// Other names the same games are installed under.
+    const ALSO: &[(&str, &str)] = &[
+        ("overwatch", "Overwatch 2"),
+        ("grand theft auto v enhanced", "Grand Theft Auto V"),
+        ("grand theft auto v legacy", "Grand Theft Auto V"),
+        ("tom clancys rainbow six siege", "Rainbow Six Siege"),
+        ("tom clancys rainbow six siege x", "Rainbow Six Siege"),
+        ("pubg battlegrounds", "PUBG"),
+        ("minecraft launcher", "Minecraft"),
+        ("minecraft for windows", "Minecraft"),
+        ("minecraft java edition", "Minecraft"),
+        ("roblox player", "Roblox"),
+    ];
+    let n = plain(name);
+    // Windows lists Roblox as "Roblox Player for <account>".
+    let n = if n.starts_with("roblox player for ") { "roblox player" } else { n.as_str() };
+    let name = ALSO.iter().find(|(also, _)| *also == n).map(|(_, g)| *g);
+    crate::games::GAMES.iter().map(|g| g.name).find(|g| name == Some(*g) || plain(g) == n)
+}
+
+/// The known game whose exe is somewhere in `dir`.
+fn known_by_exe(dir: &Path) -> Option<&'static str> {
+    // Game exes sit a few folders down at most; the cap keeps huge games quick.
+    let mut left = 3000;
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for d in level {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                left -= 1;
+                if left == 0 {
+                    return None;
+                }
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    next.push(e.path());
+                    continue;
+                }
+                let f = e.file_name().to_string_lossy().to_ascii_lowercase();
+                // (javaw.exe is only Minecraft when Minecraft runs it.)
+                if f.ends_with(".exe") && f != "javaw.exe" {
+                    if let Some(g) = crate::games::GAMES.iter().find(|g| g.exes.contains(&f.as_str())) {
+                        return Some(g.name);
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    None
+}
+
+/// Xbox app / Game Pass games: (name, folder), from every drive.
+fn xbox() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for drive in b'A'..=b'Z' {
+        let Ok(rd) = std::fs::read_dir(format!("{}:\\XboxGames", drive as char)) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // A game's files are in "Content"; "GameSave" is the Xbox app's own.
+            if name != "GameSave" && !not_a_game(&name) && e.path().join("Content").is_dir() {
+                out.push((name, e.path().to_string_lossy().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn minecraft() -> bool {
+    let roaming = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_default();
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
+    // Java (any launcher that uses the usual folder), or the Store's Bedrock.
+    std::fs::read_dir(roaming.join(".minecraft").join("versions")).map(|mut d| d.next().is_some()).unwrap_or(false)
+        || local.join("Packages").join("Microsoft.MinecraftUWP_8wekyb3d8bbwe").is_dir()
+}
+
+fn roblox() -> bool {
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
+    // Its own installer, and the launchers that keep their own copy.
+    ["Roblox", "Bloxstrap", "Fishstrap"].iter().any(|l| {
+        std::fs::read_dir(local.join(l).join("Versions")).map(|d| d.flatten().any(|v| v.path().join("RobloxPlayerBeta.exe").exists())).unwrap_or(false)
+    })
+}
+
+/// Windows' installed programs that say where they are: (name, folder).
+fn windows_programs() -> Vec<(String, String)> {
+    use windows_sys::Win32::System::Registry::*;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let read = |key: HKEY, sub: &[u16], value: &str| -> Option<String> {
+        let value = wide(value);
+        let mut buf = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let r = unsafe { RegGetValueW(key, sub.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+        if r != 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(size as usize / 2).min(buf.len())]);
+        let s = s.trim_matches('\0').trim().trim_matches('"').to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    const UNINSTALL_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    let mut out = Vec::new();
+    for (root, path) in [(HKEY_LOCAL_MACHINE, UNINSTALL), (HKEY_LOCAL_MACHINE, UNINSTALL_32), (HKEY_CURRENT_USER, UNINSTALL)] {
+        let path = wide(path);
+        let mut key: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+            continue;
+        }
+        for i in 0.. {
+            let mut sub = [0u16; 256];
+            let mut len = sub.len() as u32;
+            let r = unsafe { RegEnumKeyExW(key, i, sub.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            if r != 0 {
+                break;
+            }
+            if let (Some(name), Some(dir)) = (read(key, &sub, "DisplayName"), read(key, &sub, "InstallLocation")) {
+                out.push((name, dir));
+            }
+        }
+        unsafe { RegCloseKey(key) };
+    }
+    out
+}
+
+#[cfg(test)]
+mod this_pc_tests {
+    use super::known_by_name;
+
+    #[test]
+    fn installed_names() {
+        assert_eq!(known_by_name("VALORANT"), Some("VALORANT"));
+        assert_eq!(known_by_name("Overwatch"), Some("Overwatch 2"));
+        assert_eq!(known_by_name("Grand Theft Auto V Enhanced"), Some("Grand Theft Auto V"));
+        assert_eq!(known_by_name("Tom Clancy's Rainbow Six® Siege"), Some("Rainbow Six Siege"));
+        assert_eq!(known_by_name("Battlefield™ 6"), Some("Battlefield 6"));
+        assert_eq!(known_by_name("Minecraft- Java Edition"), Some("Minecraft"));
+        assert_eq!(known_by_name("Roblox Player for Someone"), Some("Roblox"));
+        // Programs named after games, and other games, aren't them.
+        for other in ["Valorant Tracker", "Deadlock Mod Manager", "Roblox Studio for Someone", "Elden Ring Nightreign", "Rust Desk"] {
+            assert_eq!(known_by_name(other), None, "{other}");
+        }
+    }
+}

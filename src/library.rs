@@ -32,7 +32,8 @@ pub struct Clip {
     pub medal_public: bool,
     /// Edited copies point back at their source.
     pub edited_from: Option<PathBuf>,
-    /// "" for Luma's own clips, "medal" for clips from the Medal app's library.
+    /// "" for Luma's own clips, "medal" for clips from the Medal app's
+    /// library, "folder" for ones in a folder added in Settings (folders.rs).
     pub source: String,
     /// A ready-made thumbnail (Medal's), used instead of making one.
     pub thumb: Option<PathBuf>,
@@ -95,6 +96,12 @@ impl Tagged {
 }
 
 impl Clip {
+    /// Luma's own clip, to count towards the storage limit, tidy up and add
+    /// to Medal's library; not one that another program keeps.
+    pub fn own(&self) -> bool {
+        self.source.is_empty()
+    }
+
     pub fn file_name(&self) -> String {
         self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -170,14 +177,25 @@ pub struct Library {
     /// they're sent to the Recycle Bin, they come back.
     #[serde(skip)]
     pub staged: Vec<Clip>,
+    /// Clips of added folders that aren't showing: the folder was removed,
+    /// or is on a drive that isn't plugged in. What was set on them in Luma
+    /// (title, favourite, trim) is kept for when they're back. On disk this
+    /// holds every added folder's clip, showing or not: a Luma from before
+    /// folders could be added would take them for its own in `clips`.
+    #[serde(default, rename = "folder_clips")]
+    pub away: Vec<Clip>,
+    /// Clips shown from elsewhere whose file is in an added folder too (see
+    /// `sync_folders`): the External filter has them as well.
+    #[serde(skip)]
+    also_external: std::collections::HashSet<PathBuf>,
 }
 
 fn index_path() -> PathBuf {
     crate::paths::data_dir().join("library.json")
 }
 
-const VIDEO_EXT: &[&str] = &["mp4", "mkv", "mov", "webm"];
-const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg"];
+pub const VIDEO_EXT: &[&str] = &["mp4", "mkv", "mov", "webm"];
+pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg"];
 
 impl Library {
     pub fn load() -> Library {
@@ -188,8 +206,10 @@ impl Library {
         #[derive(Serialize)]
         struct Saved<'a> {
             clips: Vec<&'a Clip>,
+            folder_clips: Vec<&'a Clip>,
         }
-        let saved = Saved { clips: self.clips.iter().chain(&self.staged).collect() };
+        let (folder_clips, clips) = self.clips.iter().chain(&self.staged).chain(&self.away).partition(|c| c.source == crate::folders::SOURCE);
+        let saved = Saved { clips, folder_clips };
         if let Ok(json) = serde_json::to_vec(&saved) {
             let p = index_path();
             let tmp = p.with_extension("tmp");
@@ -203,11 +223,18 @@ impl Library {
     /// Syncs with the clips folder: drops entries whose file is gone, adds new
     /// files (game = their folder's name). Newest first.
     pub fn rescan(&mut self, dir: &Path) {
-        let mut known: HashMap<PathBuf, Clip> = self.clips.drain(..).filter(|c| c.path.exists()).map(|c| (c.path.clone(), c)).collect();
+        let mut known: HashMap<PathBuf, Clip> = self.clips.drain(..).filter(|c| c.source == crate::folders::SOURCE || c.path.exists()).map(|c| (c.path.clone(), c)).collect();
         let mut files = Vec::new();
         collect(dir, 0, &mut files);
         for f in files {
-            if known.contains_key(&f) || self.is_staged(&f) {
+            if let Some(c) = known.get_mut(&f) {
+                // An added folder that's now the clips folder: Luma's clips.
+                if c.source == crate::folders::SOURCE {
+                    c.source.clear();
+                }
+                continue;
+            }
+            if self.is_staged(&f) {
                 continue;
             }
             let ext = f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -237,6 +264,73 @@ impl Library {
         }
         self.clips = known.into_values().collect();
         self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+    }
+
+    /// Shows the clips kept for the added folders `dirs` straight away (Luma
+    /// starting, or a folder added back); `sync_folders` checks them after.
+    pub fn show_folders(&mut self, dirs: &[String]) {
+        let (shown, away): (Vec<Clip>, Vec<Clip>) = std::mem::take(&mut self.away).into_iter().partition(|c| dirs.iter().any(|d| crate::folders::inside(&c.path, Path::new(d))));
+        self.away = away;
+        self.clips.extend(shown);
+        self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+    }
+
+    /// Whether the clip's file is in an added folder: shown from there, or
+    /// from elsewhere as the same file.
+    pub fn is_external(&self, c: &Clip) -> bool {
+        c.source == crate::folders::SOURCE || self.also_external.contains(&c.path)
+    }
+
+    /// Merges a look through the added folders in: new files are added, gone
+    /// ones dropped, and the clips of a folder that was removed or can't be
+    /// read are put `away`. Returns true if anything on the page changed.
+    pub fn sync_folders(&mut self, dirs: &[String], scans: Vec<crate::folders::Scan>) -> bool {
+        use crate::folders::{inside, key, SOURCE};
+        use std::collections::HashSet;
+        let found: HashSet<String> = scans.iter().flat_map(|s| &s.clips).map(|c| key(&c.path)).collect();
+        let in_folders: HashSet<u64> = scans.iter().flat_map(|s| &s.clips).filter(|c| !c.screenshot && c.size_bytes >= 1_000_000).map(|c| c.size_bytes).collect();
+        self.also_external = self.clips.iter().filter(|c| c.source != SOURCE && (found.contains(&key(&c.path)) || (!c.screenshot && in_folders.contains(&c.size_bytes)))).map(|c| c.path.clone()).collect();
+        let online: Vec<&Path> = scans.iter().filter(|s| s.online).map(|s| Path::new(&s.dir)).collect();
+        // A video Luma already shows from elsewhere (Medal's Import copies the
+        // file): the same one, going by its exact size, isn't shown twice.
+        let sizes: HashSet<u64> = self.clips.iter().filter(|c| c.source != SOURCE && !c.screenshot && c.size_bytes >= 1_000_000).map(|c| c.size_bytes).collect();
+        let copy = |c: &Clip| !c.screenshot && sizes.contains(&c.size_bytes);
+        let mut changed = false;
+        let mut keep = Vec::with_capacity(self.clips.len());
+        for c in std::mem::take(&mut self.clips) {
+            if c.source == SOURCE && copy(&c) {
+                changed = true;
+                self.away.push(c);
+                continue;
+            }
+            if c.source != SOURCE || found.contains(&key(&c.path)) {
+                keep.push(c);
+                continue;
+            }
+            changed = true;
+            let added = dirs.iter().any(|d| inside(&c.path, Path::new(d)));
+            // Its folder was read and it's not there: the file is gone.
+            if !(added && online.iter().any(|d| inside(&c.path, d))) {
+                self.away.push(c);
+            }
+        }
+        self.clips = keep;
+        let mut known: HashSet<String> = self.clips.iter().chain(&self.staged).map(|c| key(&c.path)).collect();
+        for c in scans.into_iter().flat_map(|s| s.clips) {
+            let k = key(&c.path);
+            // (Deleted since the look: not added again.)
+            if known.contains(&k) || copy(&c) || !c.path.exists() {
+                continue;
+            }
+            let kept = self.away.iter().position(|a| key(&a.path) == k).map(|i| self.away.swap_remove(i));
+            self.clips.push(kept.unwrap_or(c));
+            known.insert(k);
+            changed = true;
+        }
+        if changed {
+            self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        }
+        changed
     }
 
     /// Adds a clip in date order (newest first).
@@ -372,7 +466,7 @@ impl Library {
         let mut victims: Vec<(i64, PathBuf, u64)> = self
             .clips
             .iter()
-            .filter(|c| !c.favorite && c.source != "medal" && (!only_long || c.trigger == "session"))
+            .filter(|c| !c.favorite && c.own() && (!only_long || c.trigger == "session"))
             .map(|c| (c.created, c.path.clone(), c.size_bytes))
             .collect();
         victims.sort_by_key(|v| v.0);
@@ -411,6 +505,11 @@ impl Library {
             }
             // A file Luma already knows (e.g. Luma's own clip) stays Luma's.
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == m.path) {
+                // Found in an added folder first: Medal knows more about it.
+                if c.source == crate::folders::SOURCE {
+                    c.source = "medal".into();
+                    changed = true;
+                }
                 if c.source == "medal" && (c.thumb != m.thumbnail || c.medal_id != m.remote_id || c.game != m.game || c.events != m.events || (c.title != m.title && (c.title_from_medal || c.title.is_empty()))) {
                     c.events = m.events.clone();
                     c.thumb = m.thumbnail.clone();
@@ -478,9 +577,9 @@ impl Library {
         n != self.clips.len()
     }
 
-    /// Space used by Luma's own clips (not the Medal app's).
+    /// Space used by Luma's own clips (not the Medal app's or an added folder's).
     pub fn total_bytes(&self) -> u64 {
-        self.clips.iter().filter(|c| c.source != "medal").map(|c| c.size_bytes).sum()
+        self.clips.iter().filter(|c| c.own()).map(|c| c.size_bytes).sum()
     }
 }
 

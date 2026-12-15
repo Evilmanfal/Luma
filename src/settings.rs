@@ -419,6 +419,8 @@ pub struct Storage {
     pub only_delete_long: bool,
     /// File name pattern: {game} {date} {time} {event}.
     pub file_name: String,
+    /// Other folders whose videos and screenshots show on the Clips page.
+    pub folders: Vec<String>,
     /// Show the Medal app's clips (from this PC) in Luma's library.
     pub show_medal_clips: bool,
     /// Add Luma's clips to the Medal app's library on this PC.
@@ -433,6 +435,7 @@ impl Default for Storage {
             auto_delete: false,
             only_delete_long: false,
             file_name: "{game} {date} {time}".into(),
+            folders: Vec::new(),
             show_medal_clips: true,
             add_to_medal: true,
         }
