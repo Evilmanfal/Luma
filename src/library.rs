@@ -184,6 +184,10 @@ pub struct Library {
     /// folders could be added would take them for its own in `clips`.
     #[serde(default, rename = "folder_clips")]
     pub away: Vec<Clip>,
+    /// Clips shown from elsewhere whose file is in an added folder too (see
+    /// `sync_folders`): the External filter has them as well.
+    #[serde(skip)]
+    also_external: std::collections::HashSet<PathBuf>,
 }
 
 fn index_path() -> PathBuf {
@@ -271,6 +275,12 @@ impl Library {
         self.clips.sort_by(|a, b| b.created.cmp(&a.created));
     }
 
+    /// Whether the clip's file is in an added folder: shown from there, or
+    /// from elsewhere as the same file.
+    pub fn is_external(&self, c: &Clip) -> bool {
+        c.source == crate::folders::SOURCE || self.also_external.contains(&c.path)
+    }
+
     /// Merges a look through the added folders in: new files are added, gone
     /// ones dropped, and the clips of a folder that was removed or can't be
     /// read are put `away`. Returns true if anything on the page changed.
@@ -278,6 +288,8 @@ impl Library {
         use crate::folders::{inside, key, SOURCE};
         use std::collections::HashSet;
         let found: HashSet<String> = scans.iter().flat_map(|s| &s.clips).map(|c| key(&c.path)).collect();
+        let in_folders: HashSet<u64> = scans.iter().flat_map(|s| &s.clips).filter(|c| !c.screenshot && c.size_bytes >= 1_000_000).map(|c| c.size_bytes).collect();
+        self.also_external = self.clips.iter().filter(|c| c.source != SOURCE && (found.contains(&key(&c.path)) || (!c.screenshot && in_folders.contains(&c.size_bytes)))).map(|c| c.path.clone()).collect();
         let online: Vec<&Path> = scans.iter().filter(|s| s.online).map(|s| Path::new(&s.dir)).collect();
         // A video Luma already shows from elsewhere (Medal's Import copies the
         // file): the same one, going by its exact size, isn't shown twice.

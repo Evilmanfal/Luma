@@ -72,6 +72,7 @@ fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
         .iter()
         .filter(|c| this.filter_games.is_empty() || this.filter_games.contains(&c.game))
         .filter(|c| !this.favorites_only || c.favorite)
+        .filter(|c| !this.external_only || this.library.is_external(c))
         .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
     match Sort::of(this) {
@@ -1555,12 +1556,12 @@ fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> An
     }
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
+    // The Favourites and External filters live in this dropdown: the button says when they're on.
     let mut label = games_label(&this.filter_games);
-    // The Favourites filter lives in this dropdown: the button says when it's on.
-    if this.favorites_only {
-        label.push_str(" · Favourites");
+    for (_, name) in [(this.favorites_only, "Favourites"), (this.external_only, "External")].iter().filter(|(on, _)| *on) {
+        label.push_str(&format!(" · {name}"));
     }
-    let filtering = !this.filter_games.is_empty() || this.favorites_only;
+    let filtering = !this.filter_games.is_empty() || this.favorites_only || this.external_only;
     let (_, gt) = menu_fx("games");
     // How lit the button is: fully when filtering, else with the menu.
     let lit = if filtering { 1. } else if open { gt } else { 1. - gt };
@@ -2046,6 +2047,7 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let query = this.games_search.read(cx).text().trim().to_lowercase();
     let total = this.library.clips.len();
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
+    let external = this.library.clips.iter().filter(|c| this.library.is_external(c)).count();
     let current = this.filter_games.clone();
     let pick = |id: SharedString, label: String, n: usize, on: bool| {
         // Lit gradually after being picked or unpicked.
@@ -2116,7 +2118,8 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         .flex()
         .flex_col()
         .gap(px(12.))
-        // The search box, with the Favourites filter beside it.
+        // The search box, with the Favourites filter beside it, and External
+        // when folders have been added.
         .child(
             div()
                 .flex()
@@ -2126,7 +2129,19 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
                 .child(chip("g-fav", format!("Favourites {favs}"), this.favorites_only).flex_none().h(px(38.)).on_click(cx.listener(|this, _, _, cx| {
                     this.favorites_only = !this.favorites_only;
                     cx.notify();
-                }))),
+                })))
+                .when(!this.settings.storage.folders.is_empty() || this.external_only, |d| {
+                    d.child(
+                        chip("g-ext", format!("External {external}"), this.external_only)
+                            .flex_none()
+                            .h(px(38.))
+                            .tooltip(|_, cx| cx.new(|_| Tip("Clips in the folders added in Settings, Clips".into())).into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.external_only = !this.external_only;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
         .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
 }
@@ -2236,6 +2251,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
             .child(button("clear-filters", "Clear filters").on_click(cx.listener(|this, _, _, cx| {
                 this.filter_games.clear();
                 this.favorites_only = false;
+                this.external_only = false;
                 this.search.update(cx, |i, cx| i.clear(cx));
                 cx.notify();
             })))
@@ -2567,12 +2583,12 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
     let mut holder = div().relative().child(btn);
     if open {
         let (shown, items) = quick_items(this, cx);
-        let filter = match (this.filter_games.is_empty(), this.favorites_only) {
-            (false, true) => format!("{} · Favourites", games_label(&this.filter_games)),
-            (false, false) => games_label(&this.filter_games),
-            (true, true) => "Favourites".into(),
-            (true, false) => "All games".into(),
-        };
+        let mut on: Vec<String> = Vec::new();
+        if !this.filter_games.is_empty() || !(this.favorites_only || this.external_only) {
+            on.push(games_label(&this.filter_games));
+        }
+        on.extend([(this.favorites_only, "Favourites"), (this.external_only, "External")].iter().filter(|(on, _)| *on).map(|(_, n)| n.to_string()));
+        let filter = on.join(" · ");
         let current = current.to_path_buf();
         let list = gpui::uniform_list(
             "quick-list",

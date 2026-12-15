@@ -100,6 +100,8 @@ pub struct AppView {
     /// The games the Clips page shows (empty: all of them).
     pub filter_games: Vec<String>,
     pub favorites_only: bool,
+    /// Only clips in folders added in Settings → Clips.
+    pub external_only: bool,
     pub search: Entity<TextInput>,
     /// The Clips page's Games filter dropdown: open or not, and its search box.
     pub games_open: bool,
@@ -422,6 +424,7 @@ impl AppView {
             inject_note: None,
             filter_games: Vec::new(),
             favorites_only: false,
+            external_only: false,
             search,
             games_open: false,
             rec_menu: false,
@@ -999,7 +1002,7 @@ impl AppView {
     /// (they can be big, or on slow drives), or at once after a change to them.
     pub fn refresh_folders(&mut self, cx: &mut Context<Self>) {
         let dirs = self.settings.storage.folders.clone();
-        let none = dirs.is_empty() && !self.library.clips.iter().any(|c| c.source == crate::folders::SOURCE);
+        let none = dirs.is_empty() && !self.library.clips.iter().any(|c| self.library.is_external(c));
         if none || self.folders_running || self.folders_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
             return;
         }
@@ -1027,6 +1030,10 @@ impl AppView {
     /// The added folders changed (Settings → Clips): show it now.
     pub fn folders_changed(&mut self, cx: &mut Context<Self>) {
         self.library.show_folders(&self.settings.storage.folders);
+        if self.settings.storage.folders.is_empty() {
+            // Its filter goes with the last folder.
+            self.external_only = false;
+        }
         self.folders_at = None;
         self.refresh_folders(cx);
         cx.notify();

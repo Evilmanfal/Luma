@@ -304,6 +304,11 @@ mod tests {
         lib.clips.push(Clip { path: r"C:\Medal\copied.mp4".into(), size_bytes: 1_200_000, source: "medal".into(), ..Default::default() });
         assert!(!lib.sync_folders(&dirs, look()));
         assert_eq!(names(&lib), ["a.mp4", "b.mp4", "copied.mp4"]);
+        // All three are external, the one shown from Medal too; a clip of Luma's isn't.
+        lib.clips.push(Clip { path: r"C:\Luma\mine.mp4".into(), size_bytes: 5_000_000, ..Default::default() });
+        lib.sync_folders(&dirs, look());
+        assert_eq!(lib.clips.iter().filter(|c| lib.is_external(c)).count(), 3);
+        lib.clips.retain(|c| !c.path.ends_with("mine.mp4"));
         lib.drop_medal();
         assert!(lib.sync_folders(&dirs, look()));
         assert!(lib.clips.iter().any(|c| c.path == root.join(r"Valorant\copied.mp4")));
