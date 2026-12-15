@@ -193,7 +193,6 @@ pub struct AppView {
     folders_at: Option<Instant>,
     folders_running: bool,
     pub folders_seen: std::collections::HashMap<String, (bool, usize)>,
-    pub folder_input: Entity<TextInput>,
     /// Clips whose length is being read, or couldn't be.
     info_running: bool,
     info_tried: std::collections::HashSet<PathBuf>,
@@ -387,8 +386,6 @@ impl AppView {
         // `--settings Clips` opens a test build on that part of Settings.
         let args: Vec<String> = std::env::args().collect();
         let opened_at = args.iter().position(|a| a == "--settings").filter(|_| is_test_build()).and_then(|i| settings_page::section_called(args.get(i + 1)?));
-        let folder_input = cx.new(|cx| TextInput::new(cx, "Or paste a folder's path", ""));
-        cx.subscribe(&folder_input, |this: &mut AppView, _, _: &crate::text_input::Submitted, cx| settings_page::add_typed_folder(this, cx)).detach();
         let custom_game_input = cx.new(|cx| TextInput::new(cx, "game.exe", ""));
         let file_name_input = cx.new(|cx| TextInput::new(cx, "{game} {date} {time}", &settings.storage.file_name));
         let phrase_input = cx.new(|cx| TextInput::new(cx, "Luma clip that", &settings.voice.phrase));
@@ -464,7 +461,6 @@ impl AppView {
             folders_at: None,
             folders_running: false,
             folders_seen: Default::default(),
-            folder_input,
             info_running: false,
             info_tried: Default::default(),
             hover_preview: None,

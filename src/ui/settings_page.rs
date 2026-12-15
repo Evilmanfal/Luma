@@ -2833,18 +2833,11 @@ fn folders(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     if hidden {
         return list.child(note("Adding folders is off in streamer mode, so paths don't show"));
     }
-    list.child(
-        div()
-            .flex()
-            .gap(px(6.))
-            .pt(px(6.))
-            .child(field(this.folder_input.clone()).flex_1())
-            .child(button("folder-add-typed", "Add").on_click(cx.listener(|this, _, _, cx| add_typed_folder(this, cx)))),
-    )
+    list
 }
 
 /// Adds folders to the Clips page, saying why when one can't be.
-fn add_folders(this: &mut AppView, dirs: Vec<String>, cx: &mut Context<AppView>) -> bool {
+fn add_folders(this: &mut AppView, dirs: Vec<String>, cx: &mut Context<AppView>) {
     let mut added = 0;
     for dir in dirs {
         let clips_dir = std::path::PathBuf::from(this.settings.clips_dir());
@@ -2860,19 +2853,6 @@ fn add_folders(this: &mut AppView, dirs: Vec<String>, cx: &mut Context<AppView>)
     if added > 0 {
         this.save_settings(cx);
         this.folders_changed(cx);
-    }
-    added > 0
-}
-
-pub fn add_typed_folder(this: &mut AppView, cx: &mut Context<AppView>) {
-    let typed = this.folder_input.read(cx).text().trim().trim_matches('"').trim().replace('/', "\\");
-    if typed.is_empty() {
-        return;
-    }
-    // "C:\Clips\" and "C:\Clips" are the same folder ("D:\" keeps its slash).
-    let dir = if typed.len() > 3 { typed.trim_end_matches('\\').to_string() } else { typed };
-    if add_folders(this, vec![dir], cx) {
-        this.folder_input.update(cx, |i, cx| i.clear(cx));
     }
 }
 
