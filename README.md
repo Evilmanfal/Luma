@@ -4,8 +4,8 @@
 
 A game clipping app for Windows, written in Rust.
 
-Luma is in pre-release, so expect things to change and break. To install it,
-download `luma.exe` from the latest release and run it.
+To install Luma, download `Luma-Setup.exe` (installs it) or `luma.exe` (runs
+from anywhere) from the latest release.
 
 ## Features
 
