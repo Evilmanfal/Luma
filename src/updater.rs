@@ -61,7 +61,6 @@ pub fn version_string(v: (u32, u32, u32)) -> String {
 #[derive(Clone, Debug)]
 pub struct Available {
     pub version: (u32, u32, u32),
-    pub notes: String,
     /// (file name, file URL, signature URL)
     files: Vec<(String, String, String)>,
 }
@@ -104,7 +103,7 @@ pub fn check() -> Result<Option<Available>> {
         // Only releases that carry every file and its signature (older releases had none).
         let files: Option<Vec<_>> = FILES.iter().map(|f| Some((f.to_string(), url_of(f)?, url_of(&format!("{f}.sig"))?))).collect();
         let Some(files) = files else { continue };
-        best = Some(Available { version: ver, notes: r["body"].as_str().unwrap_or("").to_string(), files });
+        best = Some(Available { version: ver, files });
     }
     Ok(best)
 }

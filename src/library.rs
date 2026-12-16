@@ -50,7 +50,24 @@ pub struct Clip {
     pub in_medal: Option<String>,
     /// Medal users tagged in the clip.
     pub tagged: Vec<Tagged>,
+    /// The groups it's in (their ids, see `Group`).
+    pub groups: Vec<String>,
 }
+
+/// A group of clips made by the user, like "Aces" or "Funny". A clip can
+/// be in any number of them; the Clips page shows one group at a time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    /// 0xRRGGBB, one of GROUP_COLORS.
+    pub color: u32,
+}
+
+/// The colours a group can have: bright enough for every theme's dark
+/// background, and none of them a theme colour (those change with the theme).
+pub const GROUP_COLORS: [u32; 8] = [0xff8a4c, 0xf5c84a, 0x52d68a, 0x3fd0d4, 0x5c9dff, 0xa983ff, 0xff74b8, 0xff5f6d];
 
 /// A Medal user tagged in a clip. Medal knows the user by `id`; the rest is
 /// for showing the tag, and for writing it to Medal's library the way Medal
@@ -184,6 +201,9 @@ pub struct Library {
     /// folders could be added would take them for its own in `clips`.
     #[serde(default, rename = "folder_clips")]
     pub away: Vec<Clip>,
+    /// The user's groups, in the order they show.
+    #[serde(default)]
+    pub groups: Vec<Group>,
     /// Clips shown from elsewhere whose file is in an added folder too (see
     /// `sync_folders`): the External filter has them as well.
     #[serde(skip)]
@@ -207,9 +227,10 @@ impl Library {
         struct Saved<'a> {
             clips: Vec<&'a Clip>,
             folder_clips: Vec<&'a Clip>,
+            groups: &'a [Group],
         }
         let (folder_clips, clips) = self.clips.iter().chain(&self.staged).chain(&self.away).partition(|c| c.source == crate::folders::SOURCE);
-        let saved = Saved { clips, folder_clips };
+        let saved = Saved { clips, folder_clips, groups: &self.groups };
         if let Ok(json) = serde_json::to_vec(&saved) {
             let p = index_path();
             let tmp = p.with_extension("tmp");
@@ -345,13 +366,77 @@ impl Library {
         self.clips.iter_mut().find(|c| c.path == path)
     }
 
-    /// Sends a clip to the Recycle Bin and forgets it.
-    pub fn delete(&mut self, path: &Path) -> bool {
-        let ok = self.delete_unsaved(path);
-        if ok {
+    /// Makes a group (named `name`, trimmed) and returns its id. It gets
+    /// the first colour no group has yet.
+    pub fn add_group(&mut self, name: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let color = GROUP_COLORS.iter().copied().find(|c| !self.groups.iter().any(|g| g.color == *c)).unwrap_or(GROUP_COLORS[self.groups.len() % GROUP_COLORS.len()]);
+        self.groups.push(Group { id: id.clone(), name: name.trim().to_string(), color });
+        self.save();
+        id
+    }
+
+    pub fn group(&self, id: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn rename_group(&mut self, id: &str, name: &str) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.name = name.trim().to_string();
             self.save();
         }
-        ok
+    }
+
+    pub fn set_group_color(&mut self, id: &str, color: u32) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.color = color;
+            self.save();
+        }
+    }
+
+    /// Deletes a group. Its clips stay; they're just not in it any more.
+    pub fn delete_group(&mut self, id: &str) {
+        self.delete_group_unsaved(id);
+        self.save();
+    }
+
+    fn delete_group_unsaved(&mut self, id: &str) {
+        self.groups.retain(|g| g.id != id);
+        for c in self.clips.iter_mut().chain(&mut self.staged).chain(&mut self.away) {
+            c.groups.retain(|g| g != id);
+        }
+    }
+
+    /// Puts clips in a group (`on`) or takes them out. Returns how many changed.
+    pub fn set_in_group(&mut self, paths: &[PathBuf], id: &str, on: bool) -> usize {
+        let n = self.set_in_group_unsaved(paths, id, on);
+        if n > 0 {
+            self.save();
+        }
+        n
+    }
+
+    fn set_in_group_unsaved(&mut self, paths: &[PathBuf], id: &str, on: bool) -> usize {
+        if self.group(id).is_none() {
+            return 0;
+        }
+        let mut n = 0;
+        for c in self.clips.iter_mut().filter(|c| paths.contains(&c.path)) {
+            let has = c.groups.iter().any(|g| g == id);
+            if on && !has {
+                c.groups.push(id.to_string());
+                n += 1;
+            } else if !on && has {
+                c.groups.retain(|g| g != id);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// How many clips are in a group.
+    pub fn group_count(&self, id: &str) -> usize {
+        self.clips.iter().filter(|c| c.groups.iter().any(|g| g == id)).count()
     }
 
     /// Takes clips out of the library without touching their files yet:
@@ -642,6 +727,33 @@ pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups() {
+        // Built by hand and never saved: tests don't touch the real library file.
+        let mut lib = Library::default();
+        for n in 0..3 {
+            lib.clips.push(Clip { path: PathBuf::from(format!("c{n}.mp4")), ..Default::default() });
+        }
+        lib.groups.push(Group { id: "aces".into(), name: "Aces".into(), color: GROUP_COLORS[0] });
+        lib.groups.push(Group { id: "funny".into(), name: "Funny".into(), color: GROUP_COLORS[1] });
+        let two = [PathBuf::from("c0.mp4"), PathBuf::from("c2.mp4")];
+        assert_eq!(lib.set_in_group_unsaved(&two, "aces", true), 2);
+        assert_eq!(lib.set_in_group_unsaved(&two, "aces", true), 0);
+        assert_eq!(lib.set_in_group_unsaved(&two, "nope", true), 0);
+        assert_eq!(lib.set_in_group_unsaved(&two[..1], "funny", true), 1);
+        assert_eq!((lib.group_count("aces"), lib.group_count("funny")), (2, 1));
+        assert_eq!(lib.set_in_group_unsaved(&two[..1], "aces", false), 1);
+        assert_eq!(lib.group_count("aces"), 1);
+        lib.delete_group_unsaved("funny");
+        assert_eq!(lib.groups.len(), 1);
+        assert!(lib.clips.iter().all(|c| !c.groups.iter().any(|g| g == "funny")));
+        // Groups load from the library file; older files without them still load.
+        let back: Library = serde_json::from_value(serde_json::json!({ "clips": [], "groups": [{ "id": "a", "name": "Aces", "color": 1 }] })).unwrap();
+        assert_eq!(back.groups[0].name, "Aces");
+        let old: Library = serde_json::from_value(serde_json::json!({ "clips": [] })).unwrap();
+        assert!(old.groups.is_empty());
+    }
 
     #[test]
     fn trim_parts_and_times() {

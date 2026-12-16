@@ -978,7 +978,7 @@ impl AppView {
                             Ok(None) => false,
                             Ok(Some(result)) => {
                                 this.medal.browser = None;
-                                let ok = matches!(result, LoginResult::Ok(_));
+                                let ok = matches!(result, LoginResult::Ok);
                                 this.after_login(Ok(result), cx);
                                 // Back to Luma once the browser part is done.
                                 this.show_window(cx);
@@ -1026,7 +1026,7 @@ impl AppView {
 
     fn after_login(&mut self, r: anyhow::Result<LoginResult>, cx: &mut Context<Self>) {
         match r {
-            Ok(LoginResult::Ok(_)) => {
+            Ok(LoginResult::Ok) => {
                 self.medal.challenge = None;
                 self.medal.challenge_callback = None;
                 self.medal.error = None;

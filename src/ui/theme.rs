@@ -34,8 +34,9 @@ pub struct Theme {
     pub blue: u32,
 }
 
-/// Luma's own look first (the default), then the most installed VS Code themes.
-pub const THEMES: [Theme; 9] = [
+/// Luma's own look first (the default), then the most installed VS Code
+/// themes, then Luma's packs (which bring their own glyph, see `glyph`).
+pub const THEMES: [Theme; 13] = [
     Theme { key: "luma", name: "Luma (default)", bg: BG, surface: SURFACE, panel: PANEL, panel_2: PANEL_2, line: LINE, border: BORDER, border_2: BORDER_2, text: TEXT, soft: SOFT, muted: MUTED, accent: ACCENT, accent_hover: ACCENT_HOVER, red: RED, gold: GOLD, blue: BLUE },
     Theme { key: "one-dark-pro", name: "One Dark Pro", bg: 0x21252b, surface: 0x2c313a, panel: 0x282c34, panel_2: 0x323842, line: 0x2c313a, border: 0x3a3f4b, border_2: 0x4b5263, text: 0xd7dae0, soft: 0xabb2bf, muted: 0x7f848e, accent: 0x61afef, accent_hover: 0x7dbdf2, red: 0xe06c75, gold: 0xe5c07b, blue: 0x56b6c2 },
     Theme { key: "dracula", name: "Dracula", bg: 0x21222c, surface: 0x2b2d3a, panel: 0x282a36, panel_2: 0x343746, line: 0x2d2f3d, border: 0x3c3f52, border_2: 0x44475a, text: 0xf8f8f2, soft: 0xdcdcd5, muted: 0x7c87b8, accent: 0xbd93f9, accent_hover: 0xcba9fa, red: 0xff5555, gold: 0xf1fa8c, blue: 0x8be9fd },
@@ -45,6 +46,10 @@ pub const THEMES: [Theme; 9] = [
     Theme { key: "monokai-pro", name: "Monokai Pro", bg: 0x221f22, surface: 0x2d2a2e, panel: 0x2d2a2e, panel_2: 0x403e41, line: 0x363437, border: 0x403e41, border_2: 0x5b595c, text: 0xfcfcfa, soft: 0xc1c0c0, muted: 0x939293, accent: 0xffd866, accent_hover: 0xffe28c, red: 0xff6188, gold: 0xfc9867, blue: 0x78dce8 },
     Theme { key: "tokyo-night", name: "Tokyo Night", bg: 0x16161e, surface: 0x1e2030, panel: 0x1a1b26, panel_2: 0x292e42, line: 0x1f2335, border: 0x292e42, border_2: 0x3b4261, text: 0xc0caf5, soft: 0xa9b1d6, muted: 0x737aa2, accent: 0x7aa2f7, accent_hover: 0x8db0ff, red: 0xf7768e, gold: 0xe0af68, blue: 0x7dcfff },
     Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x313244, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
+    Theme { key: "cyberpunk", name: "Cyberpunk", bg: 0x0a0a10, surface: 0x14141e, panel: 0x11111a, panel_2: 0x1e1d2c, line: 0x1a1926, border: 0x2a2840, border_2: 0x3a3656, text: 0xf2f0e6, soft: 0xc8c5d8, muted: 0x8682a3, accent: 0xf5e60f, accent_hover: 0xfff04d, red: 0xff3355, gold: 0xff2a8a, blue: 0x19e3f0 },
+    Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
+    Theme { key: "anime", name: "Anime", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
+    Theme { key: "noir", name: "Noir", bg: 0x0a0a0a, surface: 0x151515, panel: 0x121212, panel_2: 0x1f1f1f, line: 0x1b1b1b, border: 0x2a2a2a, border_2: 0x383838, text: 0xf2f2f2, soft: 0xc4c4c4, muted: 0x858585, accent: 0xe63946, accent_hover: 0xee5d68, red: 0xff5a5f, gold: 0xd9d9d9, blue: 0xa8a8a8 },
 ];
 
 /// Kits: themes that aren't in the list. Each opens with a code typed as the
@@ -71,6 +76,21 @@ pub fn kit_for(code: &str) -> Option<&'static Theme> {
 /// A preset or a kit, by its saved key.
 pub fn find(key: &str) -> Option<&'static Theme> {
     THEMES.iter().chain(KITS.iter()).find(|t| t.key == key)
+}
+
+/// The glyph each pack puts where the mark's star is (others keep the star).
+const GLYPHS: [(&str, super::mark::Glyph); 4] = [
+    ("cyberpunk", super::mark::Glyph::Chip),
+    ("samurai", super::mark::Glyph::Maple),
+    ("anime", super::mark::Glyph::Blossom),
+    ("noir", super::mark::Glyph::Reel),
+];
+
+/// The picked theme's glyph (once it has faded in).
+pub fn glyph() -> super::mark::Glyph {
+    let i = CURRENT.load(Ordering::Relaxed);
+    let key = if i < CUSTOM { THEMES[i].key } else { "" };
+    GLYPHS.iter().find(|(k, _)| *k == key).map_or(super::mark::Glyph::Star, |(_, g)| *g)
 }
 
 /// What's drawn behind the page for the picked theme.
@@ -193,6 +213,11 @@ pub fn resolve(c: u32) -> u32 {
     }
 }
 
+/// One of Luma's colours as the picked theme has it, once it has faded in.
+pub fn picked(c: u32) -> u32 {
+    resolve_in(CURRENT.load(Ordering::Relaxed), c)
+}
+
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
     if i == CUSTOM {
@@ -290,8 +315,6 @@ pub const ON_ACCENT: u32 = 0x0a0a0b;
 pub const RED: u32 = 0xff5a5a;
 pub const GOLD: u32 = 0xf2c14e;
 pub const BLUE: u32 = 0x7cc4ff;
-/// Kept for older call sites.
-pub const SIDEBAR: u32 = BG;
 
 pub fn card() -> Div {
     div().bg(rgb(PANEL)).rounded(px(14.)).border_1().border_color(rgb(LINE)).p(px(20.))
@@ -393,54 +416,6 @@ pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: 
     } else {
         d.border_color(rgb(BORDER_2)).text_color(rgb(SOFT)).hover(|s| s.border_color(rgb(MUTED)).text_color(rgb(TEXT)))
     }
-}
-
-/// An on/off switch with a label and a hint underneath.
-pub fn toggle_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, hint: &str, on: bool) -> Stateful<Div> {
-    let knob = div()
-        .w(px(38.))
-        .h(px(22.))
-        .flex_none()
-        .rounded(px(999.))
-        .bg(rgb(if on { ACCENT } else { BORDER_2 }))
-        .flex()
-        .items_center()
-        .px(px(3.))
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(16.)).rounded(px(999.)).bg(rgb(if on { ON_ACCENT } else { MUTED })));
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .py(px(8.))
-        .cursor_pointer()
-        .child(knob)
-        .child(
-            // Takes the row's width and wraps long hints inside the card
-            // (without min_w(0) it grew to fit the hint on one line).
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label.into()))
-                .when(!hint.is_empty(), |d| d.child(muted(hint.to_string()))),
-        )
-}
-
-/// A row with a label on the left and controls on the right.
-pub fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
-    div().flex().items_center().justify_between().gap(px(16.)).py(px(8.)).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .min_w(px(0.))
-            .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label.into()))
-            .when(!hint.is_empty(), |d| d.child(muted(hint.to_string()))),
-    )
 }
 
 /// A text input box.
@@ -551,5 +526,18 @@ pub fn count(n: i64) -> String {
         n if n >= 10_000 => format!("{}K", n / 1000),
         n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
         n => n.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each pack's glyph names a theme in the list.
+    #[test]
+    fn glyphs_name_themes() {
+        for (key, _) in GLYPHS {
+            assert!(THEMES.iter().any(|t| t.key == key), "{key} isn't a theme");
+        }
     }
 }

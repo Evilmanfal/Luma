@@ -99,10 +99,6 @@ impl Track {
         self.bytes
     }
 
-    pub fn newest_time(&self) -> Option<i64> {
-        self.packets.back().map(|p| p.time + p.dur)
-    }
-
     /// Packets in `[from, to)`; video starts at the last keyframe at or before `from`.
     pub fn range(&self, from: i64, to: i64, need_key: bool) -> Vec<Packet> {
         let mut start = None;
@@ -182,7 +178,6 @@ pub struct ClipData {
     /// Each audio track with its name ("Game", "Mic", or "All Audio" when the
     /// mic is mixed into the game sound), in the order they're written.
     pub audio: Vec<(StreamFormat, Vec<Packet>, &'static str)>,
-    pub duration: i64,
 }
 
 impl Ring {
@@ -217,7 +212,7 @@ impl Ring {
                 }
             }
         }
-        Some(ClipData { video: (vfmt, video), audio, duration: end })
+        Some(ClipData { video: (vfmt, video), audio })
     }
 }
 

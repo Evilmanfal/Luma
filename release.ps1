@@ -215,7 +215,9 @@ git push origin HEAD:main
 if ($LASTEXITCODE -ne 0) { Fail "push failed" }
 
 Step "GitHub release"
-gh release create $tag --target main --prerelease --title "Luma $tag (pre-release)" --notes-file dist\notes.md `
+# 1.0.0 and later are full releases; 0.x versions are pre-releases.
+$kind = if ($Version.StartsWith('0.')) { @('--prerelease', '--title', "Luma $tag (pre-release)") } else { @('--latest', '--title', "Luma $tag") }
+gh release create $tag --target main @kind --notes-file dist\notes.md `
     dist\Luma-Setup.exe dist\luma.exe dist\luma_hook.dll dist\luma.exe.sig dist\luma_hook.dll.sig dist\SHA256SUMS.txt
 if ($LASTEXITCODE -ne 0) { Fail "creating the release failed" }
 Step "Released $tag"

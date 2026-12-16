@@ -73,6 +73,7 @@ fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
         .filter(|c| this.filter_games.is_empty() || this.filter_games.contains(&c.game))
         .filter(|c| !this.favorites_only || c.favorite)
         .filter(|c| !this.external_only || this.library.is_external(c))
+        .filter(|c| this.filter_group.as_ref().is_none_or(|g| c.groups.contains(g)))
         .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
     match Sort::of(this) {
@@ -191,6 +192,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         let clip = this.library.clips.iter().find(|c| c.path == path).cloned()?;
         let menu = clip_menu(this, &clip, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.context_menu = None;
+            super::groups::clip_menu_closed(this);
             this.confirm_unupload = None;
             cx.notify();
         }));
@@ -212,6 +214,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // Where the filters row is, to show a Select button once it's scrolled away.
     let (top_cell, handle) = (this.filters_top.clone(), this.scroll.handle.clone());
+    this.groups_ui.set_viewport_h(viewport_h);
+    let groups_row = super::groups::row(this, cx);
+    let group_menu = super::groups::menu(this, cx);
     let filters_row = div()
         .relative()
         .child(canvas(move |b, _, _| top_cell.set(Some(f32::from(b.origin.y) - f32::from(handle.offset().y))), |_, _, _, _| {}).absolute().top_0().left_0().size(px(1.)))
@@ -251,9 +256,14 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             )
         })
         .child(filters_row)
-        .child(strip(this, &shown, grid, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx))
+        .child(groups_row)
+        .child({
+            let grid = strip(this, &shown, grid, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx);
+            super::groups::grid_fade(this, grid)
+        })
         .children(drag_overlay(this, window, cx))
         .children(context_menu)
+        .children(group_menu)
         .into_any_element()
 }
 
@@ -653,10 +663,25 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     let (info, actions) = clip_details(this, c, false, cx);
     // Its own clicks (buttons, tags, title) stay with it: the picture behind opens the popout.
     let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).occlude().child(info).child(actions);
-    let open_it = div().id("featured-open").absolute().top_0().left_0().right_0().bottom_0().cursor_pointer().on_click(cx.listener({
-        let path = path.clone();
-        move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
-    }));
+    let open_it = div()
+        .id("featured-open")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .cursor_pointer()
+        .on_click(cx.listener({
+            let path = path.clone();
+            move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
+        }))
+        .on_mouse_down(MouseButton::Left, cx.listener({
+            let path = path.clone();
+            move |this, e: &MouseDownEvent, _, cx| {
+                out_down(this, &path, e);
+                cx.notify();
+            }
+        }));
 
     // The "…" menu shows on the popout while it's open, else on the big clip.
     let (_, mt) = menu_fx("more");
@@ -1381,9 +1406,12 @@ pub fn clip_menu(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> Statefu
                 delete_clips(this, vec![path.clone()], window, cx);
             }
         })))
+        // Its groups: click one to add the clip or take it out.
+        .children(super::groups::clip_menu_lines(this, c, cx))
 }
 
-fn close_menus(this: &mut AppView) {
+pub(super) fn close_menus(this: &mut AppView) {
+    super::groups::close(this);
     this.more_open = false;
     this.copy_menu = None;
     this.tag_open = None;
@@ -1543,6 +1571,13 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                     }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener({
+                    let path = c.path.clone();
+                    move |this, e: &MouseDownEvent, _, cx| {
+                        out_down(this, &path, e);
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
     }
@@ -2243,6 +2278,12 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
         if this.library.clips.is_empty() {
             return muted("No clips yet.").into_any_element();
         }
+        // A group with nothing in it yet (and no other filter on).
+        let empty_group = this.filter_group.as_ref().and_then(|g| this.library.group(g)).filter(|g| this.library.group_count(&g.id) == 0).map(|g| g.name.clone());
+        let only_group = this.filter_games.is_empty() && !this.favorites_only && !this.external_only && this.search.read(cx).text().is_empty();
+        if let Some(name) = empty_group.filter(|_| only_group) {
+            return muted(format!("No clips in {name} yet. Drag clips onto its chip, or use a clip's menu.")).into_any_element();
+        }
         return div()
             .flex()
             .items_center()
@@ -2252,6 +2293,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                 this.filter_games.clear();
                 this.favorites_only = false;
                 this.external_only = false;
+                super::groups::clear_filter(this);
                 this.search.update(cx, |i, cx| i.clear(cx));
                 cx.notify();
             })))
@@ -2433,7 +2475,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                 .px(px(2.))
                 .flex()
                 .flex_col()
-                .child(div().h(px(26.)).flex_none().flex().items_center().min_w(px(0.)).line_height(px(18.)).child(rename_label(this, c, RenameSpot::Tile, 13., cx)))
+                .child(div().h(px(26.)).flex_none().flex().items_center().min_w(px(0.)).line_height(px(18.)).child(rename_label(this, c, RenameSpot::Tile, 13., cx)).children(super::groups::dots(this, c)))
                 .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).child(tile_meta(c)));
             r = r.child(
                 div()
@@ -2473,7 +2515,13 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.clips_ui.press_on_item = true))
+                    .on_mouse_down(MouseButton::Left, cx.listener({
+                        let path = c.path.clone();
+                        move |this, e: &MouseDownEvent, _, _| {
+                            this.clips_ui.press_on_item = true;
+                            out_down(this, &path, e);
+                        }
+                    }))
                     .on_hover(cx.listener({
                         let path = c.path.clone();
                         let video = !c.screenshot;
@@ -2756,6 +2804,7 @@ fn pick_mark(picked: bool) -> AnyElement {
 pub fn end_select(this: &mut AppView) {
     this.select_mode = false;
     this.picked.clear();
+    super::groups::close_pick(this);
 }
 
 /// The bar shown instead of the filters while picking clips: how many are
@@ -2796,6 +2845,7 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             })))
             .child(danger("sel-del", format!("Delete {n}")).on_click(cx.listener(move |this, _, window, cx| delete_picked(this, window, cx))))
         })
+        .when(n > 0, |d| d.child(super::groups::select_button(this, cx)))
         .child(primary("sel-done", "Done").on_click(cx.listener(|this, _, _, cx| {
             end_select(this);
             cx.notify();
@@ -2956,6 +3006,9 @@ pub struct ClipsUi {
     dragging: bool,
     /// Ctrl or Shift held: the box adds to these clips instead of replacing them.
     drag_base: std::collections::HashSet<PathBuf>,
+    /// The left button went down on this clip, at this spot (window
+    /// coordinates): moving on from there drags it out of Luma.
+    out_press: Option<(PathBuf, f32, f32)>,
     /// The grid's tiles while a box may be drawn: path and (x, y, w, h), y in page coordinates.
     cells: Vec<(PathBuf, [f32; 4])>,
     /// The grid's left edge and width on screen.
@@ -3000,6 +3053,10 @@ fn drag_down(this: &mut AppView, e: &MouseDownEvent) {
 
 /// The mouse moved with the box being drawn: pick every tile it touches.
 fn drag_move(this: &mut AppView, at: Point<Pixels>, cx: &mut Context<AppView>) {
+    // Pressed on a clip: it's dragged out of Luma, not a box.
+    if out_move(this, at, cx) {
+        return;
+    }
     let Some((sx, sy)) = this.clips_ui.drag_start else { return };
     let (x, y) = (f32::from(at.x), f32::from(at.y));
     this.clips_ui.drag_now = (x, y);
@@ -3046,6 +3103,7 @@ fn drag_pick(this: &mut AppView) {
 
 /// The button came up: the box (if any) is done.
 fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.clips_ui.out_press = None;
     if this.clips_ui.drag_start.take().is_none() {
         return;
     }
@@ -3066,7 +3124,9 @@ fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
 /// window (the grid's own events stop at its edges), and scrolling when the
 /// mouse is near the top or bottom of the page.
 fn drag_overlay(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
-    this.clips_ui.drag_start?;
+    if this.clips_ui.drag_start.is_none() && this.clips_ui.out_press.is_none() {
+        return None;
+    }
     let view = this.scroll.handle.bounds();
     let (vt, vb) = (f32::from(view.origin.y), f32::from(view.origin.y + view.size.height));
     let entity = cx.entity();
@@ -3132,6 +3192,60 @@ fn drag_overlay(this: &mut AppView, window: &mut Window, cx: &mut Context<AppVie
             .child(deferred(anchored().position(gpui::point(px(l), px(t))).child(rect)).with_priority(2))
             .into_any_element(),
     )
+}
+
+// --- Dragging clips out of Luma ---
+//
+// Press on a clip and move: it's dragged out like a file in Explorer, into
+// Discord, a browser or a folder (copied, never moved). A picked clip takes
+// every picked clip with it. Pressing between the clips still draws a box.
+
+/// The left button went down on a clip.
+fn out_down(this: &mut AppView, path: &std::path::Path, e: &MouseDownEvent) {
+    this.clips_ui.out_press = Some((path.to_path_buf(), f32::from(e.position.x), f32::from(e.position.y)));
+}
+
+/// The clips a drag from `path` takes: every picked clip when it's one of
+/// them (in the page's order), else just it. Only files that are there.
+fn out_paths(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> Vec<PathBuf> {
+    let list: Vec<PathBuf> = if this.select_mode && this.picked.contains(path) {
+        shown_clips(this, cx).into_iter().filter(|c| this.picked.contains(&c.path)).map(|c| c.path.clone()).collect()
+    } else {
+        vec![path.to_path_buf()]
+    };
+    list.into_iter().filter(|p| p.is_file()).collect()
+}
+
+/// With a clip pressed: once the mouse has moved far enough, Windows takes
+/// over the drag. True while a clip is pressed (the move is used here).
+fn out_move(this: &mut AppView, at: Point<Pixels>, cx: &mut Context<AppView>) -> bool {
+    let Some((path, sx, sy)) = this.clips_ui.out_press.clone() else { return false };
+    let (x, y) = (f32::from(at.x), f32::from(at.y));
+    if (x - sx).abs().max((y - sy).abs()) < DRAG_START {
+        return true;
+    }
+    // Windows has the mouse until the drop: nothing here sees the button
+    // come up, so the press and any box end now.
+    let ui = &mut this.clips_ui;
+    ui.out_press = None;
+    ui.drag_start = None;
+    ui.dragging = false;
+    ui.press_on_item = false;
+    ui.swallow_click = false;
+    if let Some(h) = this.hover_preview.take() {
+        drop(h);
+    }
+    let paths = out_paths(this, &path, cx);
+    if !paths.is_empty() {
+        // Windows' drag runs its own message loop: start it once this mouse
+        // event is over, not inside it.
+        cx.spawn(async move |_, _| {
+            crate::win::drag_files(&paths);
+        })
+        .detach();
+    }
+    cx.notify();
+    true
 }
 
 /// Picks every clip in a month (or unpicks them when they're all picked).

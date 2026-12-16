@@ -9,7 +9,7 @@ use super::theme::*;
 use super::AppView;
 use crate::settings::{AutoUpload, CaptureMode, Codec, Hotkey, PRESETS};
 use crate::text_input::{Changed, Submitted, TextInput};
-use gpui::{relative, Animation, AnimationExt};
+use gpui::{Animation, AnimationExt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -1128,11 +1128,6 @@ fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&s
     row
 }
 
-/// An on/off switch.
-fn knob(on: bool) -> Div {
-    knob_for("", on)
-}
-
 /// An on/off switch whose knob slides across when `key` was just pressed.
 fn knob_for(key: &str, on: bool) -> Div {
     let (track, dot) = if on { (ACCENT, ON_ACCENT) } else { (BORDER_2, MUTED) };
@@ -1718,7 +1713,8 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             DROP_ROOM.with(|r| { r.borrow_mut().insert(id, below); });
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(button);
-    let list_h = options.len() as f32 * 34. + 10.;
+    // Past ten options the list scrolls.
+    let list_h = options.len().min(10) as f32 * 34. + 10.;
     let upwards = DROP_ROOM.with(|r| r.borrow().get(id).is_some_and(|&below| below < list_h + 48.));
     if open {
         let mut list = div()
@@ -1726,6 +1722,8 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             .flex()
             .flex_col()
             .min_w(px(240.))
+            .max_h(px(list_h))
+            .overflow_y_scroll()
             .p(px(4.))
             .rounded(px(10.))
             .bg(rgb(PANEL_2))
@@ -2155,6 +2153,10 @@ fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(hotkey_row(this, "Turn recording on / off", "Pauses the replay buffer", HotkeyField::ToggleRecording, hk.toggle_recording, cx))
                 .child(hotkey_row(this, "Teach auto-clip", "Press while a kill notice is on screen (see Auto-clipping)", HotkeyField::Teach, hk.teach, cx)),
         )
+        .child(group("In Luma").child(setting_row("Keyboard shortcuts", "Or press ? anywhere in Luma").child(button("show-shortcuts", "Show").on_click(cx.listener(|this, _, _, cx| {
+            this.shortcuts.set(true);
+            cx.notify();
+        })))))
         .into_any_element()
 }
 
