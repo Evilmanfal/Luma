@@ -481,6 +481,9 @@ impl Recorder {
     }
 
     pub fn stop(&self) {
+        if self.on_hold() {
+            crate::paths::log(format!("{}: buffer on hold let go ({:.0} s)", self.state.lock().game, self.buffered_secs()));
+        }
         if !self.running.swap(false, Ordering::Relaxed) {
             return;
         }

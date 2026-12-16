@@ -110,14 +110,12 @@ pub fn look(custom: &[(String, String)], unknown: bool, current: Option<u32>) ->
     Seen { game, front, current, closed }
 }
 
-/// How long the replay buffer is kept, on hold, for a game that went away:
-/// alt-tabbed out and minimized, between windows, or closed. No limit; only
-/// another game being played ends it. (Its memory is freed after a while, see
-/// `capture::FREE_AFTER`.)
-pub const HOLD: std::time::Duration = std::time::Duration::MAX;
-/// A game closed this long ago starts a new buffer when it's opened again:
-/// its first clip shouldn't begin with something from hours before.
-pub const REOPENED: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+/// How long the replay buffer is kept, on hold, once its game has closed (or
+/// has no window left: Roblox can leave a process behind for hours): time to
+/// save a last clip, or to open the game again and carry on. Then it's
+/// emptied, and its file deleted. A game that's only minimized is waited for
+/// without limit. (The memory is freed sooner, see `capture::FREE_AFTER`.)
+pub const HOLD: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// The same while something else waits on it: a full recording (which would
 /// go on that long after its game closed), or recording the desktop.
 pub const HOLD_SHORT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -379,8 +377,13 @@ mod hold_tests {
         assert_eq!(pid(&h.settle(Some(&a), &seen(Some(game("B", 2)), true, 1, false), HOLD, at(101))), Some(2));
         // Closed for good.
         h.settle(Some(&a), &gone, HOLD, at(200));
-        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(200 + 9 * 3600))), Some(1));
-        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD_SHORT, at(200 + 45))), None);
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(200 + 30 * 60 - 1))), Some(1));
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(200 + 30 * 60))), None);
+        // Minimized, its window is still there: no limit.
+        assert_eq!(pid(&h.settle(Some(&a), &seen(None, false, 1, true), HOLD, at(300))), Some(1));
+        assert_eq!(pid(&h.settle(Some(&a), &seen(None, false, 1, true), HOLD, at(300 + 9 * 3600))), Some(1));
+        h.settle(Some(&a), &gone, HOLD, at(40_000));
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD_SHORT, at(40_000 + 45))), None);
         // With nothing recorded, a game is picked up straight away.
         assert_eq!(pid(&h.settle(None, &seen(Some(a.clone()), false, 0, false), HOLD, at(300))), Some(1));
     }

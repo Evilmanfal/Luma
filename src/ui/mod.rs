@@ -1443,12 +1443,7 @@ impl AppView {
                 self.maybe_inject(g);
             }
             // The same game in a new process (Roblox going to another place) carries on.
-            let mut same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
-            if same && self.away_since.is_some_and(|t| t.elapsed() >= games::REOPENED) {
-                // Closed long ago and opened again: a new start.
-                self.recorder.stop();
-                same = false;
-            }
+            let same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
             self.game = game.clone();
             if !same {
                 self.game_since = crate::paths::unix_now();
@@ -1522,8 +1517,8 @@ impl AppView {
         };
         // The game is away (alt-tabbed out and minimized, between windows, or
         // closed): the buffer is kept as it is, and goes on when the game is
-        // back, however long that takes. Not under a full recording: that has
-        // to carry on (and `hold` is short then).
+        // back, however long that takes; closed, for up to `hold`. Not under a
+        // full recording: that has to carry on (and `hold` is short then).
         let full = self.recorder.session_running().is_some() || self.recorder.session_starting();
         let away = game_allowed
             && !full
