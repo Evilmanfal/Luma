@@ -79,11 +79,10 @@ fn source(name: &str) -> Option<String> {
         "user-plus" => stroke(r#"<circle cx="9" cy="8" r="4"/><path d="M2 20a7 7 0 0 1 14 0M19 8v6M16 11h6"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "plus" => stroke(r#"<path d="M12 5v14M5 12h14"/>"#),
-        // What's new: the replay ring, a palette, stacked layers, a drag out, a keyboard.
+        // What's new: the replay ring, a palette, stacked layers, a keyboard.
         "ring" => stroke(r#"<path d="M8 4.5A8 8 0 1 0 15 4"/><circle cx="12" cy="12" r="2.5"/>"#),
         "palette" => stroke(r#"<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 2-2s-1-1.5-1-2.5S14 15 15 15h2a4 4 0 0 0 4-4c0-4.4-4-8-9-8z"/><circle cx="7.5" cy="11" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="8.5" r="1"/>"#),
         "layers" => stroke(r#"<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>"#),
-        "drag-out" => stroke(r#"<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>"#),
         "keyboard" => stroke(r#"<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>"#),
         "deco-dragons" => dragons(DRAGON),
         "deco-dragon-lights" => dragons(DRAGON_LIGHTS),

@@ -13,8 +13,7 @@ from anywhere) from the latest release.
   and mic on separate tracks.
 - Has a library and an editor: trim, cut, set track volumes, and export at
   1080p or 720p.
-- Sorts clips into your own groups, and lets you drag clips straight into
-  Discord, a browser or a folder. Press `?` to see every shortcut.
+- Sorts clips into your own groups. Press `?` to see every shortcut.
 - Comes in 13 themes. Cyberpunk, Samurai, Anime and Noir also put their own
   symbol in Luma's logo, in the app and on the taskbar.
 - Works with Medal: sign in, browse, like, comment and upload. Clips from the

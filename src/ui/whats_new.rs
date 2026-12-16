@@ -73,7 +73,6 @@ fn icon_for(name: &str) -> &'static str {
         "ring" => "ring",
         "palette" => "palette",
         "layers" => "layers",
-        "drag-out" => "drag-out",
         "keyboard" => "keyboard",
         "film" => "film",
         "star" => "star",

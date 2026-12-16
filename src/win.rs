@@ -271,57 +271,6 @@ pub fn copy_file_to_clipboard(path: &str) -> bool {
     !h.is_null() && unsafe { set_clipboard(CF_HDROP, h) }
 }
 
-/// Drags files out of Luma, as Explorer does: into Discord, a browser's
-/// upload box, Explorer (which copies them) or any app that takes files.
-/// Windows draws the picture under the mouse. Returns when they're dropped
-/// (true) or the drag is called off.
-///
-/// It runs Windows' own drag loop, which handles the window's messages
-/// meanwhile, so it must not be called while GPUI is handling an event:
-/// spawn it.
-pub fn drag_files(paths: &[std::path::PathBuf]) -> bool {
-    use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
-    use windows::Win32::System::Ole::DROPEFFECT_COPY;
-    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{ILFree, SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
-    let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
-    for p in paths {
-        let w = wide(&p.to_string_lossy());
-        let mut id = std::ptr::null_mut();
-        if unsafe { SHParseDisplayName(windows::core::PCWSTR(w.as_ptr()), None, &mut id, 0, None) }.is_ok() && !id.is_null() {
-            ids.push(id);
-        }
-    }
-    if ids.is_empty() {
-        return false;
-    }
-    let dropped = (|| unsafe {
-        // Full paths from the desktop, so the files can be in different folders.
-        let list: Vec<*const ITEMIDLIST> = ids.iter().map(|i| *i as *const _).collect();
-        let data: IDataObject = SHCreateDataObject(None, Some(&list), None).ok()?;
-        // Apps that only read a plain file list (CF_HDROP) get one too.
-        let format = FORMATETC { cfFormat: CF_HDROP as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-        if data.QueryGetData(&format).is_err() {
-            let names: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let h = drop_files(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-            if !h.is_null() {
-                let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: windows::Win32::Foundation::HGLOBAL(h) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-                // Taken over by the data object (freed with it); freed here if it refused.
-                if data.SetData(&format, &medium, true).is_err() {
-                    windows_sys::Win32::Foundation::GlobalFree(h);
-                }
-            }
-        }
-        // Copy only: Luma's clips stay where they are.
-        Some(SHDoDragDrop(None, &data, None, DROPEFFECT_COPY).is_ok_and(|e| e != Default::default()))
-    })()
-    .unwrap_or(false);
-    for id in ids {
-        unsafe { ILFree(Some(id)) };
-    }
-    dropped
-}
-
 /// Puts text on the clipboard. Returns false when Windows refused it.
 pub fn copy_text_to_clipboard(text: &str) -> bool {
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};

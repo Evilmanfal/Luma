@@ -1,6 +1,6 @@
 //! Groups: the user's own sets of clips, like "Aces", "Funny" or "Ranked".
 //! A row of chips under the Clips page's filters shows one group at a time.
-//! Clips join from their menu, from Select, or by being dragged onto a chip.
+//! Clips join from their menu, or from Select.
 //! A new group pops in, a chip lights up when picked and ripples when clips
 //! join it, and the grid fades over to the group's clips.
 
@@ -8,9 +8,9 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui::{anchored, canvas, deferred, div, prelude::*, px, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ExternalPaths, Focusable, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Window};
+use gpui::{anchored, canvas, deferred, div, prelude::*, px, Animation, AnimationExt, AnyElement, Bounds, Context, Div, Focusable, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Window};
 
 use super::icons::icon;
 use super::settings_page::{animating, drop_in, mix};
@@ -27,18 +27,19 @@ pub struct GroupsUi {
     menu: Option<(String, Point<Pixels>)>,
     /// Delete was clicked once in that menu; a second click deletes.
     confirm_delete: bool,
-    /// The select bar's "Group" menu is open.
-    pick_open: bool,
-    /// Where the select bar's "Group" button is (its menu opens under it, or over it).
-    pick_btn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Which select bar's "Group" menu is open (the page's, or the one
+    /// floating at the bottom once it's scrolled away).
+    pick_open: Option<Bar>,
+    /// Where each select bar's "Group" button is (its menu opens under it, or over it).
+    pick_btn: [Rc<Cell<Option<Bounds<Pixels>>>>; 2],
     /// The window's height when the Clips page was last drawn.
     viewport_h: f32,
-    /// Groups made a moment ago (they pop in).
-    born: HashMap<String, u32>,
-    /// Groups that just got clips: a count, so each ripple plays anew.
-    pulse: HashMap<String, u32>,
-    /// The group picked before and now, and a count: those two chips fade over.
-    switch: Option<(Option<String>, Option<String>, u32)>,
+    /// Groups made a moment ago (they pop in): a count, so each plays anew, and when.
+    born: HashMap<String, (u32, Instant)>,
+    /// Groups that just got clips (a ripple): a count and when.
+    pulse: HashMap<String, (u32, Instant)>,
+    /// The group picked before and now, a count and when: those two chips fade over.
+    switch: Option<(Option<String>, Option<String>, u32, Instant)>,
     /// A count for every animation above, so each has its own id.
     n: u32,
 }
@@ -49,6 +50,14 @@ struct Naming {
     id: Option<String>,
     clips: Vec<PathBuf>,
     place: Place,
+}
+
+/// The select bar at the top of the Clips page, or the one floating at the
+/// bottom once that's scrolled away.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Bar {
+    Page,
+    Floating,
 }
 
 /// Where the name box shows.
@@ -92,6 +101,21 @@ impl GroupsUi {
         self.n = self.n.wrapping_add(1);
         self.n
     }
+
+    /// The floating select bar came or went: an open "Group" menu moves to
+    /// the bar that's showing.
+    pub fn bar_shown(&mut self, bar: Bar) {
+        if self.pick_open.is_some() {
+            self.pick_open = Some(bar);
+        }
+    }
+}
+
+/// An animation that started at `at` and is still playing (`time` long).
+/// Once over, nothing is animated: coming back to the page, or a click that
+/// changes the chips around it, doesn't play it again.
+fn playing<T>(entry: Option<&(T, Instant)>, time: Duration) -> Option<&T> {
+    entry.filter(|(_, at)| animating() && at.elapsed() < time).map(|(k, _)| k)
 }
 
 /// Shows only the clips in group `id` (None: every clip).
@@ -100,7 +124,7 @@ fn pick(this: &mut AppView, id: Option<String>) {
         return;
     }
     let n = this.groups_ui.next();
-    this.groups_ui.switch = Some((this.filter_group.clone(), id.clone(), n));
+    this.groups_ui.switch = Some((this.filter_group.clone(), id.clone(), n, Instant::now()));
     this.filter_group = id;
 }
 
@@ -109,7 +133,7 @@ fn add_to(this: &mut AppView, paths: &[PathBuf], id: &str, cx: &mut Context<AppV
     let n = this.library.set_in_group(paths, id, true);
     let name = this.library.group(id).map(|g| g.name.clone()).unwrap_or_default();
     let k = this.groups_ui.next();
-    this.groups_ui.pulse.insert(id.to_string(), k);
+    this.groups_ui.pulse.insert(id.to_string(), (k, Instant::now()));
     match n {
         0 => this.notify(if paths.len() == 1 { format!("Already in {name}") } else { format!("All already in {name}") }, true, cx),
         1 => this.notify(format!("Added to {name}"), true, cx),
@@ -141,7 +165,7 @@ pub fn submit_name(this: &mut AppView, window: &mut Window, cx: &mut Context<App
             None => {
                 let id = this.library.add_group(&name);
                 let k = this.groups_ui.next();
-                this.groups_ui.born.insert(id.clone(), k);
+                this.groups_ui.born.insert(id.clone(), (k, Instant::now()));
                 if naming.clips.is_empty() {
                     pick(this, Some(id));
                 } else {
@@ -160,7 +184,7 @@ pub fn submit_name(this: &mut AppView, window: &mut Window, cx: &mut Context<App
 
 /// Esc: closes the name box or a group menu. True if one was open.
 pub fn escape(this: &mut AppView) -> bool {
-    let open = this.groups_ui.naming.is_some() || this.groups_ui.menu.is_some() || this.groups_ui.pick_open;
+    let open = this.groups_ui.naming.is_some() || this.groups_ui.menu.is_some() || this.groups_ui.pick_open.is_some();
     close(this);
     open
 }
@@ -170,13 +194,13 @@ pub fn close(this: &mut AppView) {
     let ui = &mut this.groups_ui;
     ui.naming = None;
     ui.menu = None;
-    ui.pick_open = false;
+    ui.pick_open = None;
     ui.confirm_delete = false;
 }
 
 /// Select ended: its "Group" menu (and a name box in it) closes.
 pub fn close_pick(this: &mut AppView) {
-    this.groups_ui.pick_open = false;
+    this.groups_ui.pick_open = None;
     if this.groups_ui.naming.as_ref().is_some_and(|n| n.place == Place::Select) {
         this.groups_ui.naming = None;
     }
@@ -192,11 +216,6 @@ pub fn clip_menu_closed(this: &mut AppView) {
 /// A group was deleted, or a clip filter cleared: the page shows every clip.
 pub fn clear_filter(this: &mut AppView) {
     pick(this, None);
-}
-
-/// The paths among `dropped` that are clips in the library.
-fn library_paths(this: &AppView, dropped: &ExternalPaths) -> Vec<PathBuf> {
-    dropped.paths().iter().filter(|p| this.library.clips.iter().any(|c| &c.path == *p)).cloned().collect()
 }
 
 /// The name box, with the group's colour dot before it (the caller sets its
@@ -251,8 +270,7 @@ fn next_color(this: &AppView) -> u32 {
 }
 
 /// The Groups row: "All", a chip per group (with its clip count), and
-/// "New group". Right-click a chip for Rename, its colour and Delete; drop
-/// clips on it to add them.
+/// "New group". Right-click a chip for Rename, its colour and Delete.
 pub fn row(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     // A group that was deleted (or a filter for one that's gone): every clip.
     if this.filter_group.as_ref().is_some_and(|id| this.library.group(id).is_none()) {
@@ -290,9 +308,9 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
     let on = this.filter_group == id;
     let ui = &this.groups_ui;
     // Picked a moment ago, or left: it fades between its two looks.
-    let fade = ui.switch.as_ref().filter(|(from, to, _)| (from == &id || to == &id) && animating()).map(|s| s.2);
-    let born = g.and_then(|g| ui.born.get(&g.id).copied()).filter(|_| animating());
-    let ripple = g.and_then(|g| ui.pulse.get(&g.id).copied()).filter(|_| animating());
+    let fade = ui.switch.as_ref().filter(|(from, to, _, at)| (from == &id || to == &id) && animating() && at.elapsed() < LIGHT_TIME).map(|s| s.2);
+    let born = g.and_then(|g| playing(ui.born.get(&g.id), POP_TIME).copied());
+    let ripple = g.and_then(|g| playing(ui.pulse.get(&g.id), RIPPLE_TIME).copied());
     let lit_bg = if g.is_some() { mix(PANEL, color, 0.24) } else { PANEL_2 };
     let lit_border = if g.is_some() { color } else { TEXT };
     let look = move |d: Stateful<Div>, lit: f32| {
@@ -322,20 +340,9 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
         })
         .child(name)
         .child(div().text_color(rgb(MUTED)).font_weight(gpui::FontWeight::MEDIUM).child(n.to_string()))
-        // Clips dragged over a group light it; dropped, they join it.
+        // Right-click: Rename, its colour and Delete.
         .when_some(id.clone(), |d, gid| {
-            d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(lit_bg)).border_color(rgb(color)))
-                .on_drop(cx.listener({
-                    let gid = gid.clone();
-                    move |this, dropped: &ExternalPaths, _, cx| {
-                        let paths = library_paths(this, dropped);
-                        if !paths.is_empty() {
-                            add_to(this, &paths, &gid, cx);
-                            cx.notify();
-                        }
-                    }
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener({
+            d.on_mouse_down(MouseButton::Right, cx.listener({
                     let gid = gid.clone();
                     move |this, e: &MouseDownEvent, _, cx| {
                         super::clips::close_menus(this);
@@ -392,8 +399,7 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
     }
 }
 
-/// "New group": opens the name box in its place. Clips dropped on it start
-/// the new group.
+/// "New group": opens the name box in its place.
 fn new_chip(first: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
     div()
         .id("grp-new")
@@ -411,16 +417,9 @@ fn new_chip(first: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
-        .drag_over::<ExternalPaths>(|s, _, _, _| s.text_color(rgb(TEXT)).border_color(rgb(TEXT)))
         .child(icon("plus", 14., rgb(MUTED)))
         .child(if first { "New group" } else { "New" })
         .on_click(cx.listener(|this, _, window, cx| start_naming(this, None, Vec::new(), Place::Row, window, cx)))
-        .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-            let paths = library_paths(this, dropped);
-            if !paths.is_empty() {
-                start_naming(this, None, paths, Place::Row, window, cx);
-            }
-        }))
 }
 
 /// A group's right-click menu: Rename, its colour, and Delete.
@@ -541,7 +540,7 @@ fn group_lines(this: &AppView, paths: Vec<PathBuf>, place: Place, cx: &mut Conte
                         add_to(this, &paths, &gid, cx);
                     }
                     if place == Place::Select {
-                        this.groups_ui.pick_open = false;
+                        this.groups_ui.pick_open = None;
                     } else {
                         super::clips::close_menus(this);
                     }
@@ -588,14 +587,15 @@ pub fn clip_menu_lines(this: &AppView, c: &Clip, cx: &mut Context<AppView>) -> V
 
 /// The select bar's "Group" button and its menu: put the picked clips in a
 /// group (or take them out of one they're all in).
-pub fn select_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let open = this.groups_ui.pick_open;
-    let cell = this.groups_ui.pick_btn.clone();
-    let btn = button("sel-group", "Group")
+pub fn select_button(this: &mut AppView, bar: Bar, cx: &mut Context<AppView>) -> AnyElement {
+    // Only the bar it was opened from shows the menu (both bars can be drawn at once).
+    let open = this.groups_ui.pick_open == Some(bar);
+    let cell = this.groups_ui.pick_btn[bar as usize].clone();
+    let btn = button(if bar == Bar::Page { "sel-group" } else { "sel-group-float" }, "Group")
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.groups_ui.pick_open = !this.groups_ui.pick_open;
-            if !this.groups_ui.pick_open {
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.groups_ui.pick_open = if this.groups_ui.pick_open.is_some() { None } else { Some(bar) };
+            if this.groups_ui.pick_open.is_none() {
                 this.groups_ui.naming = None;
             }
             cx.notify();
@@ -620,14 +620,14 @@ pub fn select_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElemen
             .occlude()
             .children(lines)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.groups_ui.pick_open = false;
+                this.groups_ui.pick_open = None;
                 if this.groups_ui.naming.as_ref().is_some_and(|n| n.place == Place::Select) {
                     this.groups_ui.naming = None;
                 }
                 cx.notify();
             }));
         // Under the button, or over it when there isn't room below (the floating bar).
-        let b = this.groups_ui.pick_btn.get();
+        let b = this.groups_ui.pick_btn[bar as usize].get();
         let below = b.map(|b| this.groups_ui.viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
         let (corner, at) = match b {
             Some(b) if below < PICK_H + 24. => (gpui::Corner::BottomLeft, gpui::point(b.origin.x, b.origin.y - px(6.))),
@@ -650,8 +650,8 @@ pub fn dots(this: &AppView, c: &Clip) -> Option<Div> {
 
 /// The grid, fading over to the picked group's clips.
 pub fn grid_fade(this: &AppView, grid: AnyElement) -> AnyElement {
-    match this.groups_ui.switch.as_ref().filter(|_| animating()) {
-        Some((_, _, k)) => div()
+    match this.groups_ui.switch.as_ref().filter(|s| animating() && s.3.elapsed() < GRID_FADE_TIME) {
+        Some((_, _, k, _)) => div()
             .child(grid)
             .with_animation(SharedString::from(format!("grp-grid-{k}")), Animation::new(GRID_FADE_TIME), |d, t| {
                 let e = ease_out(t);
