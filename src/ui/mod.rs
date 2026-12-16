@@ -9,12 +9,14 @@ pub use discord_copy::self_test as discord_copy_self_test;
 mod coin;
 mod coin_gpu;
 mod editor;
+mod groups;
 mod images;
 pub mod mark;
 pub mod icons;
 mod medal_page;
 mod scroller;
 mod settings_page;
+mod shortcuts;
 pub mod theme;
 mod tray_menu;
 
@@ -103,6 +105,14 @@ pub struct AppView {
     /// The games the Clips page shows (empty: all of them).
     pub filter_games: Vec<String>,
     pub favorites_only: bool,
+    /// The keyboard shortcut sheet (press ?).
+    pub shortcuts: shortcuts::Sheet,
+    /// The group the Clips page shows (None: every clip).
+    pub filter_group: Option<String>,
+    /// The Groups row: its name box, menus and animations.
+    pub groups_ui: groups::GroupsUi,
+    /// The name box for a new or renamed group.
+    pub group_name: Entity<TextInput>,
     /// Only clips in folders added in Settings → Clips.
     pub external_only: bool,
     pub search: Entity<TextInput>,
@@ -384,6 +394,8 @@ impl AppView {
             cx.notify();
         })
         .detach();
+        let group_name = cx.new(|cx| TextInput::new(cx, "Group name", ""));
+        cx.subscribe_in(&group_name, window, |this: &mut AppView, _, _: &crate::text_input::Submitted, window, cx| groups::submit_name(this, window, cx)).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -428,6 +440,10 @@ impl AppView {
             inject_note: None,
             filter_games: Vec::new(),
             favorites_only: false,
+            filter_group: None,
+            shortcuts: Default::default(),
+            groups_ui: Default::default(),
+            group_name,
             external_only: false,
             search,
             games_open: false,
@@ -2801,6 +2817,22 @@ impl Render for AppView {
                     this.restart_app(cx);
                     return;
                 }
+                // ? shows every shortcut (not while typing: then it's text).
+                // While it's up, Esc or ? closes it and other keys wait.
+                let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref(), m.shift);
+                if this.shortcuts.is_open() {
+                    if e.keystroke.key == "escape" || question {
+                        this.shortcuts.set(false);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if question && !typing_now && !m.control && !m.alt {
+                    this.shortcuts.set(true);
+                    cx.notify();
+                    return;
+                }
                 // Alt+Left / Alt+Right: back and forward on the Medal page.
                 if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
                     match e.keystroke.key.as_str() {
@@ -2852,6 +2884,12 @@ impl Render for AppView {
                         }
                         _ => {}
                     }
+                    return;
+                }
+                // Esc closes a group's name box or menu.
+                if this.page == Page::Clips && e.keystroke.key == "escape" && groups::escape(this) {
+                    this.focus.focus(window);
+                    cx.notify();
                     return;
                 }
                 // Esc leaves a clip name being typed on the Clips page, unchanged.
@@ -2917,6 +2955,7 @@ impl Render for AppView {
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
             .children(toast)
+            .children(shortcuts::sheet(self, window, cx))
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }

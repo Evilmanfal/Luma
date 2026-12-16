@@ -2155,6 +2155,10 @@ fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(hotkey_row(this, "Turn recording on / off", "Pauses the replay buffer", HotkeyField::ToggleRecording, hk.toggle_recording, cx))
                 .child(hotkey_row(this, "Teach auto-clip", "Press while a kill notice is on screen (see Auto-clipping)", HotkeyField::Teach, hk.teach, cx)),
         )
+        .child(group("In Luma").child(setting_row("Keyboard shortcuts", "Or press ? anywhere in Luma").child(button("show-shortcuts", "Show").on_click(cx.listener(|this, _, _, cx| {
+            this.shortcuts.set(true);
+            cx.notify();
+        })))))
         .into_any_element()
 }
 

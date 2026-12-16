@@ -13,6 +13,8 @@ download `luma.exe` from the latest release and run it.
   and mic on separate tracks.
 - Has a library and an editor: trim, cut, set track volumes, and export at
   1080p or 720p.
+- Sorts clips into your own groups, and lets you drag clips straight into
+  Discord, a browser or a folder. Press `?` to see every shortcut.
 - Works with Medal: sign in, browse, like, comment and upload. Clips from the
   Medal app show up in Luma, and Luma's clips show up in Medal.
 
