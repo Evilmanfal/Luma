@@ -654,7 +654,12 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         enc.shut_down();
         result?;
         match grow.take() {
-            Some(size) => (w, h) = size,
+            Some(size) => {
+                (w, h) = size;
+                if ring.lock().start_converting() {
+                    super::join::catch_up(ring.clone());
+                }
+            }
             None => return Ok(()),
         }
     }

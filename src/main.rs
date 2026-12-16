@@ -76,7 +76,13 @@ fn record_test(args: &[String]) {
     // no window, saves one clip, prints what happened.
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let dir = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
-    let s = settings::load();
+    let mut s = settings::load();
+    // `--cfr`: every frame encoded, whether or not the screen changed (the most work).
+    if args.iter().any(|a| a == "--cfr") {
+        s.recording.vfr = false;
+    }
+    // `--clip <seconds>`: how much of it the clip takes (else all).
+    let clip: Option<u32> = args.iter().position(|a| a == "--clip").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
     // `--window <pid>`: record just that program's main window (as "Just the game" does).
     let source = match args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
         Some(pid) => match win::main_window_of(pid) {
@@ -94,6 +100,7 @@ fn record_test(args: &[String]) {
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
     rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 * 2 + 5 });
+    let mut saving = None;
     // `--session`: a full-length recording started right away (as the hotkey
     // does when nothing was recording yet), stopped after `secs`.
     if args.iter().any(|a| a == "--session") {
@@ -133,13 +140,22 @@ fn record_test(args: &[String]) {
         } else {
             secs
         };
-        rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
+        saving = Some((std::time::Instant::now(), rec.ring.lock().video_end().unwrap_or(0)));
+        rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: clip.unwrap_or(secs as u32), trigger: "test".into(), ..Default::default() });
     }
     while let Ok(ev) = rx.recv_blocking() {
         println!("{ev:?}");
         if matches!(ev, capture::RecorderEvent::ClipSaved { .. } | capture::RecorderEvent::Error(_)) {
             break;
         }
+    }
+    if let Some((asked, from)) = saving {
+        println!("saved after {:.1} s", asked.elapsed().as_secs_f64());
+        // Whether saving held up the recording going on meanwhile.
+        let r = rec.ring.lock();
+        let times: Vec<i64> = r.video.packets.iter().map(|p| p.time).filter(|t| *t >= from).collect();
+        let longest = times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        println!("recorded meanwhile: {} frames, longest step {:.0} ms", times.len(), longest as f64 / capture::ring::SEC as f64 * 1000.0);
     }
     println!("buffer bytes {}", rec.ring.lock().memory_bytes());
     rec.stop();

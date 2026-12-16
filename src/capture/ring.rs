@@ -159,6 +159,8 @@ pub struct Ring {
     /// Video from before the recording grew with the game's window, smaller:
     /// oldest first, each in its own format (see `retire_video`).
     older: Vec<Track>,
+    /// `join::catch_up` is making `older` fit.
+    converting: bool,
     pub system: Track,
     pub mic: Track,
     /// How much to keep (100 ns).
@@ -181,6 +183,24 @@ pub struct Ring {
     pub shifted: i64,
     id: u64,
     parked: Option<Parked>,
+}
+
+/// Some of the older video, for `join::catch_up`.
+pub struct Piece {
+    pub format: StreamFormat,
+    pub packets: Vec<Packet>,
+    /// What it has to become.
+    pub target: StreamFormat,
+    end: i64,
+    id: u64,
+    shifted: i64,
+}
+
+pub enum Next {
+    Piece(Piece),
+    /// Not now (on hold, or the new encoder has given nothing yet).
+    Wait,
+    Done,
 }
 
 /// Moves the bytes of a buffer on hold to a file in `dir`, freeing their
@@ -355,6 +375,61 @@ impl Ring {
             self.older.push(old);
         }
         true
+    }
+
+    /// Whether to start making the older video fit now (false: it's being done).
+    pub fn start_converting(&mut self) -> bool {
+        !self.older.is_empty() && !std::mem::replace(&mut self.converting, true)
+    }
+
+    pub fn stop_converting(&mut self) {
+        self.converting = false;
+    }
+
+    /// The newest `length` or so of the older video, to be made to fit the
+    /// recording's format (newest first: the oldest may be dropped by then).
+    pub fn next_piece(&mut self, length: i64) -> Next {
+        self.older.retain(|t| t.format.is_some() && !t.packets.is_empty());
+        let Some(last) = self.older.last() else {
+            self.converting = false;
+            return Next::Done;
+        };
+        let (Some(target), Some(format), Some(end)) = (&self.video.format, &last.format, last.newest_time()) else { return Next::Wait };
+        if self.held || self.resuming || self.parked.is_some() || self.video.packets.is_empty() {
+            return Next::Wait;
+        }
+        let keys = || last.packets.iter().enumerate().filter(|(_, p)| p.key);
+        let Some((from, _)) = keys().find(|(_, p)| p.time >= end - length).or_else(|| keys().last()) else {
+            // Nothing in it can be decoded.
+            self.older.pop();
+            return Next::Wait;
+        };
+        Next::Piece(Piece { format: format.clone(), packets: last.packets.iter().skip(from).cloned().collect(), target: target.clone(), end, id: self.id, shifted: self.shifted })
+    }
+
+    /// Puts a piece's converted `packets` in its place, at the start of the
+    /// recording's own video. Not if the buffer has moved on from it since.
+    pub fn put_piece(&mut self, piece: &Piece, packets: Vec<Packet>) {
+        let by = self.shifted - piece.shifted;
+        let size = |f: &StreamFormat| if let StreamFormat::Video { width, height, .. } = f { (*width, *height) } else { (0, 0) };
+        let (Some(start), Some(first)) = (piece.packets.first().map(|p| p.time + by), self.video.packets.front().map(|p| p.time)) else { return };
+        if self.id != piece.id || self.parked.is_some() || self.video.format.as_ref().map(size) != Some(size(&piece.target)) {
+            return;
+        }
+        let Some(old) = self.older.last_mut().filter(|t| t.newest_time() == Some(piece.end + by)) else { return };
+        while old.packets.back().is_some_and(|p| p.time >= start) {
+            old.bytes -= old.packets.pop_back().map(|p| p.data.len()).unwrap_or(0);
+        }
+        if old.packets.is_empty() {
+            self.older.pop();
+        }
+        for mut p in packets.into_iter().rev() {
+            p.time += by;
+            if p.time < first {
+                self.video.bytes += p.data.len();
+                self.video.packets.push_front(p);
+            }
+        }
     }
 
     /// When the video in the buffer starts and ends.
@@ -548,6 +623,48 @@ mod tests {
         assert!(r.older.is_empty());
         let end = r.video_end().unwrap();
         assert_eq!(widths(&r.snapshot(end - 30 * SEC, end).unwrap()).len(), 1);
+    }
+
+    /// The older video converted piece by piece, also across a hold.
+    #[test]
+    fn catches_up() {
+        let mut r = Ring::new(60, 0);
+        let mut t = 0;
+        let mut play = |r: &mut Ring, frames: i64| {
+            for _ in 0..frames {
+                r.add(0, pkt(t * SEC / 60, t % 60 == 0));
+                t += 1;
+            }
+        };
+        r.video.format = size(10);
+        play(&mut r, 12 * 60);
+        assert!(!r.start_converting(), "nothing to do");
+        r.retire_video();
+        assert!(r.start_converting() && !r.start_converting());
+        assert!(matches!(r.next_piece(5 * SEC), Next::Wait), "nothing from the new encoder yet");
+        r.video.format = size(100);
+        play(&mut r, 60);
+        let bytes = r.memory_bytes();
+        let Next::Piece(p) = r.next_piece(5 * SEC) else { panic!() };
+        assert_eq!(p.packets.len(), 300);
+        // Put in its place once, though it's been moved on meanwhile.
+        r.hold(true);
+        assert!(matches!(r.next_piece(5 * SEC), Next::Wait));
+        r.hold(false);
+        r.add(0, pkt(100 * SEC, true));
+        r.put_piece(&p, p.packets.clone());
+        r.put_piece(&p, p.packets.clone());
+        let mut pieces = 1;
+        while let Next::Piece(p) = r.next_piece(5 * SEC) {
+            r.put_piece(&p, p.packets.clone());
+            pieces += 1;
+        }
+        assert_eq!((pieces, r.older.len(), r.converting), (3, 0, false));
+        assert_eq!((r.video.packets.len(), r.memory_bytes()), (13 * 60 + 1, bytes + 10));
+        let times: Vec<i64> = r.video.packets.iter().map(|p| p.time).collect();
+        assert!(times.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= SEC / 60 + 1), "in order, no gap");
+        let c = r.snapshot(0, i64::MAX).unwrap();
+        assert!(c.before.is_empty(), "a clip has nothing left to convert");
     }
 
     #[test]
