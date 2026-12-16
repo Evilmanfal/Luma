@@ -154,6 +154,8 @@ pub fn sheet(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>)
         return None;
     }
     let notes = parse(notes_for(VERSION)?);
+    // No titled changes (notes written before titles): each line is a change.
+    let plain = notes.changes.is_empty();
     let n = notes.changes.len() + 1;
     if since.is_some_and(|s| s < if open { OPEN_TIME + STAGGER * n as u32 } else { CLOSE_TIME }) {
         window.request_animation_frame();
@@ -214,15 +216,12 @@ pub fn sheet(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>)
     }
     let also = (!notes.also.is_empty()).then(|| {
         let t = part(n - 1);
-        div()
-            .pt(px(16.))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .opacity(t)
-            .children(notes.also.into_iter().map(|line| div().text_size(px(13.)).line_height(px(19.)).text_color(rgb(MUTED)).child(line)))
+        let lines = div().flex().flex_col().opacity(t);
+        if plain {
+            lines.gap(px(10.)).children(notes.also.into_iter().map(|line| bullet(line, 15.)))
+        } else {
+            lines.pt(px(16.)).border_t_1().border_color(rgb(LINE)).gap(px(6.)).children(notes.also.into_iter().map(|line| div().text_size(px(13.)).line_height(px(19.)).text_color(rgb(MUTED)).child(line)))
+        }
     });
     let foot = div()
         .flex()
@@ -268,7 +267,7 @@ pub fn sheet(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>)
         .flex_col()
         .gap(px(24.))
         .child(head)
-        .child(list)
+        .when(!plain, |d| d.child(list))
         .children(also)
         .child(foot)
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -292,6 +291,19 @@ pub fn sheet(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>)
             .child(panel)
             .into_any_element(),
     )
+}
+
+/// One line of notes with a dot before it, at `size` px.
+fn bullet(line: String, size: f32) -> gpui::Div {
+    let lh = (size * 1.43).round();
+    div()
+        .flex()
+        .gap(px(10.))
+        .text_size(px(size))
+        .line_height(px(lh))
+        .text_color(rgb(SOFT))
+        .child(div().mt(px((lh - 4.) / 2.)).size(px(4.)).flex_none().rounded(px(99.)).bg(rgb(MUTED)))
+        .child(div().flex_1().min_w(px(0.)).child(line))
 }
 
 /// The heading of the list of updates in Settings → App.
@@ -326,16 +338,7 @@ pub fn history(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             }));
         let body = open.then(|| {
             let lines = notes.changes.into_iter().map(|(title, text, _)| format!("{title}: {text}")).chain(notes.also);
-            div().px(px(16.)).pb(px(16.)).flex().flex_col().gap(px(8.)).children(lines.map(|line| {
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(rgb(SOFT))
-                    .child(div().mt(px(8.)).size(px(4.)).flex_none().rounded(px(99.)).bg(rgb(MUTED)))
-                    .child(div().flex_1().min_w(px(0.)).child(line))
-            }))
+            div().px(px(16.)).pb(px(16.)).flex().flex_col().gap(px(8.)).children(lines.map(|line| bullet(line, 14.)))
         });
         list = list.child(div().rounded(px(12.)).border_1().border_color(rgb(BORDER)).bg(rgb(PANEL)).child(head).children(body));
     }
