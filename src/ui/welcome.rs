@@ -2,22 +2,27 @@
 //! steps with the settings that matter most, the same controls as in
 //! Settings. Every step can be skipped; Settings → App opens it again.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString, Window};
 
 use super::icons::icon;
 use super::settings_page::{self as page, HotkeyField};
-use super::theme::*;
+use super::theme::{self, *};
 use super::{AppView, Page};
 use crate::settings::PRESETS;
 
-/// Each step's icon, title and what it's for.
+/// Each step's icon (LOGO: Luma's mark), title and what it's for.
 const STEPS: &[(&str, &str, &str)] = &[
-    ("sparkle", "Welcome to Luma", "Press your hotkey while you play, and Luma saves what just happened."),
+    (LOGO, "Welcome to Luma", "Press your hotkey while you play, and Luma saves what just happened."),
     ("film", "How good should clips look?", "Higher looks sharper, but makes bigger files and asks more of your PC."),
     ("volume", "What should clips sound like?", "Game sound and your mic are kept apart, so you can change each one later."),
-    ("folder", "On this PC", "Where clips go, and how Luma starts and looks."),
+    ("folder", "On this PC", "Where clips go, and how Luma starts."),
+    (LOGO, "Pick a look", "You can change it any time in Settings."),
     ("check-circle", "You're ready", "Open a game and Luma starts recording on its own."),
 ];
+
+/// In STEPS: Luma's mark in place of an icon. It follows the theme, so on the
+/// theme step it shows the pick straight away.
+const LOGO: &str = "logo";
 
 /// Whether Luma has never run on this PC. (It saves its clip list every time
 /// it starts, so an update is never taken for a first start.)
@@ -118,8 +123,8 @@ fn body(this: &mut AppView, step: usize, cx: &mut Context<AppView>) -> Div {
             )
             .child(page::switch("welcome-start", "Start with Windows", "Waits in the tray, ready when you open a game", this.settings.app.launch_automatically, cx, |t| {
                 t.settings.app.launch_automatically = !t.settings.app.launch_automatically
-            }))
-            .child(page::setting_row("Theme", "").child(page::theme_dropdown(this, cx))),
+            })),
+        4 => themes(this, cx),
         _ => {
             let length = length(this.settings.recording.clip_seconds);
             let row = |mark: &'static str| div().flex().items_center().gap(px(14.)).py(px(14.)).border_t_1().border_color(rgb(LINE)).text_size(px(14.)).child(icon(mark, 18., rgb(ACCENT)));
@@ -142,7 +147,39 @@ fn body(this: &mut AppView, step: usize, cx: &mut Context<AppView>) -> Div {
     }
 }
 
-pub fn render(this: &mut AppView, window: &Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+/// Every theme as a card in its own colours; a click puts it on.
+fn themes(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let now = this.settings.app.theme.clone();
+    theme::THEMES.iter().fold(div().flex().flex_wrap().gap(px(8.)), |grid, t| {
+        let on = now == t.key;
+        // "Luma (default)" is just Luma here.
+        let name = t.name.trim_end_matches(" (default)");
+        grid.child(
+            div()
+                .id(SharedString::from(format!("welcome-theme-{}", t.key)))
+                .w(px(140.))
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .rounded(px(12.))
+                .bg(gpui::rgb(t.panel))
+                .border_2()
+                .border_color(if on { rgb(ACCENT) } else { gpui::rgb(t.border) })
+                .cursor_pointer()
+                .hover(|s| s.border_color(gpui::rgb(t.accent)))
+                .child(div().size(px(14.)).flex_none().rounded_full().bg(gpui::rgb(t.accent)))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(t.text)).truncate().child(name))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.app.theme = t.key.to_string();
+                    this.save_settings(cx);
+                })),
+        )
+    })
+}
+
+pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     let step = this.welcome?.min(STEPS.len() - 1);
     let last = step + 1 == STEPS.len();
     let (mark, title, text) = STEPS[step];
@@ -182,7 +219,15 @@ pub fn render(this: &mut AppView, window: &Window, cx: &mut Context<AppView>) ->
                 .flex()
                 .items_center()
                 .gap(px(16.))
-                .child(div().size(px(48.)).flex_none().rounded(px(14.)).bg(rgba(0xf4f1ec10)).flex().items_center().justify_center().child(icon(mark, 22., rgb(ACCENT))))
+                .child(if mark == LOGO {
+                    let slot = div().size(px(48.)).flex_none();
+                    match super::mark_picture(window, 48.) {
+                        Some(picture) => slot.child(gpui::img(picture).size_full()),
+                        None => slot,
+                    }
+                } else {
+                    div().size(px(48.)).flex_none().rounded(px(14.)).bg(rgba(0xf4f1ec10)).flex().items_center().justify_center().child(icon(mark, 22., rgb(ACCENT)))
+                })
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.)).child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child(title)).child(muted(text))),
         )
         .child(div().id(("welcome-body", step)).flex_1().min_h(px(0.)).mt(px(22.)).overflow_y_scroll().child(page::drop_in(body, &format!("welcome-{step}"))))

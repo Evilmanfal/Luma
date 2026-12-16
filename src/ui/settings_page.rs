@@ -1672,7 +1672,7 @@ fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
 }
 
 /// Settings → App → Theme.
-pub(super) fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
+fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let mut opts: Vec<(String, String)> = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
     opts.push(("Custom".to_string(), super::theme::CUSTOM_KEY.to_string()));
     // A kit is only listed while it's on: it's found, not picked.
