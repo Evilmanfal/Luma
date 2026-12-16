@@ -535,6 +535,7 @@ impl Recorder {
             return;
         }
         let me = self.clone();
+        crate::paths::log(format!("clip asked for ({}): {} s, {:.0} s in the buffer", req.trigger, req.before, self.buffered_secs()));
         // On hold, "now" is where the buffer stopped.
         let (at, shifted) = {
             let r = self.ring.lock();
@@ -553,6 +554,7 @@ impl Recorder {
             let clip = ring.snapshot(at - req.before as i64 * SEC, at + req.after as i64 * SEC);
             drop(ring);
             let Some(clip) = clip else {
+                crate::paths::log(format!("no clip: nothing between {:.1} and {:.1} s in the buffer", (at - req.before as i64 * SEC) as f64 / SEC as f64, at as f64 / SEC as f64));
                 let _ = me.events.try_send(RecorderEvent::Error("Nothing recorded yet".into()));
                 return;
             };
