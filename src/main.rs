@@ -345,6 +345,34 @@ fn main() {
         record_test(&args);
         return;
     }
+    // `luma --overlay-test`: the notices of a clip being saved, for a look at them.
+    if args.get(1).map(|s| s.as_str()) == Some("--overlay-test") {
+        let o = overlay::Overlay::start(true, 1);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let id = o.clip("Saving clip…", "Test", "2:30");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        o.clip_update(id, "Clip saved", "Test", "2:31");
+        std::thread::sleep(std::time::Duration::from_millis(5000));
+        return;
+    }
+    // `luma --mux-bench <clip.mp4> <folder>`: writes a clip again as if it were in the buffer, timed.
+    if args.get(1).map(|s| s.as_str()) == Some("--mux-bench") {
+        capture::mf::init_thread();
+        let (Some(from), Some(dir)) = (args.get(2), args.get(3)) else { return };
+        match capture::mux::read_mp4(std::path::Path::new(from)) {
+            Ok(clip) => {
+                let bytes: usize = clip.video.1.iter().chain(clip.audio.iter().flat_map(|a| &a.1)).map(|p| p.data.len()).sum();
+                println!("{:.1} s, {} pictures, {} sounds, {:.0} MB", clip.duration as f64 / 1e7, clip.video.1.len(), clip.audio.iter().map(|a| a.1.len()).sum::<usize>(), bytes as f64 / 1e6);
+                for i in 0..3 {
+                    let t = std::time::Instant::now();
+                    let r = capture::mux::write_mp4(&std::path::Path::new(dir).join(format!("bench{i}.mp4")), &clip);
+                    println!("{r:?} in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Err(e) => println!("{e:#}"),
+        }
+        return;
+    }
     // `luma --medal-get <api path> <out.json>`: saves one Medal API reply (signed in) for debugging.
     if args.get(1).map(|s| s.as_str()) == Some("--medal-get") {
         let c = medal::Client::new();

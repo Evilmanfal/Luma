@@ -1569,6 +1569,10 @@ impl AppView {
             let label = plan.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ");
             if self.settings.game(&plan.game).autoclip {
                 let title = if self.settings.autoclip.title_from_events { plan.events.last().map(|e| e.1.clone()).unwrap_or_default() } else { String::new() };
+                let notice = self.recorder.is_recording().then(|| {
+                    self.play(Alert::AutoClip);
+                    self.overlay.clip("Saving clip…", format!("{label} · auto-clip"), duration((plan.before as f64).min(self.recorder.buffered_secs())))
+                });
                 self.recorder.save_clip(
                     self.clips_dir(),
                     ClipRequest {
@@ -1579,6 +1583,7 @@ impl AppView {
                         events: plan.events,
                         name_pattern: self.settings.storage.file_name.clone(),
                         title,
+                        notice,
                     },
                 );
                 crate::paths::log(format!("auto-clip: {label}"));
@@ -1760,7 +1765,11 @@ impl AppView {
             self.notify("Not recording right now", false, cx);
             return;
         }
-        let req = self.request(trigger, seconds, 0);
+        let mut req = self.request(trigger, seconds, 0);
+        // Said at once: what's in the clip is settled the moment it's asked for.
+        self.play(Alert::ClipSaved);
+        let game = if req.game.is_empty() { "Desktop".to_string() } else { req.game.clone() };
+        req.notice = Some(self.overlay.clip("Saving clip…", game, duration((seconds as f64).min(self.recorder.buffered_secs()))));
         self.recorder.save_clip(self.clips_dir(), req);
     }
 
@@ -1805,7 +1814,13 @@ impl AppView {
                 } else {
                     game
                 };
-                let id = self.overlay.clip(what, detail, duration(secs));
+                let id = match request.notice {
+                    Some(id) => {
+                        self.overlay.clip_update(id, what, detail, duration(secs));
+                        id
+                    }
+                    None => self.overlay.clip(what, detail, duration(secs)),
+                };
                 // The notice shows a placeholder until the thumbnail is made.
                 let overlay = self.overlay.clone();
                 let thumb_of = path.clone();
@@ -1815,12 +1830,15 @@ impl AppView {
                         overlay.thumb(id, t);
                     }
                 });
-                self.play(match request.trigger.as_str() {
-                    "bookmark" => Alert::ClipSaved,
-                    "session" => Alert::SessionStop,
-                    _ if auto => Alert::AutoClip,
-                    _ => Alert::ClipSaved,
-                });
+                // (With a notice, it sounded when it was asked for.)
+                if request.notice.is_none() {
+                    self.play(match request.trigger.as_str() {
+                        "bookmark" => Alert::ClipSaved,
+                        "session" => Alert::SessionStop,
+                        _ if auto => Alert::AutoClip,
+                        _ => Alert::ClipSaved,
+                    });
+                }
                 let up = match self.settings.upload.auto_upload {
                     AutoUpload::Off => false,
                     AutoUpload::All => request.trigger != "session",

@@ -163,6 +163,7 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             w.WriteSample(stream, &s)?;
             last_time = last_time.max(t + p.dur);
         }
+        let stopped = std::time::Instant::now();
         if t0.is_none() {
             // Never started: no file.
             drop(w);
@@ -175,6 +176,7 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
         if let Err(e) = super::mux::name_audio_tracks(&tmp, &added) {
             crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
         }
+        crate::paths::log(format!("full recording saved in {:.2} s", stopped.elapsed().as_secs_f64()));
     }
     std::fs::rename(&tmp, &path)?;
     Ok((path, last_time as f64 / 1e7))

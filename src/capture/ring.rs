@@ -432,6 +432,11 @@ impl Ring {
         }
     }
 
+    /// Whether everything up to `at` is in: the encoders run a little behind.
+    pub fn complete_to(&self, at: i64) -> bool {
+        self.video_end().is_some_and(|end| end >= at) && [&self.system, &self.mic].iter().all(|t| t.format.is_none() || t.newest_time().is_none_or(|end| end >= at))
+    }
+
     /// When the video in the buffer starts and ends.
     pub fn video_start(&self) -> Option<i64> {
         self.older.iter().chain([&self.video]).find_map(|t| t.packets.front()).map(|p| p.time)

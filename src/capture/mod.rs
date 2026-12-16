@@ -54,6 +54,8 @@ pub struct ClipRequest {
     pub name_pattern: String,
     /// Used for {event} in the name and as the clip's title.
     pub title: String,
+    /// The overlay's notice from when it was asked for, to be updated.
+    pub notice: Option<u64>,
 }
 
 /// Everything a recording start needs.
@@ -548,8 +550,18 @@ impl Recorder {
             if req.after > 0 {
                 std::thread::sleep(Duration::from_secs(req.after as u64));
             }
-            // Let the encoder flush the last frames.
-            std::thread::sleep(Duration::from_millis(300));
+            let asked = Instant::now();
+            // The last pictures and sound are still being encoded: until
+            // they're in (nothing comes from a still screen, or on hold).
+            while asked.elapsed() < Duration::from_millis(300) {
+                let r = me.ring.lock();
+                if r.held_at().is_some() || r.complete_to(at + r.shifted - shifted + req.after as i64 * SEC) {
+                    break;
+                }
+                drop(r);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waited = asked.elapsed();
             me.move_buffer_back();
             let ring = me.ring.lock();
             // (It may have come off hold, and moved on, since.)
@@ -569,6 +581,7 @@ impl Recorder {
             let clip = if clip.before.is_empty() { clip } else { me.joined(clip) };
             match mux::write_mp4(&path, &clip) {
                 Ok(()) => {
+                    crate::paths::log(format!("clip saved in {:.2} s ({:.2} s for the last pictures)", asked.elapsed().as_secs_f64(), waited.as_secs_f64()));
                     let mut req = req;
                     req.events.retain(|(t, _)| *t >= 0.0);
                     let _ = me.events.try_send(RecorderEvent::ClipSaved { path, request: req });
