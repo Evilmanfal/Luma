@@ -93,7 +93,7 @@ fn record_test(args: &[String]) {
     };
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
-    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 * 2 + 5 });
     // `--session`: a full-length recording started right away (as the hotkey
     // does when nothing was recording yet), stopped after `secs`.
     if args.iter().any(|a| a == "--session") {
@@ -103,6 +103,36 @@ fn record_test(args: &[String]) {
         rec.toggle_session(dir, req);
     } else {
         std::thread::sleep(std::time::Duration::from_secs(secs));
+        // `--then <pid>`: then that program's window for as long again, as when
+        // a game gets a new window; the clip should hold both halves.
+        let then = args.iter().position(|a| a == "--then").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()).and_then(win::main_window_of);
+        let secs = if let Some(h) = then {
+            // (On hold for as long in between, as while the game is away.)
+            // Its memory freed after 2 s rather than 10 minutes.
+            capture::FREE_AFTER.store(2, std::sync::atomic::Ordering::Relaxed);
+            let state = |when: &str| {
+                let secs = rec.buffered_secs();
+                let r = rec.ring.lock();
+                println!("{when}: {secs:.1} s, {} KB in memory, in a file: {}", r.memory_bytes() / 1000, r.is_parked());
+            };
+            state("before");
+            for _ in 0..secs {
+                rec.hold(true);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            state("on hold");
+            while rec.on_hold() {
+                rec.hold(false);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            state("back");
+            rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::Window(h), game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+            println!("after: {:.1} s in the buffer", rec.buffered_secs());
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            secs * 2
+        } else {
+            secs
+        };
         rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
     }
     while let Ok(ev) = rx.recv_blocking() {

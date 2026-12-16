@@ -1,5 +1,7 @@
 //! Knows which running program is a game, so recording can follow it.
 
+use std::time::Instant;
+
 use crate::win;
 
 /// A game Luma recognises by its exe.
@@ -85,6 +87,97 @@ pub struct RunningGame {
     pub events: EventSource,
 }
 
+/// What one look at the running programs found (see `GameHold`).
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// The game to record, if any: the one in front, else another.
+    pub game: Option<RunningGame>,
+    /// It's the program in front.
+    pub front: bool,
+    /// The game being recorded when the look was made: its process, and
+    /// whether that has a window.
+    pub current: Option<(u32, bool)>,
+    /// The game being recorded isn't running any more.
+    pub closed: bool,
+}
+
+/// Looks for a game, and at how the one being recorded (`current`) is doing.
+pub fn look(custom: &[(String, String)], unknown: bool, current: Option<u32>) -> Seen {
+    let game = detect(custom, unknown);
+    let front = game.as_ref().is_some_and(|g| win::window_pid(win::foreground()) == g.pid);
+    let current = current.map(|pid| (pid, win::main_window_of(pid).is_some()));
+    let closed = current.is_some_and(|(pid, window)| !window && !win::processes().iter().any(|p| p.pid == pid));
+    Seen { game, front, current, closed }
+}
+
+/// How long the replay buffer is kept, on hold, for a game that went away:
+/// alt-tabbed out and minimized, between windows, or closed. No limit; only
+/// another game being played ends it. (Its memory is freed after a while, see
+/// `capture::FREE_AFTER`.)
+pub const HOLD: std::time::Duration = std::time::Duration::MAX;
+/// A game closed this long ago starts a new buffer when it's opened again:
+/// its first clip shouldn't begin with something from hours before.
+pub const REOPENED: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+/// The same while something else waits on it: a full recording (which would
+/// go on that long after its game closed), or recording the desktop.
+pub const HOLD_SHORT: std::time::Duration = std::time::Duration::from_secs(45);
+/// How long another open game must be in front before it's recorded instead.
+pub const SWITCH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Decides when the game being recorded really changed. Going by each look
+/// alone, every alt-tab between two open games, and every moment a game had
+/// no window, emptied the replay buffer.
+#[derive(Default)]
+pub struct GameHold {
+    /// Since when the recorded game has been without a window, or closed.
+    gone: Option<Instant>,
+    /// Another game in front: its process, and since when.
+    rival: Option<(u32, Instant)>,
+}
+
+impl GameHold {
+    /// The game to record now, given the one recorded until now.
+    /// `hold`: how long one that's gone is waited for.
+    pub fn settle(&mut self, recorded: Option<&RunningGame>, seen: &Seen, hold: std::time::Duration, now: Instant) -> Option<RunningGame> {
+        let next = self.next(recorded, seen, hold, now);
+        if next.as_ref().map(|g| g.pid) != recorded.map(|g| g.pid) {
+            *self = GameHold::default();
+        }
+        next
+    }
+
+    fn next(&mut self, recorded: Option<&RunningGame>, seen: &Seen, hold: std::time::Duration, now: Instant) -> Option<RunningGame> {
+        let Some(old) = recorded else { return seen.game.clone() };
+        if seen.game.as_ref().is_some_and(|g| g.pid == old.pid) {
+            *self = GameHold::default();
+            return seen.game.clone();
+        }
+        // (A look made before the game changed says nothing about this one.)
+        let here = seen.current.map(|(pid, window)| pid != old.pid || window).unwrap_or(true);
+        if here {
+            // Still open: only another game that stays in front takes over.
+            self.gone = None;
+            let Some(new) = seen.game.as_ref().filter(|_| seen.front) else {
+                self.rival = None;
+                return Some(old.clone());
+            };
+            let since = self.rival.filter(|(pid, _)| *pid == new.pid).map(|(_, at)| at).unwrap_or(now);
+            self.rival = Some((new.pid, since));
+            return Some(if now.duration_since(since) >= SWITCH { new.clone() } else { old.clone() });
+        }
+        self.rival = None;
+        let since = *self.gone.get_or_insert(now);
+        // The same game back in a new process, or another one being played.
+        if let Some(new) = seen.game.as_ref().filter(|g| g.window.is_some() && (g.name == old.name || seen.front)) {
+            return Some(new.clone());
+        }
+        if now.duration_since(since) < hold {
+            return Some(old.clone());
+        }
+        seen.game.clone()
+    }
+}
+
 /// User-added games (exe → display name), kept in settings.
 /// The game being played: a known one, one you added, or (with `unknown`)
 /// any full-screen program that isn't a browser, player or the like.
@@ -123,7 +216,8 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
         found.push(RunningGame { name, exe, pid: p.pid, window, anti_cheat, events });
     }
     // Prefer the game in front; known games before launcher-found ones.
-    found.sort_by_key(|g| if g.pid == fg_pid { 0 } else { 1 });
+    // (Then ones with a window: Roblox can leave an old process behind without one.)
+    found.sort_by_key(|g| (g.pid != fg_pid, g.window.is_none()));
     installed.sort_by_key(|g| if g.pid == fg_pid { 0 } else { 1 });
     if found.is_empty() {
         if let Some(g) = installed.first() {
@@ -232,4 +326,62 @@ pub fn fullscreen_foreground() -> Option<(u32, win::Hwnd)> {
     let (mx, my, mw, mh) = win::monitor_rect_of(fg);
     let pid = win::window_pid(fg);
     (x <= mx && y <= my && w >= mw && h >= mh && pid != std::process::id()).then_some((pid, fg))
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn game(name: &str, pid: u32) -> RunningGame {
+        RunningGame { name: name.into(), exe: String::new(), pid, window: Some(1), anti_cheat: true, events: EventSource::None }
+    }
+
+    fn seen(game: Option<RunningGame>, front: bool, current: u32, window: bool) -> Seen {
+        Seen { game, front, current: Some((current, window)), closed: false }
+    }
+
+    fn pid(g: &Option<RunningGame>) -> Option<u32> {
+        g.as_ref().map(|g| g.pid)
+    }
+
+    #[test]
+    fn alt_tab_between_two_games() {
+        let (a, b, t) = (game("A", 1), game("B", 2), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut h = GameHold::default();
+        // Over to B for ten seconds and back, again and again: still A.
+        for round in 0..5 {
+            for s in 0..10 {
+                assert_eq!(pid(&h.settle(Some(&a), &seen(Some(b.clone()), true, 1, true), HOLD, at(round * 20 + s))), Some(1));
+            }
+            assert_eq!(pid(&h.settle(Some(&a), &seen(Some(a.clone()), true, 1, true), HOLD, at(round * 20 + 10))), Some(1));
+        }
+        // To the desktop, with B only open behind: still A, however long.
+        assert_eq!(pid(&h.settle(Some(&a), &seen(Some(b.clone()), false, 1, true), HOLD, at(900))), Some(1));
+        // B played for real.
+        assert_eq!(pid(&h.settle(Some(&a), &seen(Some(b.clone()), true, 1, true), HOLD, at(1000))), Some(1));
+        assert_eq!(pid(&h.settle(Some(&a), &seen(Some(b.clone()), true, 1, true), HOLD, at(1015))), Some(2));
+    }
+
+    #[test]
+    fn window_or_game_gone_for_a_moment() {
+        let (a, t) = (game("A", 1), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let gone = seen(None, false, 1, false);
+        let mut h = GameHold::default();
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(0))), Some(1));
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(29))), Some(1));
+        // Back as a new process (Roblox joining another place): at once.
+        assert_eq!(pid(&h.settle(Some(&a), &seen(Some(game("A", 7)), false, 1, false), HOLD, at(29))), Some(7));
+        // Another game opened after closing it: at once too, when it's in front.
+        h.settle(Some(&a), &gone, HOLD, at(100));
+        assert_eq!(pid(&h.settle(Some(&a), &seen(Some(game("B", 2)), true, 1, false), HOLD, at(101))), Some(2));
+        // Closed for good.
+        h.settle(Some(&a), &gone, HOLD, at(200));
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD, at(200 + 9 * 3600))), Some(1));
+        assert_eq!(pid(&h.settle(Some(&a), &gone, HOLD_SHORT, at(200 + 45))), None);
+        // With nothing recorded, a game is picked up straight away.
+        assert_eq!(pid(&h.settle(None, &seen(Some(a.clone()), false, 0, false), HOLD, at(300))), Some(1));
+    }
 }

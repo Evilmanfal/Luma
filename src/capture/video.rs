@@ -48,6 +48,11 @@ pub fn subtype(c: Codec) -> windows::core::GUID {
 /// event detection, and some live numbers for the UI.
 #[derive(Default)]
 pub struct VideoShared {
+    /// Something else to capture from now on, without starting over: the
+    /// game's new window (see `Recorder::start`).
+    pub switch_to: Mutex<Option<Source>>,
+    /// The buffer is on hold: nothing is captured or encoded meanwhile.
+    pub held: AtomicBool,
     pub frames: AtomicU64,
     pub encoder_name: Mutex<String>,
     pub size: Mutex<(u32, u32)>,
@@ -251,10 +256,7 @@ impl Encoder {
         if ring.video.packets.is_empty() && !key {
             return Ok(());
         }
-        let keep = ring.keep;
-        let p = Packet { data, time, dur, key };
-        ring.send_tap(0, &p);
-        ring.video.push(p, keep);
+        ring.add(0, Packet { data, time, dur, key });
         Ok(())
     }
 }
@@ -341,7 +343,19 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     let mut kbm_failed = false;
     let mut composite: Option<ID3D11Texture2D> = None;
 
+    // What to capture next, when to (re)try, and how often that failed.
+    let mut switching: Option<(Source, Instant, u32)> = None;
+
     let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
+        if shared.held.load(Ordering::Relaxed) {
+            while shared.held.load(Ordering::Relaxed) {
+                if !running.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+        }
         // Wait for this frame's moment, then take whatever the screen shows now.
         let due = Duration::from_nanos((*index * frame_dur * 100) as u64);
         let now = clock.elapsed();
@@ -354,6 +368,25 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
                 super::WOKE_UP.store(true, Ordering::Relaxed);
             }
             *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+        }
+        if let Some(to) = shared.switch_to.lock().take() {
+            switching = Some((to, Instant::now(), 0u32));
+        }
+        // The old picture stays until the new window's first frame.
+        if let Some((to, at, tries)) = switching.filter(|(_, at, _)| *at <= Instant::now()) {
+            match Capture::new(&gpu, to, cfg.cursor) {
+                Ok(c) => {
+                    capture = c;
+                    switching = None;
+                }
+                Err(e) if tries < 10 => {
+                    if tries == 0 {
+                        crate::paths::log(format!("couldn't follow the game to {to:?} yet: {e:#}"));
+                    }
+                    switching = Some((to, at + Duration::from_secs(1), tries + 1));
+                }
+                Err(e) => return Err(e.context("capture the game's new window")),
+            }
         }
         let mut fresh = capture.latest(&gpu, frame_tex)?;
         if cfg.vfr {

@@ -127,6 +127,27 @@ impl Track {
     }
 }
 
+/// The packets' bytes, moved out to a file while the buffer is on hold for
+/// long. The file goes with it.
+pub struct Parked {
+    path: std::path::PathBuf,
+    /// Each packet's size, in the order they're in the file: video, system, mic.
+    lens: Vec<usize>,
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A different number for every buffer, so a file made from one that has
+/// been emptied since is never taken for the new one's.
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default)]
 pub struct Ring {
     pub video: Track,
@@ -141,6 +162,91 @@ pub struct Ring {
     /// recording waits for these before it lays out its file.
     pub expect_system: bool,
     pub expect_mic: bool,
+    /// On hold (the game is away): nothing is added, so nothing is pushed
+    /// out either. See `hold`.
+    held: bool,
+    /// Off hold again, until the first picture that can follow on.
+    resuming: bool,
+    /// Sound from before this moment isn't added (it's from the time away).
+    resumed_at: i64,
+    /// How far the packets have been moved on in all, to close such gaps.
+    pub shifted: i64,
+    id: u64,
+    parked: Option<Parked>,
+}
+
+/// Moves the bytes of a buffer on hold to a file in `dir`, freeing their
+/// memory (times and keyframes stay). Writes without keeping the buffer locked.
+pub fn park(ring: &parking_lot::Mutex<Ring>, dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let (id, data) = {
+        let r = ring.lock();
+        if !r.held || r.parked.is_some() {
+            return Ok(());
+        }
+        (r.id, r.packets().map(|p| p.data.clone()).collect::<Vec<_>>())
+    };
+    std::fs::create_dir_all(dir)?;
+    let parked = Parked { path: dir.join(format!("buffer-{}-{id}.tmp", std::process::id())), lens: data.iter().map(|d| d.len()).collect() };
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&parked.path)?);
+    for d in &data {
+        f.write_all(d)?;
+    }
+    f.into_inner().map_err(|e| e.into_error())?;
+    let mut r = ring.lock();
+    let r = &mut *r;
+    if r.id == id && r.held {
+        let none = Data::copy_from(&[]);
+        for t in [&mut r.video, &mut r.system, &mut r.mic] {
+            t.packets.iter_mut().for_each(|p| p.data = none.clone());
+            t.bytes = 0;
+        }
+        r.parked = Some(parked);
+    }
+    Ok(())
+}
+
+/// Brings a parked buffer's bytes back. If the file can't be read, the
+/// buffer is emptied: it starts over, as if nothing had been kept.
+pub fn unpark(ring: &parking_lot::Mutex<Ring>) -> std::io::Result<()> {
+    let (id, path, lens) = {
+        let r = ring.lock();
+        let Some(p) = &r.parked else { return Ok(()) };
+        (r.id, p.path.clone(), p.lens.clone())
+    };
+    let read = std::fs::read(&path).and_then(|all| if all.len() == lens.iter().sum::<usize>() { Ok(all) } else { Err(std::io::Error::other("the buffer's file is the wrong size")) });
+    let mut at = 0;
+    let data: std::io::Result<Vec<Data>> = read.map(|all| {
+        lens.iter()
+            .map(|n| {
+                at += n;
+                Data::copy_from(&all[at - n..at])
+            })
+            .collect()
+    });
+    let mut r = ring.lock();
+    let r = &mut *r;
+    if r.id != id {
+        return Ok(());
+    }
+    r.parked = None;
+    match data {
+        Ok(data) => {
+            let mut data = data.into_iter();
+            for t in [&mut r.video, &mut r.system, &mut r.mic] {
+                t.bytes = 0;
+                for p in t.packets.iter_mut() {
+                    p.data = data.next().unwrap_or_else(|| Data::copy_from(&[]));
+                    t.bytes += p.data.len();
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            r.clear();
+            Err(e)
+        }
+    }
 }
 
 impl Ring {
@@ -159,16 +265,79 @@ impl Ring {
     pub fn new(keep_secs: u32, video_bitrate: u32) -> Self {
         // Keep a little more than asked so a clip can start on a keyframe.
         let secs = keep_secs as usize + 3;
-        let mut ring = Ring { keep: secs as i64 * SEC, ..Default::default() };
+        let mut ring = Ring { keep: secs as i64 * SEC, id: next_id(), ..Default::default() };
         ring.video.max_bytes = (2 * secs * video_bitrate as usize / 8).max(64_000_000);
         ring
+    }
+
+    /// Puts the buffer on hold, or takes it off: what comes in meanwhile is
+    /// left out, and what's there moves on by as long, so a clip goes
+    /// straight from the last moment before to the first one after.
+    pub fn hold(&mut self, on: bool) {
+        if self.held && !on {
+            self.resuming = true;
+        }
+        self.held = on;
+    }
+
+    /// Where the buffer ends while it stands still, on hold or just off it.
+    pub fn held_at(&self) -> Option<i64> {
+        (self.held || self.resuming).then(|| self.video.newest_time()).flatten()
+    }
+
+    /// Adds a packet (0 = video, 1 = system audio, 2 = mic), to the
+    /// full-length recording too if one runs.
+    pub fn add(&mut self, kind: u8, p: Packet) {
+        if self.held {
+            return;
+        }
+        if self.resuming {
+            if kind != 0 || !p.key {
+                return;
+            }
+            self.resuming = false;
+            self.resumed_at = p.time;
+            if let Some(end) = self.video.newest_time() {
+                let by = p.time - end;
+                self.shifted += by;
+                for t in [&mut self.video, &mut self.system, &mut self.mic] {
+                    t.packets.iter_mut().for_each(|p| p.time += by);
+                }
+                for t in [&mut self.system, &mut self.mic] {
+                    while t.packets.back().is_some_and(|a| a.time + a.dur > p.time) {
+                        t.bytes -= t.packets.pop_back().map(|a| a.data.len()).unwrap_or(0);
+                    }
+                }
+            }
+        }
+        if kind != 0 && p.time < self.resumed_at {
+            return;
+        }
+        self.send_tap(kind, &p);
+        let keep = self.keep;
+        match kind {
+            0 => self.video.push(p, keep),
+            1 => self.system.push(p, keep),
+            _ => self.mic.push(p, keep),
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
         self.video.bytes() + self.system.bytes() + self.mic.bytes()
     }
 
+    /// Every packet, in the order `Parked` has them.
+    fn packets(&self) -> impl Iterator<Item = &Packet> {
+        self.video.packets.iter().chain(&self.system.packets).chain(&self.mic.packets)
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
     pub fn clear(&mut self) {
+        self.id = next_id();
+        self.parked = None;
         self.video.clear();
         self.system.clear();
         self.mic.clear();
@@ -227,6 +396,80 @@ mod tests {
 
     fn pkt(t: i64, key: bool) -> Packet {
         Packet { data: Data::copy_from(&[0u8; 10]), time: t, dur: SEC / 60, key }
+    }
+
+    /// Ten seconds of play, twenty minutes away, two more seconds.
+    #[test]
+    fn on_hold_nothing_is_lost_and_no_gap_is_left() {
+        let mut r = Ring::new(30, 0);
+        r.video.format = Some(StreamFormat::Video { codec: crate::settings::Codec::H264, width: 2, height: 2, fps: 60, bitrate: 0, seq_header: Vec::new() });
+        let sound = |t: i64| Packet { data: Data::copy_from(&[0u8; 4]), time: t, dur: SEC / 50, key: true };
+        for i in 0..600 {
+            r.add(0, pkt(i * SEC / 60, i % 60 == 0));
+        }
+        for i in 0..500 {
+            r.add(1, sound(i * SEC / 50));
+        }
+        r.hold(true);
+        let end = r.held_at().unwrap();
+        assert!((end - 10 * SEC).abs() < SEC / 100);
+        for i in 600..(1210 * 60) {
+            r.add(0, pkt(i * SEC / 60, i % 60 == 0));
+            r.add(1, sound(i * SEC / 60));
+        }
+        assert_eq!(r.held_at(), Some(end), "stood still");
+        r.hold(false);
+        // Back in the middle of a second: pictures count from the next keyframe.
+        let back = 1210 * 60 + 30;
+        for i in back..back + 150 {
+            r.add(1, sound(i * SEC / 60));
+            r.add(0, pkt(i * SEC / 60, i % 60 == 0));
+        }
+        assert_eq!(r.held_at(), None);
+        let first = r.video.packets.front().unwrap().time;
+        let length = r.video.newest_time().unwrap() - first;
+        assert!((length - 12 * SEC).abs() < SEC / 10, "10 s before and 2 after, joined: {length}");
+        assert_eq!(r.video.packets.len(), 600 + 120);
+        for t in [&r.video, &r.system] {
+            for (a, b) in t.packets.iter().zip(t.packets.iter().skip(1)) {
+                assert!(b.time > a.time && b.time - a.time < SEC / 10, "in order, no gap: {} {}", a.time, b.time);
+            }
+        }
+        let clip = r.snapshot(r.video.newest_time().unwrap() - 12 * SEC, i64::MAX).unwrap();
+        assert!((clip.duration - 12 * SEC).abs() < SEC / 10);
+        assert_eq!(r.system.bytes(), r.system.packets.len() * 4);
+    }
+
+    #[test]
+    fn parked_and_back() {
+        let dir = std::env::temp_dir().join(format!("luma-park-{}", std::process::id()));
+        let files = || std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let ring = parking_lot::Mutex::new(Ring::new(30, 0));
+        for i in 0..300u32 {
+            let data = Data::copy_from(&vec![(i % 251) as u8; 100 + i as usize]);
+            ring.lock().add(0, Packet { data, time: i as i64 * SEC / 60, dur: SEC / 60, key: i % 60 == 0 });
+        }
+        let before = ring.lock().memory_bytes();
+        park(&ring, &dir).unwrap();
+        assert!(!ring.lock().is_parked() && files() == 0, "only on hold");
+        ring.lock().hold(true);
+        let end = ring.lock().held_at();
+        park(&ring, &dir).unwrap();
+        assert!(ring.lock().is_parked() && files() == 1);
+        assert_eq!(ring.lock().memory_bytes(), 0);
+        assert_eq!(ring.lock().held_at(), end, "as long as before");
+        unpark(&ring).unwrap();
+        assert_eq!((ring.lock().memory_bytes(), files()), (before, 0));
+        for (i, p) in ring.lock().video.packets.iter().enumerate() {
+            assert!(p.data.len() == 100 + i && p.data.iter().all(|b| *b == (i % 251) as u8), "packet {i}");
+        }
+        // Emptied while parked (another game): the file goes too.
+        park(&ring, &dir).unwrap();
+        ring.lock().clear();
+        assert_eq!(files(), 0);
+        unpark(&ring).unwrap();
+        assert!(ring.lock().video.packets.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

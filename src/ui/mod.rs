@@ -237,7 +237,13 @@ pub struct AppView {
     last_unread: usize,
     ticks: u64,
     /// The game the last background check found (see `detect_game`).
-    detected: Option<games::RunningGame>,
+    detected: games::Seen,
+    /// Keeps the recorded game through alt-tabs and moments without a window.
+    game_hold: games::GameHold,
+    /// Since when the recorded game has had no window, or been closed.
+    away_since: Option<Instant>,
+    /// Luma was brought up for the recorded game closing (auto focus).
+    closed_shown: bool,
     /// A background game check is running.
     detecting: bool,
     /// Closed to the tray: the window is gone (and with it everything only
@@ -361,6 +367,8 @@ impl AppView {
         library.rescan(std::path::Path::new(settings.clips_dir()));
         library.show_folders(&settings.storage.folders);
         library.save();
+        // A buffer on hold when Luma last ended (its file would go unused).
+        let _ = std::fs::remove_dir_all(crate::capture::hold_dir());
 
         // Open the speakers now, so the first Play has sound at once.
         editor::warm_output();
@@ -501,7 +509,10 @@ impl AppView {
             last_disk_warning: None,
             last_unread: 0,
             ticks: 0,
-            detected: None,
+            detected: Default::default(),
+            game_hold: Default::default(),
+            away_since: None,
+            closed_shown: false,
             detecting: false,
             in_tray: false,
             reopening: false,
@@ -921,7 +932,8 @@ impl AppView {
     /// What Discord shows: the game and its clips while one is open, "Browsing
     /// clips" while Luma's window is up, otherwise nothing.
     fn update_discord(&self) {
-        let p = match &self.game {
+        // (A closed game is still kept for a while, but isn't being played.)
+        let p = match self.game.as_ref().filter(|_| !self.detected.closed) {
             Some(g) => {
                 let state = match (self.recorder.is_recording(), self.game_clips) {
                     (false, _) => "Not recording".to_string(),
@@ -1369,13 +1381,15 @@ impl AppView {
         self.detecting = true;
         let custom: Vec<(String, String)> = self.settings.custom_games.clone();
         let unknown = self.settings.recording.record_unknown_games;
+        let current = self.game.as_ref().map(|g| g.pid);
         // Not `spawn_job`: that redraws the window after every check.
         cx.spawn(async move |this, cx| {
-            let game = cx.background_executor().spawn(async move { games::detect(&custom, unknown) }).await;
+            let seen = cx.background_executor().spawn(async move { games::look(&custom, unknown, current) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.detecting = false;
-                let changed = game.as_ref().map(|g| g.pid) != this.game.as_ref().map(|g| g.pid);
-                this.detected = game;
+                let pid = |s: &games::Seen| s.game.as_ref().map(|g| g.pid);
+                let changed = pid(&seen) != pid(&this.detected);
+                this.detected = seen;
                 if changed {
                     this.tick(cx);
                 }
@@ -1394,9 +1408,23 @@ impl AppView {
             crate::system::trim_memory();
         }
         self.detect_game(cx);
-        let game = self.detected.clone();
+        let hold = if self.settings.recording.record_desktop || self.recorder.session_running().is_some() { games::HOLD_SHORT } else { games::HOLD };
+        let game = self.game_hold.settle(self.game.as_ref(), &self.detected, hold, Instant::now());
+        // Medal's "auto focus": the game closed, bring Luma up. (Straight
+        // away, not once it's been waited for.)
+        let closed = self.detected.closed && self.detected.game.is_none() && self.game.as_ref().is_some_and(|g| self.detected.current.map(|c| c.0) == Some(g.pid));
+        if closed && !self.closed_shown && self.settings.app.auto_focus {
+            self.show_window(cx);
+        }
+        self.closed_shown = closed;
+        if closed {
+            // Nothing left to watch for auto-clips (it starts again with the game).
+            if let Some(stop) = self.event_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
-        crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
+        crate::medal::UPLOAD_RATE.store(if game.is_some() && !self.detected.closed { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
         if changed {
             // New game (or the game closed): restart its event source.
@@ -1413,13 +1441,19 @@ impl AppView {
                 }
                 self.event_stop = Some(stop);
                 self.maybe_inject(g);
-            } else if self.game.is_some() && self.settings.app.auto_focus {
-                // Medal's "auto focus": the game closed, bring Luma up.
-                self.show_window(cx);
+            }
+            // The same game in a new process (Roblox going to another place) carries on.
+            let mut same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
+            if same && self.away_since.is_some_and(|t| t.elapsed() >= games::REOPENED) {
+                // Closed long ago and opened again: a new start.
+                self.recorder.stop();
+                same = false;
             }
             self.game = game.clone();
-            self.game_since = crate::paths::unix_now();
-            self.game_clips = 0;
+            if !same {
+                self.game_since = crate::paths::unix_now();
+                self.game_clips = 0;
+            }
             self.window_capture_failed = None;
         }
         self.update_discord();
@@ -1479,7 +1513,33 @@ impl AppView {
                     .unwrap_or(Source::PrimaryMonitor),
             ),
         };
-        if let (true, Some(source)) = (want, source) {
+        // The game is away (alt-tabbed out and minimized, between windows, or
+        // closed): the buffer is kept as it is, and goes on when the game is
+        // back, however long that takes. Not under a full recording: that has
+        // to carry on (and `hold` is short then).
+        let full = self.recorder.session_running().is_some() || self.recorder.session_starting();
+        let away = game_allowed
+            && !full
+            && !self.game.as_ref().is_some_and(|g| {
+                g.window.is_some_and(|h| match r.capture {
+                    // (One that's recorded by its screen: only while it fills it.)
+                    CaptureMode::GameWindow => win::is_visible(h) && (self.window_capture_failed != Some(g.pid) || win::covers_monitor(h)),
+                    _ => win::window_alive(h),
+                })
+            });
+        let gone = away && !self.game.as_ref().and_then(|g| g.window).is_some_and(win::window_alive);
+        let over = gone && self.away_since.get_or_insert_with(Instant::now).elapsed() >= hold;
+        if !gone {
+            self.away_since = None;
+        }
+        let recording = self.recorder.is_recording();
+        // (A closed game's screen isn't recorded; nor is anything once it's been away too long.)
+        let want = want && !(away && (over || (self.detected.closed && !recording)));
+        let waiting = want && away && recording;
+        self.recorder.hold(waiting);
+        if waiting {
+            // On hold.
+        } else if let (true, Some(source)) = (want, source) {
             let was = self.recorder.is_recording();
             // Enough for a clip and for an auto-clip's "seconds before".
             let a = &self.settings.autoclip;
@@ -1499,7 +1559,7 @@ impl AppView {
                 }
             }
         } else if self.recorder.is_recording() && !(want && source.is_none() && self.recorder.session_running().is_some()) {
-            // Not wanted, or the game's window went away (a new one is picked up next time).
+            // Not wanted, or the game's window stayed away (a new one is picked up next time).
             self.recorder.stop();
         }
 
@@ -2338,6 +2398,9 @@ impl AppView {
             (format!("Starting {what}…"), true)
         } else if let (true, Some(d)) = (rec, session) {
             (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
+        } else if rec && self.recorder.on_hold() {
+            // The game is away: what's in the buffer waits for it.
+            (format!("{what} · {:.0}s on hold", self.recorder.buffered_secs().min(self.clip_len() as f64).floor()), false)
         } else if rec {
             {
                 // Counts up while the buffer fills, then "Ready" once a full-length clip can be saved.

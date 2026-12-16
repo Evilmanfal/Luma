@@ -570,14 +570,8 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
             pending.drain(..used);
             if !packets.is_empty() {
                 let mut r = ring.lock();
-                let keep = r.keep;
                 for p in packets.drain(..) {
-                    r.send_tap(kind, &p);
-                    let t = match source {
-                        AudioSource::System => &mut r.system,
-                        AudioSource::Mic => &mut r.mic,
-                    };
-                    t.push(p, keep);
+                    r.add(kind, p);
                 }
             }
         }
