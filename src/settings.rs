@@ -504,6 +504,8 @@ pub struct App {
     /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
     #[serde(default = "default_custom_theme")]
     pub custom_theme: [u32; 15],
+    /// The newest version whose What's new sheet was shown (empty: none yet).
+    pub seen_version: String,
 }
 
 /// Luma's own colours, the custom theme's starting point.
@@ -540,6 +542,7 @@ impl Default for App {
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
+            seen_version: String::new(),
         }
     }
 }
@@ -594,6 +597,11 @@ pub fn load() -> Settings {
         s.voice.phrase = "Luma clip that".into();
     }
     s
+}
+
+/// Whether settings were ever saved on this PC.
+pub fn saved_before() -> bool {
+    path().exists()
 }
 
 pub fn save(s: &Settings) {
