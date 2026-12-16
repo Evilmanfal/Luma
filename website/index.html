@@ -70,7 +70,7 @@ nav .links a:hover{color:var(--text)}
 .btn.ghost:hover{border-color:var(--accent);box-shadow:none}
 
 /* hero */
-.hero{min-height:100svh;display:grid;place-items:center;position:relative;overflow:hidden;padding:120px 24px 80px}
+.hero{min-height:100svh;display:grid;place-items:center;position:relative;overflow:hidden;padding:110px 24px 150px}
 .stars{position:absolute;inset:0;z-index:0}
 .hero-inner{position:relative;z-index:2;text-align:center;display:grid;justify-items:center;gap:28px}
 .ring-wrap{width:min(340px,62vw);aspect-ratio:1;position:relative;will-change:transform}
@@ -89,7 +89,7 @@ nav .links a:hover{color:var(--text)}
 .rec i{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);animation:blink 1.2s infinite}
 @keyframes blink{50%{opacity:.2}}
 h1{font-size:clamp(52px,10vw,148px);font-weight:800;letter-spacing:-.055em;line-height:.88}
-h1 .w{display:inline-block;overflow:hidden;vertical-align:bottom;padding-bottom:.08em}
+h1 .w{display:inline-block;overflow:hidden;vertical-align:bottom;padding:.16em .04em .1em;margin:-.16em -.04em -.1em}
 h1 .w span{display:inline-block;translate:0 110%;animation:up 1s cubic-bezier(.2,.8,.2,1) forwards}
 @keyframes up{to{translate:0 0}}
 h1 .grad{background:linear-gradient(100deg,var(--gold),var(--accent) 45%,var(--accent-2) 70%,var(--gold));background-size:250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:up 1s cubic-bezier(.2,.8,.2,1) forwards,shine 6s linear infinite}
@@ -123,7 +123,9 @@ h2 em{font-style:normal;color:var(--muted)}
 .buffer .stick{position:sticky;top:0;height:100svh;display:grid;grid-template-columns:minmax(0,1fr);align-content:center;gap:56px;overflow:hidden}
 .buffer h2 .swap{display:inline-grid;overflow:hidden;vertical-align:bottom;padding-bottom:.12em;margin-bottom:-.12em}
 .buffer h2 .swap > *{grid-area:1/1;transition:opacity .45s,translate .55s cubic-bezier(.2,.8,.2,1)}
-.buffer h2 em{display:inline-block;transition:opacity .3s}
+.stack{display:inline-grid}
+.stack > *{grid-area:1/1;transition:opacity .35s}
+.stack > :not(.on){opacity:0}
 .timeline{position:relative;height:110px;border-radius:18px;background:var(--panel);border:1px solid var(--border);overflow:hidden}
 .frames{position:absolute;inset:12px;display:flex;gap:4px}
 .frames i{flex:1;border-radius:4px;background:var(--surface);transition:background-color .2s}
@@ -253,7 +255,7 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
   <div class="stick wrap">
     <div>
       <div class="eyebrow">How it works</div>
-      <h2><span class="swap" id="swap"><span>Always rolling.</span><span style="opacity:0;translate:0 110%">One key.</span><span style="opacity:0;translate:0 110%">Saved.</span></span><br><em id="swapSub">Your last minutes live in memory.</em></h2>
+      <h2><span class="swap" id="swap"><span>Always rolling.</span><span style="opacity:0;translate:0 110%">One key.</span><span style="opacity:0;translate:0 110%">Saved.</span></span><br><em class="stack" id="swapSub"><span class="on">Your last minutes live in memory.</span><span>Hit F8 the second it happens.</span><span>Clipped, named and in your library.</span></em></h2>
     </div>
     <div class="timeline" id="timeline">
       <div class="frames" id="frames"></div>
@@ -296,7 +298,7 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
 
 <section class="themes" id="themes">
   <div class="stick">
-    <div class="wrap"><div class="eyebrow">Themes</div><h2>Make it yours.<br><em id="themeName">Thirteen looks. Keep scrolling.</em></h2></div>
+    <div class="wrap"><div class="eyebrow">Themes</div><h2>Make it yours.<br><em class="stack" id="themeName"><span class="on">Thirteen looks.</span></em></h2></div>
     <div class="rail" id="rail"></div>
   </div>
 </section>
@@ -378,7 +380,6 @@ const N = 72, frames = $('#frames');
 frames.innerHTML = Array.from({length: N}, (_, i) => `<i style="--h:${30 + Math.round(60*Math.abs(Math.sin(i*1.7)*Math.cos(i*.3)))}%"></i>`).join('');
 const fr = [...frames.children];
 const swaps = [...$('#swap').children];
-const subs = ['Your last minutes live in memory.', 'Hit F8 the second it happens.', 'Clipped, named and in your library.'];
 
 /* themes */
 const themes = [
@@ -397,21 +398,26 @@ $('#rail').innerHTML = themes.map(([n,bg,ac,tx,g,tag]) => `
     <div><h4>${n}</h4><div class="sw" style="margin-top:12px"><i style="background:${bg}"></i><i style="background:${ac}"></i><i style="background:${g}"></i><i style="background:${tx}"></i></div></div>
   </div>`).join('');
 const tcards = [...document.querySelectorAll('.tcard')];
+// Every theme name sits in the same grid cell, so the line never changes height.
+$('#themeName').insertAdjacentHTML('beforeend', themes.map(t => `<span>${t[0]}</span>`).join(''));
+const names = [...$('#themeName').children];
+const showName = i => names.forEach((el, j) => el.classList.toggle('on', j === i));
 let curTheme = -1;
 function applyTheme(i){
   if (i === curTheme) return; curTheme = i;
   const [n,bg,ac,,g] = themes[i];
   tcards.forEach((c, j) => c.classList.toggle('active', j === i));
   root.style.setProperty('--accent', ac); root.style.setProperty('--accent-2', ac); root.style.setProperty('--gold', g);
-  $('#themeName').textContent = n;
+  showName(i + 1);
 }
 function resetTheme(){ if (curTheme === -1) return; curTheme = -1;
   ['--accent','--accent-2','--gold'].forEach(p => root.style.removeProperty(p)); tcards.forEach(c => c.classList.remove('active'));
-  $('#themeName').textContent = 'Thirteen looks. Keep scrolling.'; }
+  showName(0); }
 
 /* scroll loop */
 const nav = $('#nav'), prog = $('#progress'), ring = $('#ring');
-let lastY = 0, ticking = false, lastStage = -1, subT;
+let lastY = 0, ticking = false, lastStage = -1;
+const subEls = [...$('#swapSub').children];
 function onScroll(){
   const y = scrollY, max = document.body.scrollHeight - innerHeight;
   prog.style.transform = `scaleX(${y/max})`;
@@ -433,8 +439,7 @@ function onScroll(){
   if (stage !== lastStage){
     lastStage = stage;
     swaps.forEach((s, i) => { s.style.opacity = i === stage ? 1 : 0; s.style.translate = `0 ${i === stage ? 0 : (i < stage ? -110 : 110)}%`; });
-    const sub = $('#swapSub'); sub.style.opacity = 0;
-    clearTimeout(subT); subT = setTimeout(() => { sub.textContent = subs[stage]; sub.style.opacity = 1; }, 250);
+    subEls.forEach((el, i) => el.classList.toggle('on', i === stage));
   }
   const cs = $('#clipsel');
   cs.style.opacity = stage >= 1 ? 1 : 0;
@@ -448,8 +453,11 @@ function onScroll(){
   // Line the rail up with the heading, and slide one card per step so the
   // current theme's card always sits right under "Make it yours."
   rail.style.paddingLeft = t.querySelector('h2').getBoundingClientRect().left + 'px';
-  const step = tcards[0].offsetWidth + 24, pos = tp * (themes.length - 1);
-  rail.style.transform = `translateX(${-pos * step}px)`;
+  // Each card rests under the heading for a while, then glides to the next.
+  const step = tcards[0].offsetWidth + 24, raw = tp * (themes.length - 1);
+  const i = Math.min(themes.length - 1, Math.floor(raw)), f = raw - i;
+  const k = Math.max(0, Math.min(1, (f - .35) / .5)), pos = i + k * k * (3 - 2 * k);
+  rail.style.transform = `translate3d(${-pos * step}px,0,0)`;
   if (tr.top < innerHeight*.5 && tr.bottom > innerHeight*.5) applyTheme(Math.round(pos));
   else resetTheme();
 
