@@ -152,6 +152,9 @@ pub struct Audio {
     pub output_device: String,
     /// Only the game's own sound (no Discord, music...). Uses process loopback.
     pub game_audio_only: bool,
+    /// Also record Discord and other voice chats that play on another output
+    /// than the one recorded (a headset's own "Chat" output).
+    pub chat_elsewhere: bool,
     /// Separate tracks for game/system sound and the mic (off = mixed into one).
     pub separate_tracks: bool,
     pub system_volume: f32,
@@ -175,6 +178,7 @@ impl Default for Audio {
             system_audio: true,
             output_device: String::new(),
             game_audio_only: false,
+            chat_elsewhere: true,
             separate_tracks: true,
             system_volume: 1.0,
             microphone: true,

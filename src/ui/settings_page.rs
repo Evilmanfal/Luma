@@ -2212,6 +2212,11 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("gameonly", "Game audio only", "Record only the game's sound — no Discord, music or browser. Uses the game's own audio stream (Windows 10 2004 or newer)", a.game_audio_only, cx, |t| {
                     t.settings.audio.game_audio_only = !t.settings.audio.game_audio_only
                 }))
+                .when(!a.game_audio_only, |d| {
+                    d.child(switch("chat-elsewhere", "Voice chat on another output", "Also records Discord when it plays somewhere else than the output below, like a headset's own Chat channel", a.chat_elsewhere, cx, |t| {
+                        t.settings.audio.chat_elsewhere = !t.settings.audio.chat_elsewhere
+                    }))
+                })
                 .child(setting_row("Output device", "Which speakers/headphones to record").child(device_dropdown(this, "out", &a.output_device, devices(AudioSource::System), cx, |t, v| t.settings.audio.output_device = v)))
                 .child(setting_row("Volume", "").child(div().flex().items_center().gap(px(10.)).child(level_bar(sys_level)).child(volume_slider(this, 0, a.system_volume, cx)))),
         )

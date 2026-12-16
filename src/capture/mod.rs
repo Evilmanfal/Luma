@@ -174,7 +174,7 @@ impl Recorder {
             return;
         }
         let running = Arc::new(AtomicBool::new(true));
-        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false };
+        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false, chat: None };
         let sources = [
             (audio.system_audio, audio::AudioConfig { device: audio.output_device.clone(), ..base.clone() }, self.system.clone()),
             (audio.microphone, audio::AudioConfig { source: audio::AudioSource::Mic, device: audio.mic_device.clone(), ..base }, self.mic.clone()),
@@ -413,6 +413,7 @@ impl Recorder {
                     noise_suppression: false,
                     mix: mix.clone(),
                     mic_into_mix: false,
+                    chat: (a.chat_elsewhere && !a.game_audio_only).then(Default::default),
                 },
                 self.system.clone(),
             ),
@@ -427,6 +428,7 @@ impl Recorder {
                     noise_suppression: a.noise_suppression,
                     mix: mix.clone(),
                     mic_into_mix: single,
+                    chat: None,
                 },
                 self.mic.clone(),
             ),
@@ -447,6 +449,11 @@ impl Recorder {
                     AudioSource::System => r.expect_system = true,
                     AudioSource::Mic => r.expect_mic = !acfg.mic_into_mix,
                 }
+            }
+            if let Some(chat) = acfg.chat.clone() {
+                let (acfg, running) = (acfg.clone(), self.running.clone());
+                let t = std::thread::Builder::new().name("luma-voice-chat".into()).spawn(move || audio::run_chat(acfg, chat, running));
+                threads.push(t.expect("spawn voice chat thread"));
             }
             let (ring, running) = (self.ring.clone(), self.running.clone());
             threads.push(
