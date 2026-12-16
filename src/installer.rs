@@ -170,11 +170,16 @@ fn register(dir: &Path, target: &Path) {
     }
 }
 
+/// The installed luma.exe, when that's the one running.
+fn installed_me() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let target = install_dir().join("luma.exe");
+    (std::fs::canonicalize(&me).ok()? == std::fs::canonicalize(&target).ok()?).then_some(target)
+}
+
 /// Keeps the installed-apps entry's version current (after an update).
 pub fn refresh_version() {
-    let Ok(me) = std::env::current_exe() else { return };
-    let target = install_dir().join("luma.exe");
-    if std::fs::canonicalize(&me).ok() != std::fs::canonicalize(&target).ok() {
+    if installed_me().is_none() {
         return;
     }
     let key = wide(UNINSTALL_KEY);
@@ -186,6 +191,64 @@ pub fn refresh_version() {
         set_str(h, "DisplayVersion", env!("CARGO_PKG_VERSION"));
         RegCloseKey(h);
     }
+}
+
+/// Which picture luma.exe's icon is. Add one when assets/luma.ico changes.
+const ICON_ART: u32 = 2;
+
+/// After an update that changed Luma's icon. Windows keeps showing the old one
+/// on the shortcuts and a pinned taskbar button: it caches icons by file, and
+/// luma.exe kept its path. So the shortcuts are saved again and Windows is
+/// told its icons changed. Once per icon, in the background.
+pub fn refresh_icon() {
+    let Some(target) = installed_me() else { return };
+    let key = wide(UNINSTALL_KEY);
+    let mut h = std::ptr::null_mut();
+    let (mut art, mut size) = (0u32, 4u32);
+    let name = wide("IconArt");
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut h) != 0 {
+            return;
+        }
+        RegQueryValueExW(h, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut art as *mut u32 as *mut u8, &mut size);
+    }
+    if art == ICON_ART {
+        unsafe { RegCloseKey(h) };
+        return;
+    }
+    let h = h as isize;
+    std::thread::spawn(move || {
+        // Luma's shortcuts in the Start menu, on the desktop and pinned to the
+        // taskbar: each is saved again, pointing at luma.exe's icon.
+        let t = ps_str(&target);
+        let script = format!(
+            "$w = New-Object -ComObject WScript.Shell; \
+             $pinned = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; \
+             foreach ($f in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'), $pinned)) {{ \
+               if (-not $f -or -not (Test-Path -LiteralPath $f)) {{ continue }}; \
+               foreach ($l in Get-ChildItem -LiteralPath $f -Filter *.lnk) {{ \
+                 $s = $w.CreateShortcut($l.FullName); \
+                 if ($s.TargetPath -ieq {t}) {{ $s.IconLocation = {t} + ',0'; $s.Save(); $l.FullName }} }} }}"
+        );
+        let saved = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(NO_WINDOW)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW};
+        let files = std::iter::once(target.display().to_string()).chain(saved.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+        for f in files {
+            let w = wide(&f);
+            unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, w.as_ptr() as *const _, std::ptr::null()) };
+        }
+        // Every icon Windows has cached is looked at again.
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
+        let _ = Command::new("ie4uinit.exe").arg("-show").creation_flags(NO_WINDOW).status();
+        let h = h as HKEY;
+        set_dword(h, "IconArt", ICON_ART);
+        unsafe { RegCloseKey(h) };
+    });
 }
 
 pub fn uninstall() {
