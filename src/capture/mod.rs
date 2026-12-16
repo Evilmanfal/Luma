@@ -5,6 +5,7 @@ pub mod audio;
 pub mod d3d;
 pub mod heap;
 pub mod inputs;
+mod join;
 pub mod kbm;
 pub mod mf;
 pub mod mux;
@@ -75,14 +76,6 @@ pub struct StartConfig {
 /// like that, the encoder's memory grew to gigabytes and stayed there until
 /// recording restarted.
 pub static WOKE_UP: AtomicBool = AtomicBool::new(false);
-
-/// Whether a recording of `secs` at the size `now` goes on when the game's
-/// window becomes `new`. Not when that's much bigger and little would be
-/// lost: the recording would stay small for as long as the game runs.
-fn follows(now: (u32, u32), new: (u32, u32), secs: f64) -> bool {
-    let area = |s: (u32, u32)| s.0 as u64 * s.1 as u64;
-    area(new) * 4 <= area(now) * 5 || secs >= 60.0
-}
 
 /// How long the buffer is on hold before its memory is freed (seconds).
 pub static FREE_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10 * 60);
@@ -279,8 +272,8 @@ impl Recorder {
     /// Seconds of video currently in the buffer.
     pub fn buffered_secs(&self) -> f64 {
         let r = self.ring.lock();
-        match (r.video.packets.front(), r.video.packets.back()) {
-            (Some(a), Some(b)) => (b.time - a.time) as f64 / SEC as f64,
+        match (r.video_start(), r.video_end()) {
+            (Some(a), Some(b)) => (b - a) as f64 / SEC as f64,
             _ => 0.0,
         }
     }
@@ -293,23 +286,10 @@ impl Recorder {
     }
 
     /// Whether the running recording can go on with `cfg`'s source instead of
-    /// starting over: the same game. At another size it's fitted into the one
-    /// being recorded (full-screen games can come back from an alt-tab at
-    /// another resolution). Only the small window a game opens first isn't
-    /// followed: the game itself starts afresh, at its own size.
+    /// starting over: the same game. At another size it's fitted in, or the
+    /// recording grows with it (see `video::run`).
     fn can_switch(&self, cfg: &StartConfig) -> bool {
-        if cfg.game.is_empty() || self.state.lock().game != cfg.game || self.ring.lock().video.packets.is_empty() {
-            return false;
-        }
-        let size = match cfg.source {
-            Source::Window(h) => crate::win::window_rect(h).map(|r| (r.2, r.3)),
-            Source::MonitorOf(h) => Some(crate::win::monitor_rect_of(h)).map(|r| (r.2, r.3)),
-            _ => None,
-        };
-        let Some((w, h)) = size.filter(|(w, h)| *w > 0 && *h > 0) else { return false };
-        let new = d3d::output_size((w as u32, h as u32), cfg.rec.height, &cfg.rec.aspect);
-        let now = *self.video.size.lock();
-        follows(now, new, self.buffered_secs())
+        !cfg.game.is_empty() && self.state.lock().game == cfg.game && self.ring.lock().video_end().is_some()
     }
 
     /// Starts (or keeps) recording. Restarts if any setting that needs a
@@ -531,6 +511,26 @@ impl Recorder {
         self.clock.lock().elapsed().as_nanos() as i64 / 100
     }
 
+    /// A clip from both sides of the window growing, all at the biggest size;
+    /// only the part that was recorded at that size if it can't be converted.
+    fn joined(&self, clip: ring::ClipData) -> ring::ClipData {
+        let t = Instant::now();
+        let (last, sound, duration) = (clip.video.clone(), clip.audio.clone(), clip.duration);
+        match join::join(clip, &hold_dir()) {
+            Ok(c) => {
+                crate::paths::log(format!("clip of two sizes joined in {:.1} s", t.elapsed().as_secs_f64()));
+                c
+            }
+            Err(e) => {
+                crate::paths::log(format!("clip of two sizes: keeping only the bigger part ({e:#})"));
+                let start = last.1.first().map(|p| p.time).unwrap_or(0);
+                let moved = |p: Vec<ring::Packet>| p.into_iter().filter(|p| p.time >= start).map(|mut p| { p.time -= start; p }).collect::<Vec<_>>();
+                let audio = sound.into_iter().map(|(f, p, n)| (f, moved(p), n)).collect();
+                ring::ClipData { before: Vec::new(), video: (last.0, moved(last.1)), audio, duration: duration - start }
+            }
+        }
+    }
+
     /// Saves a clip: `before` seconds before now plus `after` seconds after.
     pub fn save_clip(self: &Arc<Self>, dir: PathBuf, req: ClipRequest) {
         if !self.is_recording() {
@@ -565,6 +565,8 @@ impl Recorder {
             let name = session::file_name(&req.name_pattern, &game, &req.title);
             let path = session::unique_path(&dir, &game, &name, "mp4");
             mf::init_thread();
+            // Of two sizes: made one, at the biggest.
+            let clip = if clip.before.is_empty() { clip } else { me.joined(clip) };
             match mux::write_mp4(&path, &clip) {
                 Ok(()) => {
                     let mut req = req;
@@ -687,21 +689,4 @@ pub fn timestamp() -> String {
 pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
-}
-
-#[cfg(test)]
-mod follow_tests {
-    use super::follows;
-
-    #[test]
-    fn sizes_followed() {
-        let hd = (1920, 1080);
-        // Back from an alt-tab the same, without its title bar, or at a lower resolution.
-        assert!(follows(hd, hd, 5.0) && follows((1920, 1032), hd, 5.0));
-        assert!(follows(hd, (1280, 960), 5.0));
-        // A splash window, then the game.
-        assert!(!follows((640, 360), hd, 20.0));
-        // Windowed for a while, then full screen: what's recorded is worth more.
-        assert!(follows((1280, 720), hd, 120.0));
-    }
 }
