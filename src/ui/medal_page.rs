@@ -302,14 +302,13 @@ pub struct MedalState {
     challenge: Option<String>,
     /// The browser sign-in a 2FA code belongs to.
     challenge_callback: Option<String>,
-    /// Sign-in providers for the "Continue with…" buttons.
+    /// What you can sign in with, for the icon buttons.
     providers: Vec<String>,
     providers_loaded: bool,
     /// A browser sign-in in progress: (provider, page URL, when it started).
     browser: Option<(String, String, std::time::Instant)>,
     /// Bumped to cancel a browser sign-in's polling.
     browser_gen: u64,
-    more_providers: bool,
     /// When each tab was last fetched.
     loaded_at: [Option<std::time::Instant>; 5],
     busy: bool,
@@ -407,11 +406,10 @@ impl MedalState {
             code_input,
             challenge: None,
             challenge_callback: None,
-            providers: ["google", "discord", "steam", "twitch", "twitter", "riot", "xbox", "apple"].iter().map(|s| s.to_string()).collect(),
+            providers: medal::PROVIDERS.iter().map(|s| s.to_string()).collect(),
             providers_loaded: false,
             browser: None,
             browser_gen: 0,
-            more_providers: false,
             loaded_at: [None; 5],
             busy: false,
             error: None,
@@ -947,7 +945,11 @@ impl AppView {
             this.medal.busy = false;
             match r {
                 Ok(login) => {
-                    crate::win::shell_open(&login.url);
+                    if crate::SIGN_IN_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::paths::log(format!("sign-in page for {provider}: {}", login.url.split('?').next().unwrap_or("")));
+                    } else {
+                        crate::win::shell_open(&login.url);
+                    }
                     this.medal.browser = Some((provider, login.url, std::time::Instant::now()));
                     this.medal_poll_browser(login.callback_id, gen, cx);
                 }
@@ -1902,110 +1904,147 @@ pub fn top_bar(this: &mut AppView, window: &gpui::Window, cx: &mut Context<AppVi
     )
 }
 
+/// A provider's logo.
+fn brand(p: &str) -> &'static str {
+    match p {
+        "discord" => "brand-discord",
+        "google" => "brand-google",
+        "tiktok" => "brand-tiktok",
+        "steam" => "brand-steam",
+        "twitter" => "brand-twitter",
+        "riot" => "brand-riot",
+        "roblox" => "brand-roblox",
+        "nexon" => "brand-nexon",
+        "facebook" => "brand-facebook",
+        "apple" => "brand-apple",
+        "xbox" => "brand-xbox",
+        _ => "globe",
+    }
+}
+
+/// The sign-in card: what it's for, then one of three steps (pick how to sign
+/// in, finish in the browser, or enter a two-step code).
 fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    const W: f32 = 440.;
+    const PAD: f32 = 28.;
+    const GAP: f32 = 8.;
+    const ACROSS: f32 = 6.;
     let m = &this.medal;
-    let waiting = m.browser.clone();
-    let form = if let Some((provider, url, started)) = waiting {
+    let head = |mark: &'static str, title: &'static str, text: String| {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(div().text_size(px(14.)).child(format!("Finish signing in with {} in your browser", medal::provider_label(&provider))))
-            .child(muted(format!(
-                "Luma will come back on its own once you're signed in. ({}s)",
-                started.elapsed().as_secs()
-            )))
-            .child(div().flex().gap(px(8.)).child(button("medal-reopen", "Open the page again").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&url)))).child(
-                button("medal-cancel-browser", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-                    this.medal.browser = None;
-                    this.medal.browser_gen += 1;
-                    cx.notify();
-                })),
-            ))
+            .items_center()
+            .gap(px(8.))
+            .child(div().size(px(52.)).mb(px(6.)).rounded(px(16.)).bg(rgba(0xf4f1ec10)).flex().items_center().justify_center().child(icon(mark, 24., rgb(ACCENT))))
+            .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::EXTRA_BOLD).text_center().child(title))
+            .child(muted(text).text_center())
+    };
+    let error = m.error.clone().map(|e| {
+        div().px(px(12.)).py(px(9.)).rounded(px(10.)).bg(gpui::Hsla::from(rgb(RED)).opacity(0.12)).text_size(px(13.)).text_color(rgb(RED)).child(e)
+    });
+    let body = if let Some((provider, url, _)) = m.browser.clone() {
+        let name = medal::provider_label(&provider);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(head(brand(&provider), "Finish in your browser", format!("Sign in with {name} there, and Luma comes back on its own.")))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(GAP))
+                    .child(button("medal-cancel-browser", "Cancel").flex_1().on_click(cx.listener(|this, _, _, cx| {
+                        this.medal.browser = None;
+                        this.medal.browser_gen += 1;
+                        cx.notify();
+                    })))
+                    .child(button("medal-reopen", "Open the page again").flex_1().on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&url)))),
+            )
     } else if m.challenge.is_some() {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(div().text_size(px(14.)).child("Enter the code from your authenticator app"))
-            .child(field(m.code_input.clone()))
-            .child(primary("medal-verify", if m.busy { "Checking…" } else { "Verify" }).on_click(cx.listener(|this, _, _, cx| this.medal_verify(cx))))
-            .child(button("medal-cancel", "Back").on_click(cx.listener(|this, _, _, cx| {
+            .gap(px(12.))
+            .child(head("check-circle", "Two-step sign-in", "Enter the code from your authenticator app.".into()).mb(px(8.)))
+            .child(field(m.code_input.clone()).h(px(42.)))
+            .children(error)
+            .child(primary("medal-verify", if m.busy { "Checking…" } else { "Verify" }).h(px(42.)).on_click(cx.listener(|this, _, _, cx| this.medal_verify(cx))))
+            .child(button("medal-cancel", "Back").h(px(42.)).on_click(cx.listener(|this, _, _, cx| {
                 this.medal.challenge = None;
+                this.medal.error = None;
                 cx.notify();
             })))
     } else {
+        // A whole number of these fills the card.
+        let tile = ((W - 2. * PAD - 2. - (ACROSS - 1.) * GAP) / ACROSS).floor();
+        let mut tiles = div().flex().flex_wrap().justify_center().gap(px(GAP));
+        for p in m.providers.clone() {
+            let tip = format!("Continue with {}", medal::provider_label(&p));
+            tiles = tiles.child(
+                div()
+                    .id(SharedString::from(format!("prov-{p}")))
+                    .w(px(tile))
+                    .h(px(46.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_pointer()
+                    .when(m.busy, |d| d.opacity(0.5))
+                    .hover(|s| s.bg(rgba(0xf4f1ec14)).border_color(rgb(MUTED)))
+                    .active(|s| s.opacity(0.7))
+                    .tooltip(move |_, cx| cx.new(|_| super::Tip(tip.clone())).into())
+                    .child(icon(brand(&p), 19., rgb(TEXT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.medal.busy {
+                            this.medal_browser_login(p.clone(), cx);
+                        }
+                    })),
+            );
+        }
+        let line = || div().flex_1().h(px(1.)).bg(rgb(BORDER));
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(field(m.user_input.clone()))
-            .child(field(m.pass_input.clone()))
-            .child(primary("medal-login", if m.busy { "Signing in…" } else { "Sign in" }).on_click(cx.listener(|this, _, _, cx| this.medal_login(cx))))
+            .gap(px(20.))
+            .child(head("sparkle", "Sign in to Medal", "Share your clips, and see what your friends post.".into()))
+            .child(tiles)
+            .child(div().flex().items_center().gap(px(12.)).child(line()).child(muted("or with your email").text_size(px(12.))).child(line()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(field(m.user_input.clone()).h(px(42.)))
+                    .child(field(m.pass_input.clone()).h(px(42.)))
+                    .children(error)
+                    .child(primary("medal-login", if m.busy { "One moment…" } else { "Sign in" }).h(px(42.)).mt(px(4.)).on_click(cx.listener(|this, _, _, cx| {
+                        if !this.medal.busy {
+                            this.medal_login(cx);
+                        }
+                    }))),
+            )
     };
-    // "Continue with…" buttons: sign in on the website, then come back.
-    let show_providers = m.browser.is_none() && m.challenge.is_none();
-    // The usual ones first; the rest behind "More options".
-    const MAIN: &[&str] = &["google", "discord", "steam", "riot", "xbox", "twitch"];
-    let mut ordered: Vec<String> = MAIN.iter().filter(|p| m.providers.iter().any(|x| x == *p)).map(|s| s.to_string()).collect();
-    let others: Vec<String> = m.providers.iter().filter(|p| !MAIN.contains(&p.as_str())).cloned().collect();
-    let has_more = !others.is_empty();
-    if m.more_providers {
-        ordered.extend(others);
-    }
-    let mut providers = div().flex().flex_wrap().gap(px(8.));
-    for p in ordered {
-        let label = medal::provider_label(&p);
-        providers = providers.child(
-            button(SharedString::from(format!("prov-{p}")), format!("Continue with {label}"))
-                .w(px(190.))
-                .on_click(cx.listener(move |this, _, _, cx| this.medal_browser_login(p.clone(), cx))),
-        );
-    }
-    if has_more {
-        providers = providers.child(
-            div()
-                .id("prov-more")
-                .w(px(190.))
-                .py(px(6.))
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .child(if m.more_providers { "Fewer options" } else { "More options…" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.medal.more_providers = !this.medal.more_providers;
-                    cx.notify();
-                })),
-        );
-    }
+    let small = |text: &'static str| muted(text).text_size(px(12.)).text_center();
     div()
-        .px(px(28.)).py(px(24.))
+        .px(px(28.))
+        .py(px(40.))
         .flex()
-        .justify_center()
+        .flex_col()
+        .items_center()
+        .gap(px(18.))
+        .child(card().w(px(W)).p(px(PAD)).rounded(px(20.)).child(body))
         .child(
-            card()
-                .w(px(440.))
-                .mt(px(40.))
+            div()
+                .w(px(W - 2. * PAD))
                 .flex()
                 .flex_col()
-                .gap(px(14.))
-                .child(title("Sign in to your Medal account"))
-                .child(muted("Upload clips, see clips from people you follow, your friends and notifications. Your password goes straight to Medal; Luma keeps only the session in Windows Credential Manager."))
-                .when(show_providers, |d| {
-                    d.child(providers).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(div().flex_1().h(px(1.)).bg(rgb(BORDER)))
-                            .child(muted("or with email"))
-                            .child(div().flex_1().h(px(1.)).bg(rgb(BORDER))),
-                    )
-                })
-                .child(form)
-                .children(m.error.clone().map(|e| muted(e).text_color(rgb(RED))))
-                .child(muted("Luma uses Medal's private API. It isn't made by or affiliated with Medal, it may stop working when Medal changes things, and Medal could restrict accounts that use it.")),
+                .gap(px(8.))
+                .when(m.browser.is_none() && m.challenge.is_none(), |d| d.child(small("Your password goes straight to Medal. Luma only keeps you signed in, in Windows Credential Manager.")))
+                .child(small("Luma isn't made by Medal. It uses Medal's private API, which may stop working when Medal changes it, and Medal could restrict accounts that use it.")),
         )
         .into_any_element()
 }

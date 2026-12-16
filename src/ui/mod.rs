@@ -418,7 +418,7 @@ impl AppView {
             overlay,
             tray: None,
             hwnd,
-            page: if opened_at.is_some() { Page::Settings } else { Page::Clips },
+            page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
             game_since: 0,
             game_clips: 0,

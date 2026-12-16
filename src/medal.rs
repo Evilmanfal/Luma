@@ -49,8 +49,9 @@ pub struct BrowserLogin {
     pub url: String,
 }
 
-/// Sign-in providers Medal offers when its list can't be fetched.
-pub const DEFAULT_PROVIDERS: &[&str] = &["google", "discord", "steam", "twitch", "twitter", "apple", "riot", "xbox"];
+/// What Medal can sign you in with, in the order shown (its list as of
+/// 2026-12-16, for when it can't be fetched).
+pub const PROVIDERS: &[&str] = &["discord", "google", "tiktok", "steam", "twitter", "riot", "roblox", "nexon", "facebook", "apple", "xbox"];
 
 pub fn provider_label(p: &str) -> String {
     match p {
@@ -62,6 +63,7 @@ pub fn provider_label(p: &str) -> String {
         "apple" => "Apple".into(),
         "riot" => "Riot Games".into(),
         "xbox" => "Xbox".into(),
+        "tiktok" => "TikTok".into(),
         "microsoft" => "Microsoft".into(),
         "playstation" | "psn" => "PlayStation".into(),
         "epic" | "epicgames" => "Epic Games".into(),
@@ -70,6 +72,23 @@ pub fn provider_label(p: &str) -> String {
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         }
     }
+}
+
+/// Medal's list also has accounts that can only be linked to a profile
+/// (Twitch, Reddit...): it refuses a sign-in with those (403), and marks them
+/// `displayOnLoginScreen: false`.
+fn sign_in_providers(v: &Value) -> Vec<String> {
+    let mut names: Vec<String> = list(v)
+        .iter()
+        .filter(|p| p["displayOnLoginScreen"].as_bool() != Some(false))
+        .filter_map(|p| p["name"].as_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    if names.is_empty() {
+        return PROVIDERS.iter().map(|s| s.to_string()).collect();
+    }
+    // Ones new to Luma go last.
+    names.sort_by_key(|n| PROVIDERS.iter().position(|p| p == n).unwrap_or(usize::MAX));
+    names
 }
 
 #[derive(Clone)]
@@ -166,8 +185,15 @@ impl Client {
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<LoginResult> {
         let body = if user.contains('@') { json!({"email": user, "password": password}) } else { json!({"userName": user, "password": password}) };
-        let v = self.send(self.http.post(format!("{BASE}/authentication")).header("content-type", "application/json").header("X-Medal-Client-ID", &self.device_id).body(body.to_string()))?;
-        self.finish_login(v)
+        // (Not `send`: refused here means a wrong password, not signed out.)
+        let resp = self.http.post(format!("{BASE}/authentication")).header("content-type", "application/json").header("X-Medal-Client-ID", &self.device_id).body(body.to_string()).send().context("couldn't reach Medal")?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            let e = error_of(status, &body);
+            bail!("{}", if e.to_string().starts_with("Medal answered 401") { "That email (or username) and password don't match".into() } else { e.to_string() });
+        }
+        self.finish_login(serde_json::from_str(&body).context("Medal sent something unexpected")?)
     }
 
     /// `callback`: the browser sign-in this code belongs to, if any.
@@ -201,13 +227,9 @@ impl Client {
         Ok(LoginResult::Ok(session))
     }
 
-    /// Providers Medal offers for sign-in ("google", "discord", ...).
+    /// Providers Medal takes for signing in ("google", "discord", ...).
     pub fn auth_providers(&self) -> Vec<String> {
-        let names: Vec<String> = self
-            .get("auth-providers")
-            .map(|v| list(&v).iter().filter_map(|p| p["name"].as_str().or(p.as_str()).map(|s| s.to_ascii_lowercase())).collect())
-            .unwrap_or_default();
-        if names.is_empty() { DEFAULT_PROVIDERS.iter().map(|s| s.to_string()).collect() } else { names }
+        sign_in_providers(&self.get("auth-providers").unwrap_or(Value::Null))
     }
 
     /// Starts a sign-in in the browser (Medal's "continue with Google/Discord/..." flow).
@@ -1180,6 +1202,10 @@ mod credentials {
     const OLD_TARGET: &str = "Reel/Medal";
 
     pub fn load() -> Option<Session> {
+        // A look at the sign-in page (see main.rs), without signing out.
+        if crate::SIGN_IN_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         if let Some(s) = read(&target()) {
             return Some(s);
         }
@@ -1211,5 +1237,22 @@ mod credentials {
             CredDeleteW(target().as_ptr(), CRED_TYPE_GENERIC, 0);
             CredDeleteW(crate::win::wide(OLD_TARGET).as_ptr(), CRED_TYPE_GENERIC, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_medal_signs_in_with() {
+        let v = json!([
+            {"name": "apple", "displayOnLoginScreen": true},
+            {"name": "twitch", "displayOnLoginScreen": false},
+            {"name": "newthing", "displayOnLoginScreen": true},
+            {"name": "discord", "displayOnLoginScreen": true},
+        ]);
+        assert_eq!(sign_in_providers(&v), ["discord", "apple", "newthing"]);
+        assert_eq!(sign_in_providers(&Value::Null), PROVIDERS);
     }
 }

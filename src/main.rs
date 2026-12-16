@@ -31,6 +31,10 @@ mod win;
 
 use gpui::{App, Application};
 
+/// `--sign-in-page`: a test build opens on Medal's sign-in page as if signed
+/// out, beside a running Luma, for a look at it.
+pub static SIGN_IN_PAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -565,7 +569,9 @@ fn main() {
             }
         }
     }
-    if !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
+    let look = updater::is_test_build() && args.iter().any(|a| a == "--sign-in-page");
+    SIGN_IN_PAGE.store(look, std::sync::atomic::Ordering::Relaxed);
+    if !look && !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
         return;
     }
     installer::refresh_version();
