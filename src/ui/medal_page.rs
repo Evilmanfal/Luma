@@ -945,7 +945,7 @@ impl AppView {
             this.medal.busy = false;
             match r {
                 Ok(login) => {
-                    if crate::SIGN_IN_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                    if crate::LOOK.load(std::sync::atomic::Ordering::Relaxed) {
                         crate::paths::log(format!("sign-in page for {provider}: {}", login.url.split('?').next().unwrap_or("")));
                     } else {
                         crate::win::shell_open(&login.url);

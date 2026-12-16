@@ -34,6 +34,9 @@ use gpui::{App, Application};
 /// `--sign-in-page`: a test build opens on Medal's sign-in page as if signed
 /// out, beside a running Luma, for a look at it.
 pub static SIGN_IN_PAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// That, or `--first-start <folder>`: a test build opens as on a new PC, with
+/// its data in that folder. Either way, signed out and beside a running Luma.
+pub static LOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
@@ -569,8 +572,10 @@ fn main() {
             }
         }
     }
-    let look = updater::is_test_build() && args.iter().any(|a| a == "--sign-in-page");
-    SIGN_IN_PAGE.store(look, std::sync::atomic::Ordering::Relaxed);
+    let sign_in = updater::is_test_build() && args.iter().any(|a| a == "--sign-in-page");
+    SIGN_IN_PAGE.store(sign_in, std::sync::atomic::Ordering::Relaxed);
+    let look = sign_in || paths::first_start_dir().is_some();
+    LOOK.store(look, std::sync::atomic::Ordering::Relaxed);
     if !look && !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
         return;
     }

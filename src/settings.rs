@@ -508,6 +508,9 @@ pub struct App {
     /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
     #[serde(default = "default_custom_theme")]
     pub custom_theme: [u32; 15],
+    /// Seen (or skipped) the "Get started" steps. Only a first start sets it
+    /// to false (see ui::welcome).
+    pub welcomed: bool,
 }
 
 /// Luma's own colours, the custom theme's starting point.
@@ -544,6 +547,7 @@ impl Default for App {
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
+            welcomed: true,
         }
     }
 }

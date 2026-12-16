@@ -1202,8 +1202,8 @@ mod credentials {
     const OLD_TARGET: &str = "Reel/Medal";
 
     pub fn load() -> Option<Session> {
-        // A look at the sign-in page (see main.rs), without signing out.
-        if crate::SIGN_IN_PAGE.load(std::sync::atomic::Ordering::Relaxed) {
+        // A test build opened for a look (see main.rs), without signing out.
+        if crate::LOOK.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         if let Some(s) = read(&target()) {

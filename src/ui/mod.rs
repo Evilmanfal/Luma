@@ -16,6 +16,7 @@ mod scroller;
 mod settings_page;
 pub mod theme;
 mod tray_menu;
+mod welcome;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -219,6 +220,8 @@ pub struct AppView {
 
     // Settings page
     pub rebinding: Option<settings_page::HotkeyField>,
+    /// The "Get started" step showing.
+    welcome: Option<usize>,
     pub clips_dir_input: Entity<TextInput>,
     pub custom_game_input: Entity<TextInput>,
     pub file_name_input: Entity<TextInput>,
@@ -359,7 +362,13 @@ pub fn spawn_job<T: Send + 'static>(
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
-        let settings = settings::load();
+        let mut settings = settings::load();
+        if welcome::first_start() {
+            // (Saved, so it comes back if Luma is closed before it's through.)
+            settings.app.welcomed = false;
+            settings::save(&settings);
+        }
+        let welcome = (!settings.app.welcomed).then_some(0);
         // The overlay can show before the window first draws (Luma starting in the tray).
         theme::set_custom(&settings.app.custom_theme);
         theme::set_theme(&settings.app.theme, false);
@@ -410,6 +419,7 @@ impl AppView {
 
         let hwnd = crate::tray::hwnd_of(window);
         let mut this = AppView {
+            welcome,
             focus: cx.focus_handle(),
             settings,
             library,
@@ -950,6 +960,10 @@ impl AppView {
     }
 
     fn apply_system_settings(&self) {
+        // (A test build opened for a look doesn't change Windows.)
+        if crate::LOOK.load(Ordering::Relaxed) {
+            return;
+        }
         // The keyboard & mouse overlay in recordings (picked up live by the video thread).
         self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
         let a = &self.settings.app;
@@ -2879,6 +2893,10 @@ impl Render for AppView {
                     this.restart_app(cx);
                     return;
                 }
+                // The page behind "Get started" gets no keys.
+                if this.welcome.is_some() {
+                    return;
+                }
                 // Alt+Left / Alt+Right: back and forward on the Medal page.
                 if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
                     match e.keystroke.key.as_str() {
@@ -2994,6 +3012,7 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
+            .children(welcome::render(self, window, cx))
             .children(toast)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))

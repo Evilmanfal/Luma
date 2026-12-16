@@ -452,13 +452,13 @@ fn flash(key: &str, radius: f32, color: u32) -> Option<AnyElement> {
 }
 
 /// Settings' buttons: the theme's, with a press flash (and a darker look while held).
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
     let id: SharedString = id.into();
     let key = id.to_string();
     super::theme::button(id, label).relative().active(|s| s.opacity(0.8)).children(flash(&key, 10., TEXT)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
 }
 
-fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+pub(super) fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
     let id: SharedString = id.into();
     let key = id.to_string();
     super::theme::primary(id, label).relative().active(|s| s.opacity(0.85)).children(flash(&key, 10., TEXT)).on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&key))
@@ -533,7 +533,7 @@ fn group(name: &str) -> Div {
 /// A settings line like the Recording tab's: label (and a short note under
 /// it) on the left, the control on the right, a rule above. Shadows the
 /// theme's card-style row.
-fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
+pub(super) fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
     let label: SharedString = label.into();
     note_found(&label, hint, false);
     let row = div()
@@ -731,9 +731,11 @@ fn commit_custom(this: &mut AppView, id: &str, range: CustomRange, pick: &impl F
 }
 
 /// A switch bound to a setting.
-fn switch(id: &str, label: &str, hint: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
+pub(super) fn switch(id: &str, label: &str, hint: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
     let key = id.to_string();
     setting_row(label.to_string(), hint).child(knob_for(id, on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        // (On the line between two rows, both would get it.)
+        cx.stop_propagation();
         pulse(&key);
         flip(this);
         this.save_settings(cx);
@@ -772,7 +774,7 @@ impl AppView {
     }
 }
 
-fn hotkey_row(this: &AppView, label: &str, hint: &str, field: HotkeyField, key: Hotkey, cx: &mut Context<AppView>) -> Div {
+pub(super) fn hotkey_row(this: &AppView, label: &str, hint: &str, field: HotkeyField, key: Hotkey, cx: &mut Context<AppView>) -> Div {
     let waiting = this.rebinding == Some(field);
     setting_row(label.to_string(), hint).child(
         div().flex().items_center().gap(px(12.)).child(if waiting {
@@ -1171,6 +1173,8 @@ fn line(label: &str, control: impl IntoElement) -> Div {
 fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
     let key = id.to_string();
     line(label, knob_for(id, on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        // (On the line between two rows, both would get it.)
+        cx.stop_propagation();
         pulse(&key);
         flip(this);
         this.save_settings(cx);
@@ -1662,7 +1666,7 @@ fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
 }
 
 /// Settings → App → Theme.
-fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
+pub(super) fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let mut opts: Vec<(String, String)> = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
     opts.push(("Custom".to_string(), super::theme::CUSTOM_KEY.to_string()));
     // A kit is only listed while it's on: it's found, not picked.
@@ -1780,7 +1784,7 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
 }
 
 /// "1440p" / "4K" / "Source".
-fn res_label(h: u32) -> String {
+pub(super) fn res_label(h: u32) -> String {
     match h {
         0 => "Source".into(),
         2160 => "4K".into(),
@@ -1792,7 +1796,7 @@ const LENGTHS: &[(&str, u32)] = &[("30 s", 30), ("1 min", 60), ("2 min", 120), (
 const LEN_RANGE: CustomRange = CustomRange { min: 5, max: 1200, unit: "seconds", show: clip_len_label };
 
 /// Clip length: a segmented control with a Custom option that opens a box.
-fn clip_length(this: &AppView, cx: &mut Context<AppView>) -> Div {
+pub(super) fn clip_length(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let current = this.settings.recording.clip_seconds;
     let pick = |t: &mut AppView, v: u32| t.settings.recording.clip_seconds = v;
     let mut row = segmented("len", current, LENGTHS, cx, pick);
@@ -1808,7 +1812,7 @@ fn clip_length(this: &AppView, cx: &mut Context<AppView>) -> Div {
 }
 
 /// A quality preset as a card.
-fn preset_card(id: impl Into<SharedString>, name: String, spec: String, on: bool) -> gpui::Stateful<Div> {
+pub(super) fn preset_card(id: impl Into<SharedString>, name: String, spec: String, on: bool) -> gpui::Stateful<Div> {
     let id: SharedString = id.into();
     let key = id.to_string();
     let k2 = key.clone();
@@ -1893,7 +1897,7 @@ fn quality(this: &AppView, cx: &mut Context<AppView>) -> Div {
 }
 
 /// Key caps for a hotkey ("Alt", "F10").
-fn keycaps(k: Hotkey) -> Div {
+pub(super) fn keycaps(k: Hotkey) -> Div {
     let mut d = div().flex().gap(px(6.));
     if k.vk == 0 {
         return d.child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Not set"));
@@ -2159,7 +2163,7 @@ fn hotkeys(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 }
 
 /// A device picker as a dropdown, "Windows default" first.
-fn device_dropdown(this: &AppView, id: &'static str, current: &str, devices: Vec<(String, String)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, String) + Clone + 'static) -> Div {
+pub(super) fn device_dropdown(this: &AppView, id: &'static str, current: &str, devices: Vec<(String, String)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, String) + Clone + 'static) -> Div {
     let mut opts: Vec<(String, String)> = vec![("Windows default".into(), String::new())];
     opts.extend(devices.into_iter().map(|(id, name)| (name, id)));
     dropdown(this, id, &current.to_string(), opts, cx, pick)
@@ -2364,7 +2368,7 @@ fn set_clips_dir(this: &mut AppView, dir: String, cx: &mut Context<AppView>) {
 }
 
 /// Opens Windows' folder picker and saves clips to the folder picked.
-fn pick_clips_dir(cx: &mut Context<AppView>) {
+pub(super) fn pick_clips_dir(cx: &mut Context<AppView>) {
     let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use folder".into()) });
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -3019,6 +3023,10 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("")
         .child(
             group("")
+                .child(setting_row("Get started", "The first steps from when Luma was new").child(button("welcome-again", "Show again").on_click(cx.listener(|this, _, _, cx| {
+                    this.welcome = Some(0);
+                    cx.notify();
+                }))))
                 .child(setting_row("Logs", "What Luma did, for troubleshooting").child(button("logs", "Open log").on_click(cx.listener(|_, _, _, _| {
                     crate::win::shell_open(&crate::paths::data_dir().join("luma.log").to_string_lossy());
                 }))))
