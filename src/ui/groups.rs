@@ -1,10 +1,11 @@
 //! Groups: the user's own sets of clips, like "Aces", "Funny" or "Ranked".
 //! A row of chips under the Clips page's filters shows one group at a time.
-//! Clips join from their menu, or from Select.
+//! Clips join from their menu, from Select, or carried by their picture
+//! onto a chip.
 //! A new group pops in, a chip lights up when picked and ripples when clips
 //! join it, and the grid fades over to the group's clips.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -42,6 +43,18 @@ pub struct GroupsUi {
     switch: Option<(Option<String>, Option<String>, u32, Instant)>,
     /// A count for every animation above, so each has its own id.
     n: u32,
+    /// Each chip clips can be dropped on, and where it was last drawn.
+    spots: Rc<RefCell<Vec<(Target, Bounds<Pixels>)>>>,
+    /// The chip carried clips are over, and a count for its glow.
+    hover: Option<(Target, u32)>,
+}
+
+/// A chip that carried clips can be dropped on.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Target {
+    Group(String),
+    /// "New group": a group that starts with the dropped clips.
+    New,
 }
 
 /// A group being named: a new one (`id` None) or one being renamed, and
@@ -80,6 +93,7 @@ const POP_TIME: Duration = Duration::from_millis(380);
 const LIGHT_TIME: Duration = Duration::from_millis(200);
 const RIPPLE_TIME: Duration = Duration::from_millis(650);
 const GRID_FADE_TIME: Duration = Duration::from_millis(260);
+const GLOW_TIME: Duration = Duration::from_millis(140);
 
 fn ease_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)
@@ -142,6 +156,63 @@ fn add_to(this: &mut AppView, paths: &[PathBuf], id: &str, cx: &mut Context<AppV
 }
 
 /// Opens the name box: for a new group, or to rename group `id`.
+/// The chip at `p` (window coordinates), if clips can be dropped there.
+/// Only the part of the row that's on screen counts.
+pub fn target_at(this: &AppView, p: Point<Pixels>) -> Option<Target> {
+    let view = this.scroll.handle.bounds();
+    if !view.contains(&p) {
+        return None;
+    }
+    this.groups_ui.spots.borrow().iter().find(|(_, b)| b.contains(&p)).map(|(t, _)| t.clone())
+}
+
+/// The middle of a chip, where dropped clips go.
+pub fn target_middle(this: &AppView, t: &Target) -> Option<(f32, f32)> {
+    let spots = this.groups_ui.spots.borrow();
+    let b = spots.iter().find(|(k, _)| k == t)?.1;
+    Some((f32::from(b.origin.x + b.size.width / 2.), f32::from(b.origin.y + b.size.height / 2.)))
+}
+
+/// Carried clips moved over `t` (or off every chip): it glows. True if that changed.
+pub fn set_hover(this: &mut AppView, t: Option<Target>) -> bool {
+    if this.groups_ui.hover.as_ref().map(|h| &h.0) == t.as_ref() {
+        return false;
+    }
+    let n = this.groups_ui.next();
+    this.groups_ui.hover = t.map(|t| (t, n));
+    true
+}
+
+/// Carried clips were dropped on `t`.
+pub fn drop_on(this: &mut AppView, t: Target, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<AppView>) {
+    match t {
+        Target::Group(id) => add_to(this, &paths, &id, cx),
+        Target::New => start_naming(this, None, paths, Place::Row, window, cx),
+    }
+}
+
+/// Records where a chip is drawn, for dropping clips on it.
+fn spot(this: &AppView, t: Target) -> impl IntoElement {
+    let spots = this.groups_ui.spots.clone();
+    canvas(move |b, _, _| spots.borrow_mut().push((t, b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+}
+
+/// The glow around a chip that carried clips are over.
+fn glow(this: &AppView, t: &Target, color: u32) -> Option<AnyElement> {
+    let (_, n) = this.groups_ui.hover.as_ref().filter(|h| &h.0 == t)?;
+    let ring = div().absolute().top(px(-4.)).left(px(-4.)).right(px(-4.)).bottom(px(-4.)).rounded(px(99.)).border_2().border_color(rgb(color));
+    Some(if animating() {
+        ring.with_animation(SharedString::from(format!("grp-glow-{n}")), Animation::new(GLOW_TIME), |d, t| {
+            let e = ease_out(t);
+            let o = 2. * e - 4.;
+            d.opacity(e).top(px(o)).left(px(o)).right(px(o)).bottom(px(o))
+        })
+        .into_any_element()
+    } else {
+        ring.into_any_element()
+    })
+}
+
 fn start_naming(this: &mut AppView, id: Option<String>, clips: Vec<PathBuf>, place: Place, window: &mut Window, cx: &mut Context<AppView>) {
     let name = id.as_deref().and_then(|i| this.library.group(i)).map(|g| g.name.clone()).unwrap_or_default();
     this.group_name.update(cx, |input, cx| {
@@ -277,6 +348,8 @@ pub fn row(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         clear_filter(this);
     }
     let naming_new_here = this.groups_ui.naming.as_ref().is_some_and(|n| n.id.is_none() && n.place == Place::Row);
+    // Drawn again below: each chip puts its place back.
+    this.groups_ui.spots.borrow_mut().clear();
     let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
     let groups = this.library.groups.clone();
     if !groups.is_empty() {
@@ -296,7 +369,8 @@ pub fn row(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         let color = next_color(this);
         row = row.child(drop_in(name_field(this, color, cx).w(px(NAME_W)), "group-new"));
     } else {
-        row = row.child(new_chip(groups.is_empty(), cx));
+        let over = this.groups_ui.hover.as_ref().is_some_and(|h| h.0 == Target::New);
+        row = row.child(new_chip(groups.is_empty(), over, cx).child(spot(this, Target::New)).children(glow(this, &Target::New, ACCENT)));
     }
     row.into_any_element()
 }
@@ -306,6 +380,8 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
     let id = g.map(|g| g.id.clone());
     let key = id.clone().unwrap_or_else(|| "all".into());
     let on = this.filter_group == id;
+    let target = id.clone().map(Target::Group);
+    let over = target.is_some() && this.groups_ui.hover.as_ref().map(|h| &h.0) == target.as_ref();
     let ui = &this.groups_ui;
     // Picked a moment ago, or left: it fades between its two looks.
     let fade = ui.switch.as_ref().filter(|(from, to, _, at)| (from == &id || to == &id) && animating() && at.elapsed() < LIGHT_TIME).map(|s| s.2);
@@ -330,6 +406,8 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .when(!on, |d| d.hover(move |s| s.border_color(rgb(mix(BORDER_2, lit_border, 0.6)))))
+        .children(target.clone().map(|t| spot(this, t)))
+        .children(target.as_ref().and_then(|t| glow(this, t, color)))
         .when(g.is_some(), |d| {
             let dot = div().size(px(8.)).flex_none().rounded(px(99.)).bg(rgb(color));
             d.child(match born {
@@ -384,7 +462,7 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
                 look(d, if on { e } else { 1. - e })
             })
             .into_any_element(),
-        None => look(base, if on { 1. } else { 0. }).into_any_element(),
+        None => look(base, if on || over { 1. } else { 0. }).into_any_element(),
     };
     match born {
         // A new group rises into place as it fades in.
@@ -400,8 +478,9 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
 }
 
 /// "New group": opens the name box in its place.
-fn new_chip(first: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
+fn new_chip(first: bool, over: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
     div()
+        .relative()
         .id("grp-new")
         .flex()
         .items_center()
@@ -411,13 +490,13 @@ fn new_chip(first: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
         .rounded(px(99.))
         .border_1()
         .border_dashed()
-        .border_color(rgb(BORDER_2))
+        .border_color(rgb(if over { ACCENT } else { BORDER_2 }))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(MUTED))
+        .text_color(rgb(if over { TEXT } else { MUTED }))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
-        .child(icon("plus", 14., rgb(MUTED)))
+        .child(icon("plus", 14., rgb(if over { TEXT } else { MUTED })))
         .child(if first { "New group" } else { "New" })
         .on_click(cx.listener(|this, _, window, cx| start_naming(this, None, Vec::new(), Place::Row, window, cx)))
 }

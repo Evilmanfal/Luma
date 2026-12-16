@@ -129,6 +129,7 @@ fn parts(this: &AppView) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     ];
     let mouse = vec![
         s("Drag", "Draw a box to pick clips"),
+        s("Drag a picture", "Drop clips on a group"),
         s("Ctrl+Click", "Pick clips one by one"),
         s("Right-click", "A clip's or group's menu"),
     ];
