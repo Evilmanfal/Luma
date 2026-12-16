@@ -76,6 +76,14 @@ pub struct StartConfig {
 /// recording restarted.
 pub static WOKE_UP: AtomicBool = AtomicBool::new(false);
 
+/// Whether a recording of `secs` at the size `now` goes on when the game's
+/// window becomes `new`. Not when that's much bigger and little would be
+/// lost: the recording would stay small for as long as the game runs.
+fn follows(now: (u32, u32), new: (u32, u32), secs: f64) -> bool {
+    let area = |s: (u32, u32)| s.0 as u64 * s.1 as u64;
+    area(new) * 4 <= area(now) * 5 || secs >= 60.0
+}
+
 /// How long the buffer is on hold before its memory is freed (seconds).
 pub static FREE_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10 * 60);
 
@@ -285,9 +293,10 @@ impl Recorder {
     }
 
     /// Whether the running recording can go on with `cfg`'s source instead of
-    /// starting over: the same game, at (about) the size being recorded. A
-    /// game's small splash window isn't: the game itself starts afresh, at
-    /// its own size.
+    /// starting over: the same game. At another size it's fitted into the one
+    /// being recorded (full-screen games can come back from an alt-tab at
+    /// another resolution). Only the small window a game opens first isn't
+    /// followed: the game itself starts afresh, at its own size.
     fn can_switch(&self, cfg: &StartConfig) -> bool {
         if cfg.game.is_empty() || self.state.lock().game != cfg.game || self.ring.lock().video.packets.is_empty() {
             return false;
@@ -300,8 +309,7 @@ impl Recorder {
         let Some((w, h)) = size.filter(|(w, h)| *w > 0 && *h > 0) else { return false };
         let new = d3d::output_size((w as u32, h as u32), cfg.rec.height, &cfg.rec.aspect);
         let now = *self.video.size.lock();
-        let near = |a: u32, b: u32| a.abs_diff(b) * 10 <= a.max(b);
-        near(new.0, now.0) && near(new.1, now.1)
+        follows(now, new, self.buffered_secs())
     }
 
     /// Starts (or keeps) recording. Restarts if any setting that needs a
@@ -347,6 +355,7 @@ impl Recorder {
         }
         *self.video.switch_to.lock() = None;
         self.video.held.store(false, Ordering::Relaxed);
+        self.video.window_stuck.store(false, Ordering::Relaxed);
         let clock = Instant::now();
         *self.clock.lock() = clock;
         self.running.store(true, Ordering::Relaxed);
@@ -673,4 +682,21 @@ pub fn timestamp() -> String {
 pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::follows;
+
+    #[test]
+    fn sizes_followed() {
+        let hd = (1920, 1080);
+        // Back from an alt-tab the same, without its title bar, or at a lower resolution.
+        assert!(follows(hd, hd, 5.0) && follows((1920, 1032), hd, 5.0));
+        assert!(follows(hd, (1280, 960), 5.0));
+        // A splash window, then the game.
+        assert!(!follows((640, 360), hd, 20.0));
+        // Windowed for a while, then full screen: what's recorded is worth more.
+        assert!(follows((1280, 720), hd, 120.0));
+    }
 }

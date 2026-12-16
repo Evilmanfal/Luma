@@ -53,6 +53,9 @@ pub struct VideoShared {
     pub switch_to: Mutex<Option<Source>>,
     /// The buffer is on hold: nothing is captured or encoded meanwhile.
     pub held: AtomicBool,
+    /// The game is back but its window gives no new picture: the app then
+    /// records its screen instead (see `back_from_hold`).
+    pub window_stuck: AtomicBool,
     pub frames: AtomicU64,
     pub encoder_name: Mutex<String>,
     pub size: Mutex<(u32, u32)>,
@@ -292,6 +295,43 @@ fn nv12_to_sample(gpu: &Gpu, staging: &ID3D11Texture2D, src: &ID3D11Texture2D, w
 }
 
 /// Runs until `running` is cleared. Errors end the thread (the recorder restarts it).
+/// The game is back after a hold: waits for a picture that's really new
+/// before going on. A capture that went through a full-screen game being
+/// minimized can stay stuck on its last picture, so a new one is made (it
+/// starts with what's on screen now), again if that gives nothing.
+fn back_from_hold(gpu: &Gpu, capture: &mut Capture, source: &mut Source, frame: &mut Option<ID3D11Texture2D>, cfg: &VideoConfig, shared: &VideoShared, running: &AtomicBool) -> Result<()> {
+    let going = || running.load(Ordering::Relaxed) && !shared.held.load(Ordering::Relaxed);
+    for attempt in 1..=10 {
+        if let Some(to) = shared.switch_to.lock().take() {
+            *source = to;
+        }
+        match Capture::new(gpu, *source, cfg.cursor) {
+            Ok(c) => *capture = c,
+            Err(e) => crate::paths::log(format!("back from hold, attempt {attempt}: {e:#}")),
+        }
+        let since = Instant::now();
+        while going() && since.elapsed() < Duration::from_millis(1500) {
+            if capture.latest(gpu, frame)? {
+                if attempt > 1 {
+                    crate::paths::log(format!("back from hold: a new picture on attempt {attempt} ({source:?})"));
+                }
+                return Ok(());
+            }
+            if shared.switch_to.lock().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !going() {
+            return Ok(());
+        }
+        if attempt >= 2 && matches!(source, Source::Window(_)) {
+            shared.window_stuck.store(true, Ordering::Relaxed);
+        }
+    }
+    Err(anyhow!("no frames from the screen capture"))
+}
+
 pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, running: Arc<AtomicBool>, clock: Instant) -> Result<()> {
     mf::init_thread();
     let gpu = Gpu::new(&cfg.gpu)?;
@@ -345,6 +385,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
 
     // What to capture next, when to (re)try, and how often that failed.
     let mut switching: Option<(Source, Instant, u32)> = None;
+    let mut source = cfg.source;
 
     let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
         if shared.held.load(Ordering::Relaxed) {
@@ -354,6 +395,11 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            if let Some(to) = shared.switch_to.lock().take() {
+                source = to;
+            }
+            switching = None;
+            back_from_hold(&gpu, &mut capture, &mut source, frame_tex, &cfg, &shared, &running)?;
             *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
         }
         // Wait for this frame's moment, then take whatever the screen shows now.
@@ -377,6 +423,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
             match Capture::new(&gpu, to, cfg.cursor) {
                 Ok(c) => {
                     capture = c;
+                    source = to;
                     switching = None;
                 }
                 Err(e) if tries < 10 => {

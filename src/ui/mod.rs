@@ -1469,6 +1469,13 @@ impl AppView {
             }
         }
 
+        // Back from an alt-tab, but its window gives no picture: its screen then.
+        if self.recorder.video.window_stuck.swap(false, Ordering::Relaxed) {
+            if let Some(g) = &self.game {
+                crate::paths::log(format!("{}: no picture from its window, using its screen while it fills it", g.name));
+                self.window_capture_failed = Some(g.pid);
+            }
+        }
         let r = &self.settings.recording;
         let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
         let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
