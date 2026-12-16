@@ -17,6 +17,7 @@ mod medal_page;
 mod scroller;
 mod settings_page;
 mod shortcuts;
+mod whats_new;
 pub mod theme;
 mod tray_menu;
 mod welcome;
@@ -107,6 +108,10 @@ pub struct AppView {
     pub favorites_only: bool,
     /// The keyboard shortcut sheet (press ?).
     pub shortcuts: shortcuts::Sheet,
+    /// The What's new sheet, shown once after an update.
+    pub whats_new: whats_new::Sheet,
+    /// The release open in Settings → App → What's new.
+    pub whats_new_history: Option<&'static str>,
     /// The group the Clips page shows (None: every clip).
     pub filter_group: Option<String>,
     /// The Groups row: its name box, menus and animations.
@@ -374,12 +379,21 @@ pub fn spawn_job<T: Send + 'static>(
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let mut settings = settings::load();
-        if welcome::first_start() {
+        // A first start on this PC shows Get started; a start on a newer
+        // version than this PC last ran shows What's new, once. (Looked at
+        // before this run saves anything.)
+        let first = welcome::first_start();
+        if first {
             // (Saved, so it comes back if Luma is closed before it's through.)
             settings.app.welcomed = false;
-            settings::save(&settings);
         }
         let welcome = (!settings.app.welcomed).then_some(0);
+        // Not over Get started (a first start, or one left unfinished).
+        let show_whats_new = welcome.is_none() && whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, !first);
+        if first || settings.app.seen_version != whats_new::VERSION {
+            settings.app.seen_version = whats_new::VERSION.to_string();
+            settings::save(&settings);
+        }
         // The overlay can show before the window first draws (Luma starting in the tray).
         theme::set_custom(&settings.app.custom_theme);
         theme::set_theme(&settings.app.theme, false);
@@ -458,6 +472,8 @@ impl AppView {
             favorites_only: false,
             filter_group: None,
             shortcuts: Default::default(),
+            whats_new: Default::default(),
+            whats_new_history: Some(whats_new::VERSION),
             groups_ui: Default::default(),
             group_name,
             external_only: false,
@@ -549,6 +565,9 @@ impl AppView {
             tray_menu: None,
             tray_menu_closed: None,
         };
+        if show_whats_new {
+            this.whats_new.set(true);
+        }
         this.setup_tray(cx);
         // Sleep and shutdown: stop recording first. A full-length recording is
         // saved, and the replay buffer doesn't carry the sleep into a clip.
@@ -2913,6 +2932,14 @@ impl Render for AppView {
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                 let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
+                // What's new: Esc closes it, and other keys wait.
+                if this.whats_new.is_open() {
+                    if e.keystroke.key == "escape" {
+                        this.whats_new.set(false);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if this.shortcuts.is_open() {
                     if e.keystroke.key == "escape" || question {
                         this.shortcuts.set(false);
@@ -3049,6 +3076,7 @@ impl Render for AppView {
             .children(welcome::render(self, window, cx))
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
+            .children(whats_new::sheet(self, window, cx))
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
@@ -3182,27 +3210,39 @@ fn wordmark(size: f32, window: &Window) -> gpui::Div {
 /// than the 19 px "luma" beside it, as in the design's lockup.
 const MARK: f32 = 22.;
 
-/// Luma's mark in the picked theme's colours, drawn once at the screen's
-/// exact pixel size (and again for a new theme or display scale).
-fn logo_mark(window: &mut Window) -> gpui::Div {
+/// Luma's mark in the picked theme's colours, `size` px square: drawn once
+/// at the screen's exact pixel size (and again for a new theme or display
+/// scale). Each size is kept apart, so the top bar's and What's new's don't
+/// redraw each other.
+pub(crate) fn mark_picture(window: &mut Window, size: f32) -> Option<Arc<gpui::RenderImage>> {
     use std::sync::Mutex;
-    static KEPT: Mutex<Option<(u32, mark::Colors, Arc<gpui::RenderImage>)>> = Mutex::new(None);
-    let side = (MARK * window.scale_factor()).round() as u32;
+    static KEPT: Mutex<Vec<(u32, u32, mark::Colors, Arc<gpui::RenderImage>)>> = Mutex::new(Vec::new());
+    let (slot, side) = (size.round() as u32, (size * window.scale_factor()).round() as u32);
     let colors = mark::Colors::picked();
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if !kept.as_ref().is_some_and(|(s, c, _)| *s == side && *c == colors) {
-        if let Some(mut img) = mark::rgba(side, &colors, false) {
-            // GPUI's pictures are BGRA.
-            img.pixels_mut().for_each(|p| p.0.swap(0, 2));
-            let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(img)]));
-            if let Some((_, _, old)) = kept.replace((side, colors, picture)) {
-                let _ = window.drop_image(old);
-            }
-        }
+    let at = kept.iter().position(|k| k.0 == slot);
+    if let Some(i) = at.filter(|&i| kept[i].1 == side && kept[i].2 == colors) {
+        return Some(kept[i].3.clone());
     }
+    let mut img = mark::rgba(side, &colors, false)?;
+    // GPUI's pictures are BGRA.
+    img.pixels_mut().for_each(|p| p.0.swap(0, 2));
+    let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(img)]));
+    let new = (slot, side, colors, picture.clone());
+    match at {
+        Some(i) => {
+            let _ = window.drop_image(std::mem::replace(&mut kept[i], new).3);
+        }
+        None => kept.push(new),
+    }
+    Some(picture)
+}
+
+/// Luma's mark for the top bar.
+fn logo_mark(window: &mut Window) -> gpui::Div {
     let slot = div().size(px(MARK)).flex_none();
-    match kept.as_ref() {
-        Some((_, _, picture)) => slot.child(gpui::img(picture.clone()).size_full()),
+    match mark_picture(window, MARK) {
+        Some(picture) => slot.child(gpui::img(picture).size_full()),
         None => slot,
     }
 }

@@ -3,6 +3,8 @@
 // 2. Builds the in-game overlay (hook/, `luma_hook.dll`) first and puts it
 //    inside luma.exe, so Luma is a single file to download. Luma writes the
 //    DLL out to its data folder when the in-game overlay needs it.
+// 3. Puts every release's notes (release-notes/v*.md) inside luma.exe, for
+//    the What's new sheet and Settings → App → What's new.
 use std::path::PathBuf;
 
 fn main() {
@@ -24,6 +26,38 @@ fn main() {
         }
     }
     build_hook();
+    release_notes();
+}
+
+/// Writes `release_notes.rs` into OUT_DIR: `NOTES`, each release's version and
+/// notes, newest first.
+fn release_notes() {
+    println!("cargo:rerun-if-changed=release-notes");
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("release-notes");
+    let version = |s: &str| -> Option<(u32, u32, u32)> {
+        let mut it = s.split('.').map(|p| p.parse::<u32>().ok());
+        Some((it.next()??, it.next()??, it.next()??))
+    };
+    let mut notes: Vec<((u32, u32, u32), String, PathBuf)> = std::fs::read_dir(&dir)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let v = name.strip_prefix('v')?.strip_suffix(".md")?.to_string();
+                    Some((version(&v)?, v, e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    notes.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = String::from("/// Each release's version and notes (release-notes/v*.md), newest first.\npub const NOTES: &[(&str, &str)] = &[\n");
+    for (_, v, path) in notes {
+        println!("cargo:rerun-if-changed={}", path.display());
+        out += &format!("    ({v:?}, include_str!({:?})),\n", path.display().to_string());
+    }
+    out += "];\n";
+    let file = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("release_notes.rs");
+    std::fs::write(file, out).expect("write release_notes.rs");
 }
 
 fn build_hook() {

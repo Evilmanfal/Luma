@@ -511,6 +511,8 @@ pub struct App {
     /// Seen (or skipped) the "Get started" steps. Only a first start sets it
     /// to false (see ui::welcome).
     pub welcomed: bool,
+    /// The newest version whose What's new sheet was shown (empty: none yet).
+    pub seen_version: String,
 }
 
 /// Luma's own colours, the custom theme's starting point.
@@ -548,6 +550,7 @@ impl Default for App {
             theme: default_theme(),
             custom_theme: default_custom_theme(),
             welcomed: true,
+            seen_version: String::new(),
         }
     }
 }
