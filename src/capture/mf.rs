@@ -140,7 +140,8 @@ fn friendly_name(act: &IMFActivate) -> String {
 }
 
 /// The H.264 SPS/PPS NAL units (Annex B, with start codes) at the front of a keyframe.
-pub fn h264_parameter_sets(annexb: &[u8]) -> Vec<u8> {
+#[cfg(test)]
+fn h264_parameter_sets(annexb: &[u8]) -> Vec<u8> {
     parameter_sets(annexb, false)
 }
 

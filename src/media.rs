@@ -791,7 +791,6 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         let mut gate = EncoderGate::new();
         let total: f64 = job.keep.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>().max(0.001);
         let mut out_t: i64 = 0; // where the current part starts in the output
-        let mut done = 0.0;
         // Seconds spent reading (decoding), copying frames, and encoding.
         let mut perf = (0f64, 0f64, 0f64);
         for &(start, end) in &job.keep {
@@ -884,7 +883,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     gate.wait(&writer, vs, cancel);
                     perf.2 += t_write.elapsed().as_secs_f64();
                     video_frames += 1;
-                    done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
+                    let done = (out_t as f64 / SEC as f64) + (ts - s0) as f64 / SEC as f64;
                     progress.store(((done / total) * 1000.0).min(999.0) as u32, Ordering::Relaxed);
                 } else if let Some(k) = streams.iter().position(|&s| s == idx) {
                     let bytes = mf::sample_bytes(&sample)?;

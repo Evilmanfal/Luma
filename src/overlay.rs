@@ -67,7 +67,6 @@ pub enum Command {
     Thumb(u64, PathBuf),
     Corner(u32),
     WindowEnabled(bool),
-    Quit,
 }
 
 #[derive(Clone)]
@@ -240,6 +239,16 @@ impl Picture {
         }
     }
 
+    /// Luma's mark (the replay ring) in the theme's colours, `size` px square.
+    fn mark(&mut self, x: f32, y: f32, size: f32) {
+        let Some(img) = crate::ui::mark::rgba(size.round() as u32, &crate::ui::mark::Colors::picked(), false) else { return };
+        let (x, y) = (x.round().max(0.0) as u32, y.round().max(0.0) as u32);
+        for (ix, iy, p) in img.enumerate_pixels() {
+            let rgb = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+            self.blend(x + ix, y + iy, rgb, p[3] as f32 / 255.0);
+        }
+    }
+
     /// Draws an RGB picture (already `w`×`h`) clipped to a rounded rectangle.
     fn image(&mut self, img: &image::RgbImage, x: f32, y: f32, r: f32) {
         let (w, h) = (img.width() as f32, img.height() as f32);
@@ -374,8 +383,6 @@ impl Drop for Text {
     }
 }
 
-/// Luma's mark (a four-point star), in a 24-unit box.
-const STAR: [(f32, f32); 8] = [(12.0, 2.0), (14.0, 10.0), (22.0, 12.0), (14.0, 14.0), (12.0, 22.0), (10.0, 14.0), (2.0, 12.0), (10.0, 10.0)];
 /// A bookmark ribbon, in a 24-unit box.
 const BOOKMARK: [(f32, f32); 5] = [(6.0, 3.0), (18.0, 3.0), (18.0, 21.0), (12.0, 17.0), (6.0, 21.0)];
 
@@ -440,7 +447,8 @@ fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
             text.draw(&mut pic, length, bx + u(4.0), by, lw, bh, u(10.0), Face::Mono, TEXT);
         }
         x = tx + tw + u(12.0);
-        pic.icon(&STAR, x, u(15.0), u(14.0), ACCENT);
+        // The ring sits inside its box: the box starts left of the text's edge.
+        pic.mark(x - u(1.5), u(13.0), u(18.0));
         text.draw(&mut pic, &n.title, x + u(20.0), u(12.0), w - x - u(32.0), u(20.0), u(14.0), Face::ExtraBold, TEXT);
     } else {
         text.draw(&mut pic, &n.title, x, u(12.0), w - x - u(12.0), u(20.0), u(14.0), Face::ExtraBold, TEXT);
@@ -652,7 +660,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
                 }
             }
-            Ok(Command::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         let Some(l) = live.as_mut() else { continue };

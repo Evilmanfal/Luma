@@ -82,7 +82,14 @@ as you on this PC could sign. To go back to typing it:
    signed in (`gh auth login`).
 
 Version numbers only go up: use the next one after the latest release
-(`gh release list -L 1`).
+(`gh release list -L 1`). From 1.0.0 on, releases are published as full
+releases; 0.x versions were pre-releases.
+
+The notes for 1.0.0 are in `release-notes/v1.0.0.md`:
+
+```powershell
+.\release.ps1 -Version 1.0.0 -Key "$env:USERPROFILE\.luma\release-signing.key" -Notes release-notes\v1.0.0.md
+```
 
 ## Taking a release down
 

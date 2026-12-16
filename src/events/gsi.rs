@@ -108,8 +108,6 @@ pub fn listen(tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicBool>, game:
     });
 }
 
-use std::io::Read;
-
 /// Remembers the last state to spot changes.
 #[derive(Default)]
 pub struct Tracker {

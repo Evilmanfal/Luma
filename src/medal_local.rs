@@ -253,7 +253,8 @@ pub fn game_from_file(stem: &str) -> Option<String> {
         if !name.is_empty() {
             // Split "CobblemonMinecraft" into words.
             let mut out = String::new();
-            for (i, ch) in name.chars().enumerate() {
+            // Byte positions (char_indices): a name can have letters like "é".
+            for (i, ch) in name.char_indices() {
                 if i > 0 && ch.is_ascii_uppercase() && !name[..i].ends_with(|p: char| p.is_ascii_uppercase()) {
                     out.push(' ');
                 }
@@ -677,6 +678,14 @@ pub fn luma_clip_count() -> usize {
 mod tests {
     use crate::library::Tagged;
     use serde_json::json;
+
+    /// Game names from Medal's file names, accented letters included.
+    #[test]
+    fn game_names_from_files() {
+        assert_eq!(super::game_from_file("MedalTVValorant20250123200953-tr-edit").as_deref(), Some("Valorant"));
+        assert_eq!(super::game_from_file("MedalTVCobblemonMinecraft20250101").as_deref(), Some("Cobblemon Minecraft"));
+        assert_eq!(super::game_from_file("MedalTVPokémonLegends20250101").as_deref(), Some("Pokémon Legends"));
+    }
 
     #[test]
     fn tags_keep_medal_objects() {

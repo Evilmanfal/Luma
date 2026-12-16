@@ -9,11 +9,14 @@ pub use discord_copy::self_test as discord_copy_self_test;
 mod coin;
 mod coin_gpu;
 mod editor;
+mod groups;
 mod images;
+pub mod mark;
 pub mod icons;
 mod medal_page;
 mod scroller;
 mod settings_page;
+mod shortcuts;
 pub mod theme;
 mod tray_menu;
 mod welcome;
@@ -23,8 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
-use parking_lot::Mutex;
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, Window};
 
 use crate::capture::d3d::Source;
 use crate::win;
@@ -79,6 +81,8 @@ pub struct AppView {
     hotkeys: HotkeyWatcher,
     pub overlay: Overlay,
     tray: Option<Tray>,
+    /// Luma's icon in the theme's colours, on the window and in the tray.
+    themed_icon: crate::tray::ThemedIcon,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -101,6 +105,14 @@ pub struct AppView {
     /// The games the Clips page shows (empty: all of them).
     pub filter_games: Vec<String>,
     pub favorites_only: bool,
+    /// The keyboard shortcut sheet (press ?).
+    pub shortcuts: shortcuts::Sheet,
+    /// The group the Clips page shows (None: every clip).
+    pub filter_group: Option<String>,
+    /// The Groups row: its name box, menus and animations.
+    pub groups_ui: groups::GroupsUi,
+    /// The name box for a new or renamed group.
+    pub group_name: Entity<TextInput>,
     /// Only clips in folders added in Settings → Clips.
     pub external_only: bool,
     pub search: Entity<TextInput>,
@@ -234,7 +246,6 @@ pub struct AppView {
     pub settings_search: Entity<TextInput>,
     voice: Option<crate::voice::VoiceClipper>,
     pub voice_error: Option<String>,
-    voice_rx: async_channel::Receiver<()>,
     voice_tx: async_channel::Sender<()>,
     last_disk_warning: Option<Instant>,
     last_unread: usize,
@@ -398,6 +409,8 @@ impl AppView {
             cx.notify();
         })
         .detach();
+        let group_name = cx.new(|cx| TextInput::new(cx, "Group name", ""));
+        cx.subscribe_in(&group_name, window, |this: &mut AppView, _, _: &crate::text_input::Submitted, window, cx| groups::submit_name(this, window, cx)).detach();
         let search = cx.new(|cx| TextInput::new(cx, "Search", ""));
         cx.observe(&search, |this: &mut AppView, input, cx| {
             // Typing in the search box shows the matching clips.
@@ -427,6 +440,7 @@ impl AppView {
             hotkeys,
             overlay,
             tray: None,
+            themed_icon: crate::tray::ThemedIcon::new(),
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -442,6 +456,10 @@ impl AppView {
             inject_note: None,
             filter_games: Vec::new(),
             favorites_only: false,
+            filter_group: None,
+            shortcuts: Default::default(),
+            groups_ui: Default::default(),
+            group_name,
             external_only: false,
             search,
             games_open: false,
@@ -514,7 +532,6 @@ impl AppView {
             settings_search,
             voice: None,
             voice_error: None,
-            voice_rx: voice_rx.clone(),
             voice_tx,
             last_disk_warning: None,
             last_unread: 0,
@@ -1360,12 +1377,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Settings that change the encoder need a restart of the recording.
-    pub fn restart_recording(&mut self, cx: &mut Context<Self>) {
-        self.recorder.stop();
-        self.tick(cx);
-    }
-
     fn clips_dir(&self) -> PathBuf {
         PathBuf::from(self.settings.clips_dir())
     }
@@ -1906,7 +1917,7 @@ impl AppView {
                 self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
                 cx.notify();
             }
-            RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
+            RecorderEvent::Started | RecorderEvent::Stopped => cx.notify(),
         }
     }
 
@@ -2566,15 +2577,15 @@ impl AppView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .text_size(px(19.))
                     .whitespace_nowrap()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
                         // Your own icon (Settings → App → Look) comes first.
-                        (Some(picture), _) => div().size(px(26.)).flex_none().child(gpui::img(picture).size_full()).into_any_element(),
-                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
-                        (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
+                        (Some(picture), _) => div().size(px(26.)).flex_none().mr(px(8.)).child(gpui::img(picture).size_full()),
+                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).mr(px(8.)),
+                        // The ring has room around it in its box: less gap.
+                        (None, theme::Decor::None) => logo_mark(window).mr(px(5.)),
                     })
                     .child(wordmark(19., window))
                     .into_any_element()
@@ -2748,6 +2759,7 @@ impl Render for AppView {
         settings_page::set_animate(self.settings.app.animate());
         theme::set_custom(&self.settings.app.custom_theme);
         theme::set_theme(&self.settings.app.theme, self.settings.app.animate());
+        self.themed_icon.show(self.hwnd, self.tray.as_mut());
         if theme::begin_frame() {
             window.request_animation_frame();
         }
@@ -2897,6 +2909,22 @@ impl Render for AppView {
                 if this.welcome.is_some() {
                     return;
                 }
+                // ? shows every shortcut (not while typing: then it's text).
+                // While it's up, Esc or ? closes it and other keys wait.
+                let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
+                let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
+                if this.shortcuts.is_open() {
+                    if e.keystroke.key == "escape" || question {
+                        this.shortcuts.set(false);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if question && !typing_now && !m.control && !m.alt {
+                    this.shortcuts.set(true);
+                    cx.notify();
+                    return;
+                }
                 // Alt+Left / Alt+Right: back and forward on the Medal page.
                 if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
                     match e.keystroke.key.as_str() {
@@ -2948,6 +2976,12 @@ impl Render for AppView {
                         }
                         _ => {}
                     }
+                    return;
+                }
+                // Esc closes a group's name box or menu.
+                if this.page == Page::Clips && e.keystroke.key == "escape" && groups::escape(this) {
+                    this.focus.focus(window);
+                    cx.notify();
                     return;
                 }
                 // Esc leaves a clip name being typed on the Clips page, unchanged.
@@ -3014,6 +3048,7 @@ impl Render for AppView {
             .children(clips::trim_choice(self, cx))
             .children(welcome::render(self, window, cx))
             .children(toast)
+            .children(shortcuts::sheet(self, window, cx))
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
@@ -3115,8 +3150,6 @@ pub fn perf_mode() -> bool {
     PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub type Shared<T> = Arc<Mutex<T>>;
-
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
 /// with an accent edge and the letters in it (or your own picture, see
 /// `local_kit_badge`).
@@ -3143,6 +3176,35 @@ fn wordmark(size: f32, window: &Window) -> gpui::Div {
         word = word.child(div().absolute().top_0().left(line.x_for_index(i) - px(pulled)).child(letter.to_string()));
     }
     word.w(line.width - px(pulled))
+}
+
+/// The mark's box in the top bar. The ring in it stands a little taller
+/// than the 19 px "luma" beside it, as in the design's lockup.
+const MARK: f32 = 22.;
+
+/// Luma's mark in the picked theme's colours, drawn once at the screen's
+/// exact pixel size (and again for a new theme or display scale).
+fn logo_mark(window: &mut Window) -> gpui::Div {
+    use std::sync::Mutex;
+    static KEPT: Mutex<Option<(u32, mark::Colors, Arc<gpui::RenderImage>)>> = Mutex::new(None);
+    let side = (MARK * window.scale_factor()).round() as u32;
+    let colors = mark::Colors::picked();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept.as_ref().is_some_and(|(s, c, _)| *s == side && *c == colors) {
+        if let Some(mut img) = mark::rgba(side, &colors, false) {
+            // GPUI's pictures are BGRA.
+            img.pixels_mut().for_each(|p| p.0.swap(0, 2));
+            let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(img)]));
+            if let Some((_, _, old)) = kept.replace((side, colors, picture)) {
+                let _ = window.drop_image(old);
+            }
+        }
+    }
+    let slot = div().size(px(MARK)).flex_none();
+    match kept.as_ref() {
+        Some((_, _, picture)) => slot.child(gpui::img(picture.clone()).size_full()),
+        None => slot,
+    }
 }
 
 fn kit_badge(scale: f32) -> gpui::Div {
@@ -3250,7 +3312,3 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
-fn logo() -> Arc<gpui::Image> {
-    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/luma.png").to_vec()))).clone()
-}

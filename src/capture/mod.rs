@@ -30,7 +30,8 @@ use video::VideoShared;
 /// Something the recorder wants the app to know.
 #[derive(Clone, Debug)]
 pub enum RecorderEvent {
-    Started { encoder: String, size: (u32, u32) },
+    /// Frames are being encoded (the encoder is in the recorder's state).
+    Started,
     Stopped,
     ClipSaved { path: PathBuf, request: ClipRequest },
     ScreenshotSaved(PathBuf),
@@ -372,8 +373,8 @@ impl Recorder {
                                     std::thread::sleep(Duration::from_millis(50));
                                     if shared.frames.load(Ordering::Relaxed) > 0 {
                                         let encoder = shared.encoder_name.lock().clone();
-                                        me.state.lock().encoder = encoder.clone();
-                                        let _ = me.events.try_send(RecorderEvent::Started { encoder, size: *shared.size.lock() });
+                                        me.state.lock().encoder = encoder;
+                                        let _ = me.events.try_send(RecorderEvent::Started);
                                         return;
                                     }
                                     if !me.running.load(Ordering::Relaxed) {
@@ -698,12 +699,6 @@ impl Recorder {
             }
         });
     }
-}
-
-/// "2026-11-26 22-10-05" in local time.
-pub fn timestamp() -> String {
-    let t = local_time();
-    format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.0, t.1, t.2, t.3, t.4, t.5)
 }
 
 pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {

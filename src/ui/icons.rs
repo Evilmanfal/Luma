@@ -78,6 +78,7 @@ fn source(name: &str) -> Option<String> {
         "window-close" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "user-plus" => stroke(r#"<circle cx="9" cy="8" r="4"/><path d="M2 20a7 7 0 0 1 14 0M19 8v6M16 11h6"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
+        "plus" => stroke(r#"<path d="M12 5v14M5 12h14"/>"#),
         "deco-dragons" => dragons(DRAGON),
         "deco-dragon-lights" => dragons(DRAGON_LIGHTS),
         "deco-white" => white_marks(),
