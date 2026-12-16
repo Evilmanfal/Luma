@@ -1,6 +1,6 @@
 //! "Get started": shown over Luma the first time it's opened on a PC. A few
 //! steps with the settings that matter most, the same controls as in
-//! Settings. Every step can be skipped; Settings → Advanced opens it again.
+//! Settings. Every step can be skipped; Settings → App opens it again.
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Window};
 
