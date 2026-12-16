@@ -152,8 +152,10 @@ fn section_body(this: &mut AppView, sec: Section, wide: bool, window: &mut Windo
         }
         Section::App => {
             let w = windows_settings(this, window, cx);
+            note_found(super::whats_new::HISTORY, "", true);
+            let notes = super::whats_new::history(this, cx);
             note_found("Troubleshooting", "", true);
-            parts(w, vec![("Troubleshooting", advanced(this, cx))])
+            parts(w, vec![(super::whats_new::HISTORY, notes), ("Troubleshooting", advanced(this, cx))])
         }
     }
 }
@@ -237,6 +239,15 @@ fn search_results(query: &str) -> Vec<Found> {
     let mut hits: Vec<(i32, Found)> = INDEX.with(|i| i.borrow().iter().flatten().filter_map(|f| match_score(f, &q).map(|s| (s, f.clone()))).collect());
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     hits.into_iter().take(8).map(|(_, f)| f).collect()
+}
+
+/// Opens Settings at `label` in `sec`, scrolled to it and lit for a moment.
+pub(super) fn show_setting(this: &mut AppView, sec: Section, label: &str) {
+    this.page = super::Page::Settings;
+    this.settings_section = sec;
+    this.settings_menu = None;
+    FIND.with(|x| *x.borrow_mut() = Some((label.to_string(), Instant::now(), false)));
+    FIND_AT.set(None);
 }
 
 /// Opens the section of `f`, scrolls to it and flashes it.

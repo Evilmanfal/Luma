@@ -59,13 +59,29 @@ as you on this PC could sign. To go back to typing it:
 ## Each release
 
 1. Be on `main`, up to date (`git pull`), with everything committed.
-2. Write the "what's new" bullets in a Markdown file (just the bullets; the
-   install text is added for you). Say what changed for the people using
-   Luma, in plain words.
+2. Write the "what's new" bullets in `release-notes\v<version>.md`, for
+   example `release-notes\v1.0.1.md`. Luma shows them itself after it
+   updates, and the GitHub release gets them with the install text added.
+   Say what changed for the people using Luma, in plain words. Each line is
+   one of two kinds:
+
+   ```markdown
+   - **Groups:** Sort clips into your own groups, like Aces or Funny. <!-- layers -->
+   - Fixed: a Medal clip with an accented letter in its file name could crash Luma.
+   ```
+
+   A line with a bold title is a change: Luma's What's new sheet shows its
+   title and text beside an icon. The comment at the end names the icon
+   (GitHub hides it): `ring`, `palette`, `layers`, `drag-out`, `keyboard`,
+   `film`, `star`, `folder`, `bell`, `users`, `trophy`, `crosshair`, `tag`,
+   `upload`, `search`, `camera` or `volume`. Without one, or with another
+   name, the change gets a sparkle. A line without a title is a small note
+   under the changes, for fixes. Keep it to about five changes: the sheet
+   shows them all at once.
 3. Check it builds, passes the tests, and signs, without publishing:
 
    ```powershell
-   .\release.ps1 -Version 0.2.19 -Key "$env:USERPROFILE\.luma\release-signing.key" -Notes my-notes.md
+   .\release.ps1 -Version 1.0.1 -Key "$env:USERPROFILE\.luma\release-signing.key"
    ```
 
    It asks for your key's passphrase first (unless it's remembered). Everything ends up in `dist\` (ignored by git). Try `dist\luma.exe` if you
@@ -73,23 +89,17 @@ as you on this PC could sign. To go back to typing it:
 4. Publish:
 
    ```powershell
-   .\release.ps1 -Version 0.2.19 -Key "$env:USERPROFILE\.luma\release-signing.key" -Notes my-notes.md -Publish
+   .\release.ps1 -Version 1.0.1 -Key "$env:USERPROFILE\.luma\release-signing.key" -Publish
    ```
 
-   This commits the version bump, pushes it to `main`, and creates the GitHub
-   pre-release with the installer, the portable exe, the signatures and
-   `SHA256SUMS.txt`. You need write access to the repo and the `gh` CLI
-   signed in (`gh auth login`).
+   This commits the version bump and the notes file, pushes them to `main`,
+   and creates the GitHub release with the installer, the portable exe, the
+   signatures and `SHA256SUMS.txt`. You need write access to the repo and the
+   `gh` CLI signed in (`gh auth login`).
 
 Version numbers only go up: use the next one after the latest release
 (`gh release list -L 1`). From 1.0.0 on, releases are published as full
 releases; 0.x versions were pre-releases.
-
-The notes for 1.0.0 are in `release-notes/v1.0.0.md`:
-
-```powershell
-.\release.ps1 -Version 1.0.0 -Key "$env:USERPROFILE\.luma\release-signing.key" -Notes release-notes\v1.0.0.md
-```
 
 ## Taking a release down
 

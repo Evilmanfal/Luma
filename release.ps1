@@ -2,15 +2,16 @@
 # into dist\, and with -Publish also commits, pushes to main and creates the
 # GitHub pre-release. See RELEASING.md.
 #
-#   .\release.ps1 -Version 0.2.19 -Key C:\Users\you\.luma\release-signing.key -Notes notes.md
-#   .\release.ps1 -Version 0.2.19 -Key ... -Notes notes.md -Publish
+#   .\release.ps1 -Version 1.0.1 -Key C:\Users\you\.luma\release-signing.key
+#   .\release.ps1 -Version 1.0.1 -Key ... -Publish
 #   .\release.ps1 -NewKey C:\Users\you\.luma\release-signing.key      (once: a new signing key)
 #   .\release.ps1 -EncryptKey C:\Users\you\.luma\release-signing.key  (once: encrypt an older key)
 #   .\release.ps1 -RememberPassphrase C:\Users\you\.luma\release-signing.key  (releases stop asking)
 #   .\release.ps1 -ForgetPassphrase C:\Users\you\.luma\release-signing.key    (they ask again)
 #
-# -Notes is a Markdown file with just the "what's new" bullets; the install
-# and known-limits text around them is added here, the same for every release.
+# The "what's new" bullets are in release-notes\v<version>.md. Luma shows
+# them itself after it updates (they're built into luma.exe), and the GitHub
+# release gets them with the install and known-limits text added here.
 # Signing keys are stored encrypted; the passphrase is asked for here and
 # handed to luma.exe for that one step only. A remembered passphrase is kept
 # next to the key, encrypted by Windows for your account on this PC (DPAPI),
@@ -19,7 +20,7 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Version,
     [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Key,
-    [Parameter(Mandatory, ParameterSetName = 'Release')][string]$Notes,
+    [Parameter(ParameterSetName = 'Release')][string]$Notes,
     [Parameter(ParameterSetName = 'Release')][switch]$Publish,
     [Parameter(Mandatory, ParameterSetName = 'NewKey')][string]$NewKey,
     [Parameter(Mandatory, ParameterSetName = 'EncryptKey')][string]$EncryptKey,
@@ -131,7 +132,12 @@ if ($PSCmdlet.ParameterSetName -ne 'Release') {
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "version must look like 0.2.19" }
 if (-not (Test-Path $Key)) { Fail "no key file at $Key" }
+# The notes Luma shows are release-notes\v<version>.md: the release uses that file too.
+$notesFile = "release-notes\v$Version.md"
+if (-not $Notes) { $Notes = $notesFile }
+if (-not (Test-Path $notesFile)) { Fail "write the notes in $notesFile first (Luma shows them in What's new)" }
 if (-not (Test-Path $Notes)) { Fail "no notes file at $Notes" }
+if ((Resolve-Path $Notes).Path -ne (Resolve-Path $notesFile).Path) { Fail "put the notes in $notesFile (Luma shows them in What's new)" }
 $tag = "v$Version"
 # Remembered, or asked first so the build doesn't stop halfway to wait for it.
 $pass = Get-SavedPassphrase $Key
@@ -139,7 +145,7 @@ $typed = -not $pass
 if ($typed) { $pass = Read-Passphrase "Passphrase for $Key" }
 if ($Publish) {
     # (A dry run's version bump is fine: this run makes the same one.)
-    if (git status --porcelain --untracked-files=no -- . ':!Cargo.toml' ':!hook/Cargo.toml' ':!Cargo.lock') { Fail "commit or stash your changes first (git status)" }
+    if (git status --porcelain --untracked-files=no -- . ':!Cargo.toml' ':!hook/Cargo.toml' ':!Cargo.lock' ':!release-notes') { Fail "commit or stash your changes first (git status)" }
     git fetch origin main --quiet
     if ((git rev-list --count HEAD..origin/main) -ne '0') { Fail "main has commits you don't have: git pull first" }
     if (gh release view $tag 2>$null) { Fail "$tag is already released" }
@@ -209,7 +215,7 @@ if (-not $Publish) {
 }
 
 Step "Commit and push"
-git add Cargo.toml hook/Cargo.toml Cargo.lock
+git add Cargo.toml hook/Cargo.toml Cargo.lock $notesFile
 git commit -m "Luma $tag"
 git push origin HEAD:main
 if ($LASTEXITCODE -ne 0) { Fail "push failed" }
