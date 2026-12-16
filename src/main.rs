@@ -580,6 +580,7 @@ fn main() {
         return;
     }
     installer::refresh_version();
+    installer::refresh_icon();
     discord::start();
     let hidden = args.iter().any(|a| a == "--minimized");
     Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
