@@ -1,5 +1,6 @@
 //! Luma's mark, the replay ring: a ring that brightens as it goes round,
-//! a glowing core, and a star where the ring ends. It's drawn from SVG in
+//! a glowing core, and a star where the ring ends. Some themes put their
+//! own symbol (a `Glyph`) where the star is. It's drawn from SVG in
 //! the picked theme's colours, for the top bar, the in-game overlay, the
 //! window and the tray. `write_icons` (a test) makes assets/luma.ico and
 //! assets/luma.png from it, in Luma's own colours.
@@ -18,6 +19,18 @@ pub struct Colors {
     pub pale: u32,
     /// The ring's colour at the start of each arc, then at its end.
     pub ramp: [u32; 5],
+    /// What's drawn where the ring ends.
+    pub glyph: Glyph,
+}
+
+/// The symbol where the ring ends: Luma's star, or a theme's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Star,
+    Chip,
+    Maple,
+    Blossom,
+    Reel,
 }
 
 impl Colors {
@@ -32,12 +45,13 @@ impl Colors {
             light,
             pale: blend(light, 0xffffff, 0.5),
             ramp: [step(0.10, 0.), step(0.31, 0.06), step(0.50, 0.30), step(0.76, 0.73), light],
+            glyph: Glyph::Star,
         }
     }
 
     /// The picked theme's (once it has faded in).
     pub fn picked() -> Colors {
-        Colors::new(theme::picked(theme::BG), theme::picked(theme::ACCENT))
+        Colors { glyph: theme::glyph(), ..Colors::new(theme::picked(theme::BG), theme::picked(theme::ACCENT)) }
     }
 }
 
@@ -51,6 +65,19 @@ const ARC_3: &str = "M201.9 404.5 L193.2 401.3 L184.7 397.6 L176.4 393.4 L168.3 
 const ARC_4: &str = "M93.8 227.4 L95.0 220.1 L96.6 212.8 L98.5 205.6 L100.7 198.5 L103.3 191.4 L106.1 184.5 L109.3 177.7 L112.8 171.1 L116.5 164.6 L120.6 158.2 L125.0 152.1 L129.6 146.1 L134.5 140.4 L139.7 134.8 L145.1 129.5 L150.8 124.5 L156.7 119.7 L162.8 115.1 L169.1 110.9 L175.6 106.9 L182.3 103.2 L189.2 99.8 L196.2 96.7 L203.3 94.0 L218.4 140.3 L213.2 141.9 L208.0 143.7 L202.8 145.8 L197.8 148.1 L192.9 150.6 L188.1 153.4 L183.4 156.3 L178.8 159.5 L174.4 162.9 L170.1 166.5 L166.0 170.3 L162.0 174.3 L158.2 178.5 L154.7 182.8 L151.3 187.3 L148.1 192.0 L145.1 196.8 L142.3 201.8 L139.8 206.9 L137.5 212.1 L135.4 217.4 L133.6 222.8 L132.0 228.3 L130.6 233.9Z";
 /// The four-point star at the ring's bright end.
 const STAR: &str = "M259.4 81.9 L236.9 117.1 L259.4 152.4 L218.9 141.9 L192.3 174.2 L189.8 132.4 L150.9 117.1 L189.8 101.9 L192.3 60.1 L218.9 92.4Z";
+
+/// The other glyphs, drawn around (0, 0) about as big as the star, then
+/// moved to the star's place (`GLYPH_AT`).
+/// A chip: a cut-corner square with a hole and two pins a side.
+const CHIP: &str = "M-22 -34 L22 -34 L34 -22 L34 22 L22 34 L-22 34 L-34 22 L-34 -22ZM-14 -14 L14 -14 L14 14 L-14 14ZM-18.5 -57 L-9.5 -57 L-9.5 -42 L-18.5 -42ZM9.5 -57 L18.5 -57 L18.5 -42 L9.5 -42ZM57 -18.5 L57 -9.5 L42 -9.5 L42 -18.5ZM57 9.5 L57 18.5 L42 18.5 L42 9.5ZM18.5 57 L9.5 57 L9.5 42 L18.5 42ZM-9.5 57 L-18.5 57 L-18.5 42 L-9.5 42ZM-57 18.5 L-57 9.5 L-42 9.5 L-42 18.5ZM-57 -9.5 L-57 -18.5 L-42 -18.5 L-42 -9.5Z";
+/// A maple leaf on its stem.
+const MAPLE: &str = "M0 -71.2 L7 -48.2 L17.6 -52.4 L12.2 -28 L29.6 -34.6 L54.3 -35.4 L37.9 -17.8 L44.4 -10.2 L24.6 -2.3 L43.6 13.6 L27.9 14.8 L6.7 7.6 L3.9 7.2 L3.9 56.5 L-3.9 56.5 L-3.9 7.2 L-6.7 7.6 L-27.9 14.8 L-43.6 13.6 L-24.6 -2.3 L-44.4 -10.2 L-37.9 -17.8 L-54.3 -35.4 L-29.6 -34.6 L-12.2 -28 L-17.6 -52.4 L-7 -48.2 L0 -71.2Z";
+/// A blossom of five notched petals.
+const BLOSSOM: &str = "M0 -4 C-20 -10 -32 -34 -15 -55 L0 -45 L15 -55 C32 -34 20 -10 0 -4Z M3.8 -1.2 C3.3 -22.1 22.4 -40.9 47.7 -31.3 L42.8 -13.9 L56.9 -2.7 C42.2 19.9 15.7 15.9 3.8 -1.2Z M2.4 3.2 C22.1 -3.7 45.9 8.7 44.5 35.7 L26.5 36.4 L20.2 53.3 C-5.9 46.3 -10.3 19.8 2.4 3.2Z M-2.4 3.2 C10.3 19.8 5.9 46.3 -20.2 53.3 L-26.5 36.4 L-44.5 35.7 C-45.9 8.7 -22.1 -3.7 -2.4 3.2Z M-3.8 -1.2 C-15.7 15.9 -42.2 19.9 -56.9 -2.7 L-42.8 -13.9 L-47.7 -31.3 C-22.4 -40.9 -3.3 -22.1 -3.8 -1.2Z";
+/// A film reel: a disc with five holes round a hub.
+const REEL: &str = "M-52 0 A52 52 0 1 1 52 0 A52 52 0 1 1 -52 0ZM-13 -29 A13 13 0 1 1 13 -29 A13 13 0 1 1 -13 -29ZM14.6 -9 A13 13 0 1 1 40.6 -9 A13 13 0 1 1 14.6 -9ZM4 23.5 A13 13 0 1 1 30 23.5 A13 13 0 1 1 4 23.5ZM-30 23.5 A13 13 0 1 1 -4 23.5 A13 13 0 1 1 -30 23.5ZM-40.6 -9 A13 13 0 1 1 -14.6 -9 A13 13 0 1 1 -40.6 -9ZM-5.5 0 A5.5 5.5 0 1 1 5.5 0 A5.5 5.5 0 1 1 -5.5 0Z";
+/// The star's middle.
+const GLYPH_AT: (f32, f32) = (206., 117.);
 
 /// Where each arc's gradient runs, in the 512-unit box.
 const ARC_ENDS: [(f32, f32); 5] = [(317.7, 123.7), (393.2, 305.9), (206.1, 393.2), (112.2, 230.6), (201.3, 120.6)];
@@ -74,12 +101,30 @@ pub fn svg(c: &Colors, tile: bool) -> String {
             r##"<radialGradient id="core"><stop offset="0" stop-color="#fffaf0"/><stop offset=".45" stop-color="{light}"/><stop offset="1" stop-color="{accent}"/></radialGradient>"##,
             r#"<radialGradient id="glow"><stop offset="0" stop-color="{accent}" stop-opacity=".42"/><stop offset="1" stop-color="{accent}" stop-opacity="0"/></radialGradient>"#,
             r#"<radialGradient id="shine"><stop offset="0" stop-color="{pale}" stop-opacity=".6"/><stop offset=".5" stop-color="{light}" stop-opacity=".2"/><stop offset="1" stop-color="{light}" stop-opacity="0"/></radialGradient>"#,
+            r##"<radialGradient id="glyph" cx=".5" cy=".45" r=".65"><stop offset="0" stop-color="#ffffff"/><stop offset=".4" stop-color="{pale}"/><stop offset="1" stop-color="{light}"/></radialGradient>"##,
             r##"<radialGradient id="star" cx=".5" cy=".55" r=".6"><stop offset="0" stop-color="#ffffff"/><stop offset=".5" stop-color="{pale}"/><stop offset="1" stop-color="{light}"/></radialGradient>"##,
         ),
         accent = accent,
         light = light,
         pale = pale
     );
+    let glyph = match c.glyph {
+        Glyph::Star => format!(r#"<path d="{STAR}" fill="url(#star)" stroke="{pale}" stroke-width="10" stroke-linejoin="round"/>"#),
+        other => {
+            let d = match other {
+                Glyph::Chip => CHIP,
+                Glyph::Maple => MAPLE,
+                Glyph::Blossom => BLOSSOM,
+                _ => REEL,
+            };
+            // The outline under the fill, so overlapping parts (petals, the
+            // leaf's stem) show one outline round the whole shape.
+            let (x, y) = GLYPH_AT;
+            format!(
+                r#"<g transform="translate({x} {y})" fill-rule="evenodd"><path d="{d}" fill="{accent}" stroke="{accent}" stroke-width="9" stroke-linejoin="round"/><path d="{d}" fill="url(#glyph)"/></g>"#
+            )
+        }
+    };
     let tile = if tile { format!(r#"<rect width="512" height="512" rx="118" fill="{}"/><circle cx="256" cy="256" r="230" fill="url(#glow)"/>"#, hex(c.bg)) } else { String::new() };
     format!(
         concat!(
@@ -87,7 +132,7 @@ pub fn svg(c: &Colors, tile: bool) -> String {
             r#"<path d="{HALO}" fill="{accent}" opacity=".08"/>"#,
             r#"<path d="{ARC_1}" fill="url(#a0)"/><path d="{ARC_2}" fill="url(#a1)"/><path d="{ARC_3}" fill="url(#a2)"/><path d="{ARC_4}" fill="url(#a3)"/>"#,
             r#"<circle cx="210.9" cy="117.1" r="76" fill="url(#shine)"/>"#,
-            r#"<path d="{STAR}" fill="url(#star)" stroke="{pale}" stroke-width="10" stroke-linejoin="round"/>"#,
+            "{glyph}",
             r#"<circle cx="256" cy="256" r="58" fill="url(#core)"/></svg>"#,
         ),
         defs = defs,
@@ -98,8 +143,7 @@ pub fn svg(c: &Colors, tile: bool) -> String {
         ARC_2 = ARC_2,
         ARC_3 = ARC_3,
         ARC_4 = ARC_4,
-        STAR = STAR,
-        pale = pale
+        glyph = glyph
     )
 }
 
@@ -156,6 +200,18 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0)[3], 0);
         assert_eq!(img.get_pixel(16, 16)[3], 255);
         assert!(rgba(32, &c, false).unwrap().get_pixel(16, 16)[3] > 0);
+    }
+
+    /// Each glyph is drawn, and differently from the star.
+    #[test]
+    fn glyphs_draw() {
+        let star = rgba(64, &Colors::new(theme::BG, theme::ACCENT), false).unwrap();
+        for glyph in [Glyph::Chip, Glyph::Maple, Glyph::Blossom, Glyph::Reel] {
+            let c = Colors { glyph, ..Colors::new(theme::BG, theme::ACCENT) };
+            let img = rgba(64, &c, false).unwrap();
+            assert!(img.get_pixel(26, 15)[3] > 0, "{glyph:?} isn't drawn");
+            assert_ne!(img.as_raw(), star.as_raw(), "{glyph:?} looks like the star");
+        }
     }
 
     /// Makes assets/luma.ico (16-256 px) and assets/luma.png (256 px) in

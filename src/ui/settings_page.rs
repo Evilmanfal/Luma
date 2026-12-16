@@ -1718,7 +1718,8 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             DROP_ROOM.with(|r| { r.borrow_mut().insert(id, below); });
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(button);
-    let list_h = options.len() as f32 * 34. + 10.;
+    // Past ten options the list scrolls.
+    let list_h = options.len().min(10) as f32 * 34. + 10.;
     let upwards = DROP_ROOM.with(|r| r.borrow().get(id).is_some_and(|&below| below < list_h + 48.));
     if open {
         let mut list = div()
@@ -1726,6 +1727,8 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             .flex()
             .flex_col()
             .min_w(px(240.))
+            .max_h(px(list_h))
+            .overflow_y_scroll()
             .p(px(4.))
             .rounded(px(10.))
             .bg(rgb(PANEL_2))
