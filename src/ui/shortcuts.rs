@@ -128,8 +128,7 @@ fn parts(this: &AppView) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
         s("Esc", "Stop selecting"),
     ];
     let mouse = vec![
-        s("Drag", "Share a clip: drop it in Discord, a browser or a folder"),
-        s("Drop", "Drop clips on a group to add them"),
+        s("Drag", "Draw a box to pick clips"),
         s("Ctrl+Click", "Pick clips one by one"),
         s("Right-click", "A clip's or group's menu"),
     ];

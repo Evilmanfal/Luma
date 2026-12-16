@@ -72,7 +72,7 @@ as you on this PC could sign. To go back to typing it:
 
    A line with a bold title is a change: Luma's What's new sheet shows its
    title and text beside an icon. The comment at the end names the icon
-   (GitHub hides it): `ring`, `palette`, `layers`, `drag-out`, `keyboard`,
+   (GitHub hides it): `ring`, `palette`, `layers`, `keyboard`,
    `film`, `star`, `folder`, `bell`, `users`, `trophy`, `crosshair`, `tag`,
    `upload`, `search`, `camera` or `volume`. Without one, or with another
    name, the change gets a sparkle. A line without a title is a small note

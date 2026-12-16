@@ -663,25 +663,10 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     let (info, actions) = clip_details(this, c, false, cx);
     // Its own clicks (buttons, tags, title) stay with it: the picture behind opens the popout.
     let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).occlude().child(info).child(actions);
-    let open_it = div()
-        .id("featured-open")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .cursor_pointer()
-        .on_click(cx.listener({
-            let path = path.clone();
-            move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
-        }))
-        .on_mouse_down(MouseButton::Left, cx.listener({
-            let path = path.clone();
-            move |this, e: &MouseDownEvent, _, cx| {
-                out_down(this, &path, e);
-                cx.notify();
-            }
-        }));
+    let open_it = div().id("featured-open").absolute().top_0().left_0().right_0().bottom_0().cursor_pointer().on_click(cx.listener({
+        let path = path.clone();
+        move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
+    }));
 
     // The "…" menu shows on the popout while it's open, else on the big clip.
     let (_, mt) = menu_fx("more");
@@ -1571,13 +1556,6 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                     }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
-                .on_mouse_down(MouseButton::Left, cx.listener({
-                    let path = c.path.clone();
-                    move |this, e: &MouseDownEvent, _, cx| {
-                        out_down(this, &path, e);
-                        cx.notify();
-                    }
-                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
     }
@@ -1587,7 +1565,7 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
 /// Game filter pills (with counts) and quiet folder actions.
 fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>) -> AnyElement {
     if this.select_mode {
-        return select_bar(this, cx);
+        return select_bar(this, super::groups::Bar::Page, cx);
     }
     // One "Games" button (like Medal's filter) instead of a chip per game.
     let open = this.games_open;
@@ -1984,8 +1962,10 @@ pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context
     let view_top = f32::from(this.scroll.handle.bounds().origin.y);
     // The row's bottom on screen, against the top of the scrolling area.
     if top + f32::from(this.scroll.handle.offset().y) + 36. >= view_top {
+        this.groups_ui.bar_shown(super::groups::Bar::Page);
         return None;
     }
+    this.groups_ui.bar_shown(super::groups::Bar::Floating);
     let vw = f32::from(window.viewport_size().width);
     let inner: AnyElement = if this.select_mode {
         div()
@@ -1999,7 +1979,7 @@ pub fn floating_select(this: &mut AppView, window: &mut Window, cx: &mut Context
             .border_color(rgb(BORDER_2))
             .shadow_lg()
             .occlude()
-            .child(select_bar(this, cx))
+            .child(select_bar(this, super::groups::Bar::Floating, cx))
             .into_any_element()
     } else {
         div()
@@ -2282,7 +2262,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
         let empty_group = this.filter_group.as_ref().and_then(|g| this.library.group(g)).filter(|g| this.library.group_count(&g.id) == 0).map(|g| g.name.clone());
         let only_group = this.filter_games.is_empty() && !this.favorites_only && !this.external_only && this.search.read(cx).text().is_empty();
         if let Some(name) = empty_group.filter(|_| only_group) {
-            return muted(format!("No clips in {name} yet. Drag clips onto its chip, or use a clip's menu.")).into_any_element();
+            return muted(format!("No clips in {name} yet. Add clips from a clip's menu, or with Select.")).into_any_element();
         }
         return div()
             .flex()
@@ -2515,13 +2495,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
-                    .on_mouse_down(MouseButton::Left, cx.listener({
-                        let path = c.path.clone();
-                        move |this, e: &MouseDownEvent, _, _| {
-                            this.clips_ui.press_on_item = true;
-                            out_down(this, &path, e);
-                        }
-                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.clips_ui.press_on_item = true))
                     .on_hover(cx.listener({
                         let path = c.path.clone();
                         let video = !c.screenshot;
@@ -2809,7 +2783,7 @@ pub fn end_select(this: &mut AppView) {
 
 /// The bar shown instead of the filters while picking clips: how many are
 /// picked, and what to do with them.
-fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+fn select_bar(this: &mut AppView, bar: super::groups::Bar, cx: &mut Context<AppView>) -> AnyElement {
     let n = this.picked.len();
     let shown: Vec<std::path::PathBuf> = shown_clips(this, cx).into_iter().map(|c| c.path.clone()).collect();
     let all_picked = !shown.is_empty() && shown.iter().all(|p| this.picked.contains(p));
@@ -2845,7 +2819,7 @@ fn select_bar(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             })))
             .child(danger("sel-del", format!("Delete {n}")).on_click(cx.listener(move |this, _, window, cx| delete_picked(this, window, cx))))
         })
-        .when(n > 0, |d| d.child(super::groups::select_button(this, cx)))
+        .when(n > 0, |d| d.child(super::groups::select_button(this, bar, cx)))
         .child(primary("sel-done", "Done").on_click(cx.listener(|this, _, _, cx| {
             end_select(this);
             cx.notify();
@@ -3006,9 +2980,6 @@ pub struct ClipsUi {
     dragging: bool,
     /// Ctrl or Shift held: the box adds to these clips instead of replacing them.
     drag_base: std::collections::HashSet<PathBuf>,
-    /// The left button went down on this clip, at this spot (window
-    /// coordinates): moving on from there drags it out of Luma.
-    out_press: Option<(PathBuf, f32, f32)>,
     /// The grid's tiles while a box may be drawn: path and (x, y, w, h), y in page coordinates.
     cells: Vec<(PathBuf, [f32; 4])>,
     /// The grid's left edge and width on screen.
@@ -3053,10 +3024,6 @@ fn drag_down(this: &mut AppView, e: &MouseDownEvent) {
 
 /// The mouse moved with the box being drawn: pick every tile it touches.
 fn drag_move(this: &mut AppView, at: Point<Pixels>, cx: &mut Context<AppView>) {
-    // Pressed on a clip: it's dragged out of Luma, not a box.
-    if out_move(this, at, cx) {
-        return;
-    }
     let Some((sx, sy)) = this.clips_ui.drag_start else { return };
     let (x, y) = (f32::from(at.x), f32::from(at.y));
     this.clips_ui.drag_now = (x, y);
@@ -3103,7 +3070,6 @@ fn drag_pick(this: &mut AppView) {
 
 /// The button came up: the box (if any) is done.
 fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
-    this.clips_ui.out_press = None;
     if this.clips_ui.drag_start.take().is_none() {
         return;
     }
@@ -3124,9 +3090,7 @@ fn drag_up(this: &mut AppView, cx: &mut Context<AppView>) {
 /// window (the grid's own events stop at its edges), and scrolling when the
 /// mouse is near the top or bottom of the page.
 fn drag_overlay(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
-    if this.clips_ui.drag_start.is_none() && this.clips_ui.out_press.is_none() {
-        return None;
-    }
+    this.clips_ui.drag_start?;
     let view = this.scroll.handle.bounds();
     let (vt, vb) = (f32::from(view.origin.y), f32::from(view.origin.y + view.size.height));
     let entity = cx.entity();
@@ -3192,60 +3156,6 @@ fn drag_overlay(this: &mut AppView, window: &mut Window, cx: &mut Context<AppVie
             .child(deferred(anchored().position(gpui::point(px(l), px(t))).child(rect)).with_priority(2))
             .into_any_element(),
     )
-}
-
-// --- Dragging clips out of Luma ---
-//
-// Press on a clip and move: it's dragged out like a file in Explorer, into
-// Discord, a browser or a folder (copied, never moved). A picked clip takes
-// every picked clip with it. Pressing between the clips still draws a box.
-
-/// The left button went down on a clip.
-fn out_down(this: &mut AppView, path: &std::path::Path, e: &MouseDownEvent) {
-    this.clips_ui.out_press = Some((path.to_path_buf(), f32::from(e.position.x), f32::from(e.position.y)));
-}
-
-/// The clips a drag from `path` takes: every picked clip when it's one of
-/// them (in the page's order), else just it. Only files that are there.
-fn out_paths(this: &AppView, path: &std::path::Path, cx: &gpui::App) -> Vec<PathBuf> {
-    let list: Vec<PathBuf> = if this.select_mode && this.picked.contains(path) {
-        shown_clips(this, cx).into_iter().filter(|c| this.picked.contains(&c.path)).map(|c| c.path.clone()).collect()
-    } else {
-        vec![path.to_path_buf()]
-    };
-    list.into_iter().filter(|p| p.is_file()).collect()
-}
-
-/// With a clip pressed: once the mouse has moved far enough, Windows takes
-/// over the drag. True while a clip is pressed (the move is used here).
-fn out_move(this: &mut AppView, at: Point<Pixels>, cx: &mut Context<AppView>) -> bool {
-    let Some((path, sx, sy)) = this.clips_ui.out_press.clone() else { return false };
-    let (x, y) = (f32::from(at.x), f32::from(at.y));
-    if (x - sx).abs().max((y - sy).abs()) < DRAG_START {
-        return true;
-    }
-    // Windows has the mouse until the drop: nothing here sees the button
-    // come up, so the press and any box end now.
-    let ui = &mut this.clips_ui;
-    ui.out_press = None;
-    ui.drag_start = None;
-    ui.dragging = false;
-    ui.press_on_item = false;
-    ui.swallow_click = false;
-    if let Some(h) = this.hover_preview.take() {
-        drop(h);
-    }
-    let paths = out_paths(this, &path, cx);
-    if !paths.is_empty() {
-        // Windows' drag runs its own message loop: start it once this mouse
-        // event is over, not inside it.
-        cx.spawn(async move |_, _| {
-            crate::win::drag_files(&paths);
-        })
-        .detach();
-    }
-    cx.notify();
-    true
 }
 
 /// Picks every clip in a month (or unpicks them when they're all picked).
