@@ -193,6 +193,11 @@ pub fn resolve(c: u32) -> u32 {
     }
 }
 
+/// One of Luma's colours as the picked theme has it, once it has faded in.
+pub fn picked(c: u32) -> u32 {
+    resolve_in(CURRENT.load(Ordering::Relaxed), c)
+}
+
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
     if i == CUSTOM {

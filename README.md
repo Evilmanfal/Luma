@@ -1,6 +1,6 @@
 # Luma
 
-<img src="assets/luma.png" width="96" alt="Luma's icon: a sparkle star">
+<img src="assets/luma.png" width="96" alt="Luma's icon: the replay ring">
 
 A game clipping app for Windows, written in Rust.
 
@@ -27,6 +27,7 @@ private API with your own account, so they can break when Medal changes it.
 ```powershell
 ./build.ps1 build -Release   # target\release\luma.exe
 ./build.ps1 test             # unit tests
+cargo test write_icons -- --ignored  # remakes assets/luma.ico and luma.png from the mark
 ```
 
 ## License

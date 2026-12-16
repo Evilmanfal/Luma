@@ -17,11 +17,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, IsIconic,
-    LoadImageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HICON,
-    HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WNDCLASSW,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    IsIconic, LoadImageW, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WM_SETICON, WNDCLASSW,
 };
+
+use crate::ui::mark;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayEvent {
@@ -85,6 +87,8 @@ pub struct Tray {
     hwnd: HWND,
     icon: HICON,
     big_icon: HICON,
+    /// The icons are the exe's, loaded here (until a `ThemedIcon` replaces them).
+    loaded: bool,
 }
 
 impl Tray {
@@ -124,7 +128,7 @@ impl Tray {
                 LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR)
                     as HICON
             };
-            let tray = Tray { hwnd, icon: load(SM_CXSMICON, SM_CYSMICON), big_icon: load(SM_CXICON, SM_CYICON) };
+            let tray = Tray { hwnd, icon: load(SM_CXSMICON, SM_CYSMICON), big_icon: load(SM_CXICON, SM_CYICON), loaded: true };
             tray.add();
             Some((tray, rx))
         }
@@ -152,6 +156,23 @@ impl Tray {
         }
     }
 
+    /// Shows `icon` in the tray, and `big` in its notifications. They stay
+    /// the caller's: it destroys them, after giving the tray others.
+    fn set_icon(&mut self, icon: HICON, big: HICON) {
+        let old = (self.loaded, self.icon, self.big_icon);
+        (self.icon, self.big_icon, self.loaded) = (icon, big, false);
+        let mut d = self.data();
+        d.uFlags = NIF_ICON;
+        d.hIcon = icon;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+            if old.0 {
+                DestroyIcon(old.1);
+                DestroyIcon(old.2);
+            }
+        }
+    }
+
     /// Shows a notification. Clicking it sends `TrayEvent::Open`.
     pub fn notify(&self, title: &str, body: &str) {
         let mut d = self.data();
@@ -174,6 +195,82 @@ impl Drop for Tray {
             DestroyWindow(self.hwnd);
         }
     }
+}
+
+/// Luma's icon in the picked theme's colours, on the window (its title,
+/// the taskbar and Alt+Tab) and in the tray. The exe's own icon, which
+/// Explorer and the Start menu show, stays in Luma's colours.
+pub struct ThemedIcon {
+    /// What the icons below were drawn in.
+    colors: Option<mark::Colors>,
+    small: HICON,
+    big: HICON,
+    /// The window that has them.
+    window: Option<isize>,
+}
+
+impl ThemedIcon {
+    pub fn new() -> ThemedIcon {
+        ThemedIcon { colors: None, small: std::ptr::null_mut(), big: std::ptr::null_mut(), window: None }
+    }
+
+    /// Gives `window` and `tray` the picked theme's icon, drawing it first
+    /// when the theme changed. Costs nothing when nothing did.
+    pub fn show(&mut self, window: Option<isize>, tray: Option<&mut Tray>) {
+        let colors = mark::Colors::picked();
+        let mut old = None;
+        if self.colors != Some(colors) {
+            // Not drawn again if it fails: the icon before stays.
+            self.colors = Some(colors);
+            let (small, big) = unsafe { (draw_icon(&colors, GetSystemMetrics(SM_CXSMICON)), draw_icon(&colors, GetSystemMetrics(SM_CXICON))) };
+            if small.is_null() || big.is_null() {
+                unsafe {
+                    DestroyIcon(small);
+                    DestroyIcon(big);
+                }
+            } else {
+                old = Some((self.small, self.big));
+                (self.small, self.big, self.window) = (small, big, None);
+            }
+        }
+        if !self.small.is_null() {
+            if window != self.window {
+                if let Some(h) = window {
+                    unsafe {
+                        SendMessageW(h as HWND, WM_SETICON, ICON_SMALL as WPARAM, self.small as LPARAM);
+                        SendMessageW(h as HWND, WM_SETICON, ICON_BIG as WPARAM, self.big as LPARAM);
+                    }
+                }
+                self.window = window;
+            }
+            if let Some(t) = tray.filter(|t| t.icon != self.small) {
+                t.set_icon(self.small, self.big);
+            }
+        }
+        // The window and the tray have the new ones now.
+        if let Some((small, big)) = old {
+            unsafe {
+                DestroyIcon(small);
+                DestroyIcon(big);
+            }
+        }
+    }
+}
+
+impl Drop for ThemedIcon {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyIcon(self.small);
+            DestroyIcon(self.big);
+        }
+    }
+}
+
+/// The app icon in `colors`, `side` pixels square (null if it couldn't be made).
+fn draw_icon(colors: &mark::Colors, side: i32) -> HICON {
+    let Some(png) = mark::png(side.max(16) as u32, colors) else { return std::ptr::null_mut() };
+    // Windows reads a PNG as an icon's picture (0x30000: the icon format's version).
+    unsafe { CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, side, side, LR_DEFAULTCOLOR) }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

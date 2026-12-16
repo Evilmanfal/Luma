@@ -10,6 +10,7 @@ mod coin;
 mod coin_gpu;
 mod editor;
 mod images;
+pub mod mark;
 pub mod icons;
 mod medal_page;
 mod scroller;
@@ -78,6 +79,8 @@ pub struct AppView {
     hotkeys: HotkeyWatcher,
     pub overlay: Overlay,
     tray: Option<Tray>,
+    /// Luma's icon in the theme's colours, on the window and in the tray.
+    themed_icon: crate::tray::ThemedIcon,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -409,6 +412,7 @@ impl AppView {
             hotkeys,
             overlay,
             tray: None,
+            themed_icon: crate::tray::ThemedIcon::new(),
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else { Page::Clips },
             game: None,
@@ -2469,15 +2473,15 @@ impl AppView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
                     .text_size(px(19.))
                     .whitespace_nowrap()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
                         // Your own icon (Settings → App → Look) comes first.
-                        (Some(picture), _) => div().size(px(26.)).flex_none().child(gpui::img(picture).size_full()).into_any_element(),
-                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).into_any_element(),
-                        (None, theme::Decor::None) => icons::icon("sparkle", 18., rgb(ACCENT)).into_any_element(),
+                        (Some(picture), _) => div().size(px(26.)).flex_none().mr(px(8.)).child(gpui::img(picture).size_full()),
+                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).mr(px(8.)),
+                        // The ring has room around it in its box: less gap.
+                        (None, theme::Decor::None) => logo_mark(window).mr(px(5.)),
                     })
                     .child(wordmark(19., window))
                     .into_any_element()
@@ -2651,6 +2655,7 @@ impl Render for AppView {
         settings_page::set_animate(self.settings.app.animate());
         theme::set_custom(&self.settings.app.custom_theme);
         theme::set_theme(&self.settings.app.theme, self.settings.app.animate());
+        self.themed_icon.show(self.hwnd, self.tray.as_mut());
         if theme::begin_frame() {
             window.request_animation_frame();
         }
@@ -3041,6 +3046,35 @@ fn wordmark(size: f32, window: &Window) -> gpui::Div {
         word = word.child(div().absolute().top_0().left(line.x_for_index(i) - px(pulled)).child(letter.to_string()));
     }
     word.w(line.width - px(pulled))
+}
+
+/// The mark's box in the top bar. The ring in it stands a little taller
+/// than the 19 px "luma" beside it, as in the design's lockup.
+const MARK: f32 = 22.;
+
+/// Luma's mark in the picked theme's colours, drawn once at the screen's
+/// exact pixel size (and again for a new theme or display scale).
+fn logo_mark(window: &mut Window) -> gpui::Div {
+    use std::sync::Mutex;
+    static KEPT: Mutex<Option<(u32, mark::Colors, Arc<gpui::RenderImage>)>> = Mutex::new(None);
+    let side = (MARK * window.scale_factor()).round() as u32;
+    let colors = mark::Colors::picked();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept.as_ref().is_some_and(|(s, c, _)| *s == side && *c == colors) {
+        if let Some(mut img) = mark::rgba(side, &colors, false) {
+            // GPUI's pictures are BGRA.
+            img.pixels_mut().for_each(|p| p.0.swap(0, 2));
+            let picture = Arc::new(gpui::RenderImage::new([image::Frame::new(img)]));
+            if let Some((_, _, old)) = kept.replace((side, colors, picture)) {
+                let _ = window.drop_image(old);
+            }
+        }
+    }
+    let slot = div().size(px(MARK)).flex_none();
+    match kept.as_ref() {
+        Some((_, _, picture)) => slot.child(gpui::img(picture.clone()).size_full()),
+        None => slot,
+    }
 }
 
 fn kit_badge(scale: f32) -> gpui::Div {
