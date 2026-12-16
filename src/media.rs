@@ -369,7 +369,7 @@ pub struct Frame {
 
 /// A source reader that decodes on the graphics card (H.264, HEVC, AV1),
 /// colour-converts and scales there too.
-unsafe fn gpu_reader(path: &Path) -> Result<(IMFSourceReader, crate::capture::d3d::Gpu, IMFDXGIDeviceManager)> {
+pub unsafe fn gpu_reader(path: &Path) -> Result<(IMFSourceReader, crate::capture::d3d::Gpu, IMFDXGIDeviceManager)> {
     let gpu = crate::capture::d3d::Gpu::new("")?;
     let mut token = 0u32;
     let mut mgr = None;

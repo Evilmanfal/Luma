@@ -267,6 +267,235 @@ pub struct AudioConfig {
     pub mix: Option<Arc<Mutex<std::collections::VecDeque<[f32; 2]>>>>,
     /// The mic is mixed into the system track instead of getting its own.
     pub mic_into_mix: bool,
+    /// System sound: a voice chat playing on another output, to add in.
+    pub chat: Option<Arc<Chat>>,
+}
+
+/// Voice chats recorded from another output too, by their exe.
+const CHAT_APPS: &[&str] = &[
+    "discord.exe", "discordptb.exe", "discordcanary.exe", "discorddevelopment.exe", "vesktop.exe", "equibop.exe", "legcord.exe", "armcord.exe",
+    "ts3client_win64.exe", "ts3client_win32.exe", "teamspeak.exe", "mumble.exe",
+];
+
+/// A voice chat's sound on its way into the system track.
+#[derive(Default)]
+pub struct Chat {
+    sound: Mutex<std::collections::VecDeque<[f32; 2]>>,
+    /// The recorded output turned out to have it already (a mixer app plays
+    /// every output on it): adding it would double the voices.
+    doubled: AtomicBool,
+}
+
+/// Notices when the sound being added is already in what's recorded: the same
+/// wave, always as long before or after, in several loud moments in a row.
+#[derive(Default)]
+struct DoubleCheck {
+    main: Vec<f32>,
+    chat: Vec<f32>,
+    /// Samples so far of the next kept one (48 kHz down to 4).
+    sum: ([f32; 2], u32),
+    lag: usize,
+    hits: u32,
+    misses: u32,
+}
+
+impl DoubleCheck {
+    const EVERY: u32 = 12;
+    /// How far apart the two can be: 250 ms either way.
+    const REACH: usize = 1000;
+    const WINDOW: usize = 2400;
+
+    fn add(&mut self, main: [f32; 2], chat: [f32; 2]) -> bool {
+        // Often enough not: that's settled.
+        if self.misses >= 20 {
+            return false;
+        }
+        self.sum.0[0] += main[0] + main[1];
+        self.sum.0[1] += chat[0] + chat[1];
+        self.sum.1 += 1;
+        if self.sum.1 < Self::EVERY {
+            return false;
+        }
+        self.main.push(self.sum.0[0]);
+        self.chat.push(self.sum.0[1]);
+        self.sum = Default::default();
+        if self.main.len() < Self::WINDOW + 2 * Self::REACH {
+            return false;
+        }
+        let chat = &self.chat[Self::REACH..Self::REACH + Self::WINDOW];
+        let power = |s: &[f32]| s.iter().map(|v| (v * v) as f64).sum::<f64>();
+        let loud = power(chat);
+        // (Quiet: says nothing either way.)
+        if loud / Self::WINDOW as f64 > 0.01 * 0.01 {
+            let mut around = power(&self.main[..Self::WINDOW]);
+            let (mut best, mut at) = (0f64, 0);
+            for lag in 0..=2 * Self::REACH {
+                let main = &self.main[lag..lag + Self::WINDOW];
+                let both = main.iter().zip(chat).map(|(a, b)| a * b).sum::<f32>() as f64;
+                let alike = both / (around * loud).sqrt().max(1e-9);
+                if alike > best {
+                    (best, at) = (alike, lag);
+                }
+                if lag < 2 * Self::REACH {
+                    let (out, into) = (self.main[lag] as f64, self.main[lag + Self::WINDOW] as f64);
+                    around = (around + into * into - out * out).max(0.0);
+                }
+            }
+            if best > 0.35 && (self.hits == 0 || at.abs_diff(self.lag) <= 2) {
+                self.hits += 1;
+            } else {
+                self.hits = (best > 0.35) as u32;
+                self.misses += 1;
+            }
+            self.lag = at;
+        }
+        self.main.clear();
+        self.chat.clear();
+        self.hits >= 3
+    }
+}
+
+fn id_of(dev: &IMMDevice) -> Option<String> {
+    unsafe {
+        let p = dev.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+/// The device to record: the chosen one while it's there, else Windows' default.
+unsafe fn wanted_device(cfg: &AudioConfig) -> Result<IMMDevice> {
+    let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let there = |id: &str| enumr.GetDevice(&windows::core::HSTRING::from(id)).ok().filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE));
+    // Testing: the default output, as if changed in Windows (its id, in a file).
+    if cfg.source == AudioSource::System {
+        if let Some(d) = std::env::var("LUMA_TEST_OUTPUT").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|id| there(id.trim())) {
+            return Ok(d);
+        }
+    }
+    if let Some(d) = Some(&cfg.device).filter(|d| !d.is_empty()).and_then(|d| there(d)) {
+        return Ok(d);
+    }
+    Ok(match cfg.source {
+        AudioSource::System => enumr.GetDefaultAudioEndpoint(eRender, eConsole)?,
+        AudioSource::Mic => enumr.GetDefaultAudioEndpoint(eCapture, eCommunications).or_else(|_| enumr.GetDefaultAudioEndpoint(eCapture, eConsole))?,
+    })
+}
+
+/// A voice chat playing on another output than `main`: its process, and that
+/// output's name. None if it plays on `main` (it's recorded there already).
+unsafe fn chat_elsewhere(main: &str) -> Result<Option<(u32, String)>> {
+    let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let list = enumr.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+    // (Playing, process, device) of each chat on another output.
+    let mut found: Vec<(bool, u32, IMMDevice)> = Vec::new();
+    let (mut on_main, mut playing_on_main) = (false, false);
+    for i in 0..list.GetCount()? {
+        let dev = list.Item(i)?;
+        let here = id_of(&dev).as_deref() == Some(main);
+        let Ok(m) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(sessions) = m.GetSessionEnumerator() else { continue };
+        for k in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(s) = sessions.GetSession(k) else { continue };
+            let state = s.GetState().unwrap_or(AudioSessionStateExpired);
+            let Some(pid) = s.cast::<IAudioSessionControl2>().ok().and_then(|s| s.GetProcessId().ok()) else { continue };
+            if pid == 0 || state == AudioSessionStateExpired {
+                continue;
+            }
+            let exe = crate::win::process_path(pid).and_then(|p| p.rsplit('\\').next().map(|n| n.to_ascii_lowercase())).unwrap_or_default();
+            if !CHAT_APPS.contains(&exe.as_str()) {
+                continue;
+            }
+            let playing = state == AudioSessionStateActive;
+            if here {
+                on_main = true;
+                playing_on_main |= playing;
+            } else {
+                found.push((playing, pid, dev.clone()));
+            }
+        }
+    }
+    found.sort_by_key(|f| !f.0);
+    Ok(found.into_iter().next().filter(|f| !playing_on_main && (f.0 || !on_main)).map(|(_, pid, dev)| (pid, device_name(&dev))))
+}
+
+/// Records a voice chat that plays on another output than the one recorded
+/// (`system`), for as long as it does, into `chat`.
+pub fn run_chat(system: AudioConfig, chat: Arc<Chat>, running: Arc<AtomicBool>) {
+    mf::init_thread();
+    let mut open: Option<(u32, IAudioClient, IAudioCaptureClient)> = None;
+    let mut main = String::new();
+    let mut looked: Option<Instant> = None;
+    while running.load(Ordering::Relaxed) {
+        if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            looked = Some(Instant::now());
+            let now = unsafe { wanted_device(&system) }.ok().and_then(|d| id_of(&d)).unwrap_or_default();
+            if now != main {
+                main = now;
+                chat.doubled.store(false, Ordering::Relaxed);
+            }
+            let found = if chat.doubled.load(Ordering::Relaxed) { None } else { unsafe { chat_elsewhere(&main) }.ok().flatten() };
+            if found.as_ref().map(|f| f.0) != open.as_ref().map(|o| o.0) {
+                if let Some((_, client, _)) = open.take() {
+                    let _ = unsafe { client.Stop() };
+                }
+                if let Some((pid, on)) = found {
+                    match unsafe { process_client(pid) } {
+                        Ok((client, cap)) => {
+                            crate::paths::log(format!("voice chat plays on {on}: recording it from there too"));
+                            open = Some((pid, client, cap));
+                        }
+                        Err(e) => crate::paths::log(format!("voice chat plays on {on}, but it can't be recorded: {e:#}")),
+                    }
+                }
+            }
+        }
+        let Some((_, _, cap)) = &open else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        std::thread::sleep(Duration::from_millis(10));
+        let mut block: Vec<[f32; 2]> = Vec::new();
+        let ok = (|| -> Result<()> {
+            unsafe {
+                while cap.GetNextPacketSize()? > 0 {
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                    cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                        block.resize(block.len() + frames as usize, [0.0; 2]);
+                    } else {
+                        block.extend_from_slice(std::slice::from_raw_parts(data as *const [f32; 2], frames as usize));
+                    }
+                    cap.ReleaseBuffer(frames)?;
+                }
+            }
+            Ok(())
+        })();
+        if ok.is_err() {
+            open = None;
+        }
+        let mut q = chat.sound.lock();
+        q.extend(block);
+        // The two clocks drift apart over hours: never let it run late.
+        if q.len() > RATE as usize / 5 {
+            let late = q.len() - RATE as usize * 2 / 25;
+            q.drain(..late);
+        }
+    }
+    if let Some((_, client, _)) = open {
+        let _ = unsafe { client.Stop() };
+    }
+}
+
+/// Just one process' sound: 48 kHz stereo, started.
+unsafe fn process_client(pid: u32) -> Result<(IAudioClient, IAudioCaptureClient)> {
+    let client = process_loopback_client(pid)?;
+    let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 8, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &fmt, None)?;
+    let cap = client.GetService()?;
+    client.Start()?;
+    Ok((client, cap))
 }
 
 #[windows::core::implement(IActivateAudioInterfaceCompletionHandler, windows::Win32::System::Com::IAgileObject)]
@@ -326,8 +555,9 @@ unsafe fn process_loopback_client(pid: u32) -> Result<IAudioClient> {
     Ok(iface.ok_or_else(|| anyhow!("no audio client"))?.cast()?)
 }
 
-/// Opens the right capture client for a config. Returns the client, its format and whether it's loopback.
-unsafe fn open_client(cfg: &AudioConfig, shared: &AudioShared) -> Result<(IAudioClient, Format)> {
+/// Opens the right capture client for a config. Returns the client, its
+/// format and its device's id (None for one process' sound).
+unsafe fn open_client(cfg: &AudioConfig, shared: &AudioShared) -> Result<(IAudioClient, Format, Option<String>)> {
     // Game audio only: process loopback in a fixed format.
     if let (AudioSource::System, Some(pid)) = (cfg.source, cfg.only_process) {
         match process_loopback_client(pid) {
@@ -335,23 +565,12 @@ unsafe fn open_client(cfg: &AudioConfig, shared: &AudioShared) -> Result<(IAudio
                 let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 8, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &fmt, None)?;
                 *shared.device_name.lock() = "Game audio only".into();
-                return Ok((client, Format { rate: RATE, channels: 2, float: true, bits: 32 }));
+                return Ok((client, Format { rate: RATE, channels: 2, float: true, bits: 32 }, None));
             }
             Err(e) => crate::paths::log(format!("game-only audio unavailable, recording all system sound: {e:#}")),
         }
     }
-    let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let default = || -> windows::core::Result<IMMDevice> {
-        match cfg.source {
-            AudioSource::System => enumr.GetDefaultAudioEndpoint(eRender, eConsole),
-            AudioSource::Mic => enumr.GetDefaultAudioEndpoint(eCapture, eCommunications).or_else(|_| enumr.GetDefaultAudioEndpoint(eCapture, eConsole)),
-        }
-    };
-    let dev = if cfg.device.is_empty() {
-        default()?
-    } else {
-        enumr.GetDevice(&windows::core::HSTRING::from(cfg.device.as_str())).or_else(|_| default())?
-    };
+    let dev = wanted_device(cfg)?;
     *shared.device_name.lock() = device_name(&dev);
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mix = client.GetMixFormat()?;
@@ -359,7 +578,7 @@ unsafe fn open_client(cfg: &AudioConfig, shared: &AudioShared) -> Result<(IAudio
     let flags = if cfg.source == AudioSource::System { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, mix, None)?;
     CoTaskMemFree(Some(mix as *const _));
-    Ok((client, fmt))
+    Ok((client, fmt, id_of(&dev)))
 }
 
 /// Opens/closes the mic with a short hold so words aren't clipped.
@@ -433,8 +652,8 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
         std::thread::sleep(Duration::from_millis(ms));
     }
     unsafe {
-        let (client, fmt) = open_client(&cfg, &shared)?;
-        let cap: IAudioCaptureClient = client.GetService()?;
+        let (mut client, mut fmt, mut id) = open_client(&cfg, &shared)?;
+        let mut cap: IAudioCaptureClient = client.GetService()?;
         // In single-track mode the mic doesn't encode a track of its own.
         let mut aac = if cfg.mic_into_mix { None } else { Some(Aac::new()?) };
         if let Some(aac) = &aac {
@@ -461,11 +680,36 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
         let mut peak_at = Instant::now();
         let chunk = (RATE / 100) as usize * CHANNELS as usize; // 10 ms
         let kind = if source == AudioSource::System { 1u8 } else { 2u8 };
+        // Unplugged, or another one is the default now: go on with that.
+        let mut lost = false;
+        let mut checked = Instant::now();
+        let mut double = DoubleCheck::default();
 
         while running.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
             stereo.clear();
-            loop {
+            if checked.elapsed() > Duration::from_millis(1000) {
+                checked = Instant::now();
+                let moved = id.is_some() && wanted_device(&cfg).ok().and_then(|d| id_of(&d)).is_some_and(|now| Some(now) != id);
+                if lost || moved {
+                    let next = (|| -> Result<_> {
+                        let (client, fmt, id) = open_client(&cfg, &shared)?;
+                        let cap: IAudioCaptureClient = client.GetService()?;
+                        client.Start()?;
+                        Ok((client, fmt, id, cap))
+                    })();
+                    // (If it can't be opened yet: again in a second.)
+                    if let Ok((c, f, i, p)) = next {
+                        let _ = client.Stop();
+                        (client, fmt, id, cap) = (c, f, i, p);
+                        resampler = Resampler::new(fmt.rate);
+                        double = DoubleCheck::default();
+                        lost = false;
+                        crate::paths::log(format!("{source:?} audio: going on with {}", shared.device_name.lock()));
+                    }
+                }
+            }
+            let mut read = || -> Result<()> { loop {
                 let n = cap.GetNextPacketSize()?;
                 if n == 0 {
                     break;
@@ -488,6 +732,12 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                     }
                 }
                 cap.ReleaseBuffer(frames)?;
+            } Ok(()) };
+            if !lost {
+                if let Err(e) = read() {
+                    crate::paths::log(format!("{source:?} audio: lost {} ({e:#})", shared.device_name.lock()));
+                    lost = true;
+                }
             }
             at48.clear();
             if !stereo.is_empty() {
@@ -510,6 +760,20 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 }
             } else if behind > (RATE / 20) as i64 {
                 at48.extend(std::iter::repeat([0.0, 0.0]).take(behind as usize));
+            }
+            if let Some(chat) = cfg.chat.as_ref().filter(|c| !c.doubled.load(Ordering::Relaxed)) {
+                let mut q = chat.sound.lock();
+                for s in at48.iter_mut() {
+                    let Some(v) = q.pop_front() else { break };
+                    if double.add(*s, v) {
+                        crate::paths::log("the recorded output has the voice chat too: not adding it twice");
+                        chat.doubled.store(true, Ordering::Relaxed);
+                        q.clear();
+                        break;
+                    }
+                    s[0] += v[0];
+                    s[1] += v[1];
+                }
             }
             if let Some(d) = denoise.as_mut() {
                 d.process(&mut at48);
@@ -570,14 +834,8 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
             pending.drain(..used);
             if !packets.is_empty() {
                 let mut r = ring.lock();
-                let keep = r.keep;
                 for p in packets.drain(..) {
-                    r.send_tap(kind, &p);
-                    let t = match source {
-                        AudioSource::System => &mut r.system,
-                        AudioSource::Mic => &mut r.mic,
-                    };
-                    t.push(p, keep);
+                    r.add(kind, p);
                 }
             }
         }
@@ -596,19 +854,33 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
 /// Stops (and sets the level back to 0) when `running` is cleared.
 pub fn monitor(cfg: AudioConfig, shared: Arc<AudioShared>, running: Arc<AtomicBool>) -> Result<()> {
     mf::init_thread();
-    let result = unsafe { monitor_loop(&cfg, &shared, &running) };
+    let mut result = unsafe { monitor_loop(&cfg, &shared, &running) };
+    // Its device changed or went away: on with the new one.
+    while running.load(Ordering::Relaxed) {
+        if result.is_err() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        result = unsafe { monitor_loop(&cfg, &shared, &running) };
+    }
     shared.level.store(0, Ordering::Relaxed);
     result
 }
 
 unsafe fn monitor_loop(cfg: &AudioConfig, shared: &AudioShared, running: &AtomicBool) -> Result<()> {
-    let (client, fmt) = open_client(cfg, shared)?;
+    let (client, fmt, id) = open_client(cfg, shared)?;
     let cap: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
+    let mut checked = Instant::now();
     let ch = fmt.channels.max(1) as usize;
     while running.load(Ordering::Relaxed) {
         // About 20 updates a second: enough for a meter, little CPU.
         std::thread::sleep(Duration::from_millis(50));
+        if checked.elapsed() > Duration::from_secs(1) {
+            checked = Instant::now();
+            if id.is_some() && wanted_device(cfg).ok().and_then(|d| id_of(&d)).is_some_and(|now| Some(now) != id) {
+                break;
+            }
+        }
         let mut peak = 0f32;
         loop {
             let n = cap.GetNextPacketSize()?;
@@ -649,6 +921,36 @@ pub fn available(source: AudioSource) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Voices (noise in bursts) over a game (other noise), with and without
+    /// the recorded output having them already, a little later.
+    #[test]
+    fn voices_already_there() {
+        let noise = |seed: u64| {
+            let (mut x, mut low) = (seed, 0f32);
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                low += ((x >> 40) as f32 / (1u64 << 23) as f32 - 1.0 - low) * 0.1;
+                low
+            }
+        };
+        let run = |there: bool| {
+            let (mut voice, mut game) = (noise(1), noise(2));
+            let mut late = std::collections::VecDeque::from(vec![0f32; 3000]);
+            let mut d = DoubleCheck::default();
+            (0..20 * RATE as usize).position(|i| {
+                let v = if i / 24_000 % 3 < 2 { voice() } else { 0.0 };
+                late.push_back(v);
+                let before = late.pop_front().unwrap();
+                let main = game() + if there { before } else { 0.0 };
+                d.add([main; 2], [v; 2])
+            })
+        };
+        assert!(run(true).is_some_and(|at| at < 10 * RATE as usize), "noticed within 10 s");
+        assert_eq!(run(false), None);
+    }
 
     #[test]
     fn resampler_keeps_length() {

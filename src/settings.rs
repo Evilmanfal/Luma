@@ -152,6 +152,9 @@ pub struct Audio {
     pub output_device: String,
     /// Only the game's own sound (no Discord, music...). Uses process loopback.
     pub game_audio_only: bool,
+    /// Also record Discord and other voice chats that play on another output
+    /// than the one recorded (a headset's own "Chat" output).
+    pub chat_elsewhere: bool,
     /// Separate tracks for game/system sound and the mic (off = mixed into one).
     pub separate_tracks: bool,
     pub system_volume: f32,
@@ -175,6 +178,7 @@ impl Default for Audio {
             system_audio: true,
             output_device: String::new(),
             game_audio_only: false,
+            chat_elsewhere: true,
             separate_tracks: true,
             system_volume: 1.0,
             microphone: true,
@@ -504,6 +508,9 @@ pub struct App {
     /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
     #[serde(default = "default_custom_theme")]
     pub custom_theme: [u32; 15],
+    /// Seen (or skipped) the "Get started" steps. Only a first start sets it
+    /// to false (see ui::welcome).
+    pub welcomed: bool,
     /// The newest version whose What's new sheet was shown (empty: none yet).
     pub seen_version: String,
 }
@@ -542,6 +549,7 @@ impl Default for App {
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
+            welcomed: true,
             seen_version: String::new(),
         }
     }
@@ -597,11 +605,6 @@ pub fn load() -> Settings {
         s.voice.phrase = "Luma clip that".into();
     }
     s
-}
-
-/// Whether settings were ever saved on this PC.
-pub fn saved_before() -> bool {
-    path().exists()
 }
 
 pub fn save(s: &Settings) {

@@ -5,9 +5,19 @@
 
 use std::path::PathBuf;
 
+/// A test build's `--first-start <folder>` (see main.rs).
+pub fn first_start_dir() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip_while(|a| a != "--first-start").skip(1);
+    args.next().map(PathBuf::from).filter(|_| crate::updater::is_test_build())
+}
+
 pub fn data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        if let Some(dir) = first_start_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         let dir = base.join("Luma");
         // Luma used to be called Reel: bring its settings, library and sign-in
@@ -36,6 +46,9 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn default_clips_dir() -> PathBuf {
+    if let Some(dir) = first_start_dir() {
+        return dir.join("Clips");
+    }
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     home.join("Videos").join("Luma")
 }

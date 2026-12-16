@@ -31,6 +31,13 @@ mod win;
 
 use gpui::{App, Application};
 
+/// `--sign-in-page`: a test build opens on Medal's sign-in page as if signed
+/// out, beside a running Luma, for a look at it.
+pub static SIGN_IN_PAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// That, or `--first-start <folder>`: a test build opens as on a new PC, with
+/// its data in that folder. Either way, signed out and beside a running Luma.
+pub static LOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Only one Luma at a time (two would fight over the encoder and hotkeys).
 fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -76,7 +83,13 @@ fn record_test(args: &[String]) {
     // no window, saves one clip, prints what happened.
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let dir = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
-    let s = settings::load();
+    let mut s = settings::load();
+    // `--cfr`: every frame encoded, whether or not the screen changed (the most work).
+    if args.iter().any(|a| a == "--cfr") {
+        s.recording.vfr = false;
+    }
+    // `--clip <seconds>`: how much of it the clip takes (else all).
+    let clip: Option<u32> = args.iter().position(|a| a == "--clip").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
     // `--window <pid>`: record just that program's main window (as "Just the game" does).
     let source = match args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
         Some(pid) => match win::main_window_of(pid) {
@@ -93,7 +106,8 @@ fn record_test(args: &[String]) {
     };
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
-    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 * 2 + 5 });
+    let mut saving = None;
     // `--session`: a full-length recording started right away (as the hotkey
     // does when nothing was recording yet), stopped after `secs`.
     if args.iter().any(|a| a == "--session") {
@@ -103,13 +117,52 @@ fn record_test(args: &[String]) {
         rec.toggle_session(dir, req);
     } else {
         std::thread::sleep(std::time::Duration::from_secs(secs));
-        rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: secs as u32, trigger: "test".into(), ..Default::default() });
+        // `--then <pid>`: then that program's window for as long again, as when
+        // a game gets a new window; the clip should hold both halves.
+        let then = args.iter().position(|a| a == "--then").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()).and_then(win::main_window_of);
+        let secs = if let Some(h) = then {
+            // (On hold for as long in between, as while the game is away.)
+            // Its memory freed after 2 s rather than 10 minutes.
+            capture::FREE_AFTER.store(2, std::sync::atomic::Ordering::Relaxed);
+            let state = |when: &str| {
+                let secs = rec.buffered_secs();
+                let r = rec.ring.lock();
+                println!("{when}: {secs:.1} s, {} KB in memory, in a file: {}", r.memory_bytes() / 1000, r.is_parked());
+            };
+            state("before");
+            for _ in 0..secs {
+                rec.hold(true);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            state("on hold");
+            while rec.on_hold() {
+                rec.hold(false);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            state("back");
+            rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::Window(h), game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+            println!("after: {:.1} s in the buffer", rec.buffered_secs());
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            secs * 2
+        } else {
+            secs
+        };
+        saving = Some((std::time::Instant::now(), rec.ring.lock().video_end().unwrap_or(0)));
+        rec.save_clip(dir, capture::ClipRequest { game: "Test".into(), before: clip.unwrap_or(secs as u32), trigger: "test".into(), ..Default::default() });
     }
     while let Ok(ev) = rx.recv_blocking() {
         println!("{ev:?}");
         if matches!(ev, capture::RecorderEvent::ClipSaved { .. } | capture::RecorderEvent::Error(_)) {
             break;
         }
+    }
+    if let Some((asked, from)) = saving {
+        println!("saved after {:.1} s", asked.elapsed().as_secs_f64());
+        // Whether saving held up the recording going on meanwhile.
+        let r = rec.ring.lock();
+        let times: Vec<i64> = r.video.packets.iter().map(|p| p.time).filter(|t| *t >= from).collect();
+        let longest = times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        println!("recorded meanwhile: {} frames, longest step {:.0} ms", times.len(), longest as f64 / capture::ring::SEC as f64 * 1000.0);
     }
     println!("buffer bytes {}", rec.ring.lock().memory_bytes());
     rec.stop();
@@ -297,6 +350,34 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("--record-test") {
         record_test(&args);
+        return;
+    }
+    // `luma --overlay-test`: the notices of a clip being saved, for a look at them.
+    if args.get(1).map(|s| s.as_str()) == Some("--overlay-test") {
+        let o = overlay::Overlay::start(true, 1);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let id = o.clip("Saving clip…", "Test", "2:30");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        o.clip_update(id, "Clip saved", "Test", "2:31");
+        std::thread::sleep(std::time::Duration::from_millis(5000));
+        return;
+    }
+    // `luma --mux-bench <clip.mp4> <folder>`: writes a clip again as if it were in the buffer, timed.
+    if args.get(1).map(|s| s.as_str()) == Some("--mux-bench") {
+        capture::mf::init_thread();
+        let (Some(from), Some(dir)) = (args.get(2), args.get(3)) else { return };
+        match capture::mux::read_mp4(std::path::Path::new(from)) {
+            Ok(clip) => {
+                let bytes: usize = clip.video.1.iter().chain(clip.audio.iter().flat_map(|a| &a.1)).map(|p| p.data.len()).sum();
+                println!("{:.1} s, {} pictures, {} sounds, {:.0} MB", clip.duration as f64 / 1e7, clip.video.1.len(), clip.audio.iter().map(|a| a.1.len()).sum::<usize>(), bytes as f64 / 1e6);
+                for i in 0..3 {
+                    let t = std::time::Instant::now();
+                    let r = capture::mux::write_mp4(&std::path::Path::new(dir).join(format!("bench{i}.mp4")), &clip);
+                    println!("{r:?} in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Err(e) => println!("{e:#}"),
+        }
         return;
     }
     // `luma --medal-get <api path> <out.json>`: saves one Medal API reply (signed in) for debugging.
@@ -491,7 +572,11 @@ fn main() {
             }
         }
     }
-    if !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
+    let sign_in = updater::is_test_build() && args.iter().any(|a| a == "--sign-in-page");
+    SIGN_IN_PAGE.store(sign_in, std::sync::atomic::Ordering::Relaxed);
+    let look = sign_in || paths::first_start_dir().is_some();
+    LOOK.store(look, std::sync::atomic::Ordering::Relaxed);
+    if !look && !single_instance_after(args.iter().any(|a| a == "--updated" || a == "--restarted")) {
         return;
     }
     installer::refresh_version();

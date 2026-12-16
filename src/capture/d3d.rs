@@ -260,6 +260,14 @@ impl Converter {
         Ok(Converter { vdev, vctx, proc_, enumr, in_size, out_size })
     }
 
+    /// For pictures out of one of our own videos (NV12) instead of the
+    /// screen: their colours are what `convert` writes, whatever their size.
+    pub fn from_video(self) -> Converter {
+        let yuv_709 = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+        unsafe { self.vctx.VideoProcessorSetStreamColorSpace(&self.proc_, 0, &yuv_709) };
+        self
+    }
+
     pub fn in_size(&self) -> (u32, u32) {
         self.in_size
     }

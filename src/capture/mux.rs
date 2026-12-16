@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 
 use super::mf::{self, pack};
@@ -54,10 +54,14 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
     unsafe {
         let attrs = {
             let mut a = None;
-            MFCreateAttributes(&mut a, 2)?;
+            MFCreateAttributes(&mut a, 3)?;
             let a = a.unwrap();
             a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
             a.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
+            // Else it holds up whoever writes to it, and the less a clip has in
+            // it (menus, a still picture) the longer: 2.5 s for a 8 MB one.
+            // (Nothing to hold up for: all of the clip is in memory already.)
+            a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             a
         };
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &attrs).context("create MP4 writer")?;
@@ -102,6 +106,53 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// A clip's packets read back out of its file, as the buffer had them (for
+/// `--mux-bench`).
+pub fn read_mp4(path: &Path) -> Result<ClipData> {
+    use super::ring::Packet;
+    let mut streams = Vec::new();
+    unsafe {
+        let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        for i in 0.. {
+            let Ok(t) = r.GetNativeMediaType(i, 0) else { break };
+            let blob = |k| mf::blob(&t.cast().unwrap(), k).unwrap_or_default();
+            let num = |k| t.GetUINT32(k).unwrap_or(0);
+            let pair = |k| t.GetUINT64(k).map(|v| ((v >> 32) as u32, v as u32)).unwrap_or((0, 1));
+            let format = if t.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Video {
+                use crate::settings::Codec::*;
+                let sub = t.GetGUID(&MF_MT_SUBTYPE)?;
+                let codec = if sub == MFVideoFormat_AV1 { Av1 } else if sub == MFVideoFormat_H264 { H264 } else { Hevc };
+                let ((width, height), (n, d)) = (pair(&MF_MT_FRAME_SIZE), pair(&MF_MT_FRAME_RATE));
+                StreamFormat::Video { codec, width, height, fps: (n as f64 / d.max(1) as f64).round() as u32, bitrate: num(&MF_MT_AVG_BITRATE), seq_header: blob(&MF_MT_MPEG_SEQUENCE_HEADER) }
+            } else {
+                StreamFormat::Aac { rate: num(&MF_MT_AUDIO_SAMPLES_PER_SECOND), channels: num(&MF_MT_AUDIO_NUM_CHANNELS), bitrate: num(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) * 8, user_data: blob(&MF_MT_USER_DATA) }
+            };
+            // A reader each: one for all would hold the others' packets meanwhile.
+            let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+            r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            r.SetStreamSelection(i, true)?;
+            let mut packets = Vec::new();
+            loop {
+                let (mut flags, mut time, mut s) = (0u32, 0i64, None);
+                r.ReadSample(i, 0, None, Some(&mut flags), Some(&mut time), Some(&mut s))?;
+                if let Some(s) = s {
+                    let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
+                    packets.push(Packet { data: mf::sample_data(&s)?, time, dur: s.GetSampleDuration().unwrap_or(0), key });
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+            }
+            streams.push((format, packets));
+        }
+    }
+    let at = streams.iter().position(|(f, _)| matches!(f, StreamFormat::Video { .. })).context("no video")?;
+    let video: (StreamFormat, Vec<Packet>) = streams.remove(at);
+    let duration = video.1.last().map(|p| p.time + p.dur).unwrap_or(0);
+    let names = if streams.len() > 1 { ["Game", "Mic"] } else { ["All Audio", "Mic"] };
+    Ok(ClipData { before: Vec::new(), video, audio: streams.into_iter().zip(names).map(|((f, p), n)| (f, p, n)).collect(), duration })
 }
 
 /// Names the audio tracks of a finished MP4 (`names` in the order the tracks

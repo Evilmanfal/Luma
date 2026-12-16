@@ -48,6 +48,14 @@ pub fn subtype(c: Codec) -> windows::core::GUID {
 /// event detection, and some live numbers for the UI.
 #[derive(Default)]
 pub struct VideoShared {
+    /// Something else to capture from now on, without starting over: the
+    /// game's new window (see `Recorder::start`).
+    pub switch_to: Mutex<Option<Source>>,
+    /// The buffer is on hold: nothing is captured or encoded meanwhile.
+    pub held: AtomicBool,
+    /// The game is back but its window gives no new picture: the app then
+    /// records its screen instead (see `back_from_hold`).
+    pub window_stuck: AtomicBool,
     pub frames: AtomicU64,
     pub encoder_name: Mutex<String>,
     pub size: Mutex<(u32, u32)>,
@@ -185,6 +193,16 @@ impl Encoder {
         }
     }
 
+    fn shut_down(&self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
+        }
+    }
+
     fn format(&self) -> StreamFormat {
         StreamFormat::Video { codec: self.codec, width: self.width, height: self.height, fps: self.fps, bitrate: self.bitrate, seq_header: self.seq_header.clone() }
     }
@@ -251,10 +269,7 @@ impl Encoder {
         if ring.video.packets.is_empty() && !key {
             return Ok(());
         }
-        let keep = ring.keep;
-        let p = Packet { data, time, dur, key };
-        ring.send_tap(0, &p);
-        ring.video.push(p, keep);
+        ring.add(0, Packet { data, time, dur, key });
         Ok(())
     }
 }
@@ -289,6 +304,147 @@ fn nv12_to_sample(gpu: &Gpu, staging: &ID3D11Texture2D, src: &ID3D11Texture2D, w
     }
 }
 
+/// Whether a game's window needs a bigger recording than the one running: a
+/// quarter more picture. (Up to that it's fitted in, like a smaller one; a
+/// window losing its title bar isn't worth converting half a clip for.)
+fn outgrows(now: (u32, u32), new: (u32, u32)) -> bool {
+    let area = |s: (u32, u32)| s.0 as u64 * s.1 as u64;
+    area(new) * 4 > area(now) * 5
+}
+
+/// How long the window has to be bigger first: it may be on its way there
+/// (dragged by its corner, or going full screen in steps).
+const GROW_AFTER: Duration = Duration::from_millis(1000);
+
+/// Encodes every picture `next` gives (NV12, with its time and length) the way
+/// `target` says, as fast as it goes.
+pub fn encode_all(gpu: &Gpu, manager: &IMFDXGIDeviceManager, target: &StreamFormat, next: &mut dyn FnMut() -> Result<Option<(ID3D11Texture2D, i64, i64)>>) -> Result<(StreamFormat, Vec<Packet>)> {
+    let StreamFormat::Video { codec, width: w, height: h, fps, bitrate, .. } = *target else { return Err(anyhow!("not a video")) };
+    let (mut enc, _) = Encoder::new(gpu, manager, codec, w, h, fps, bitrate)?;
+    // Long enough to keep all of it.
+    let out = Mutex::new(Ring::new(1_000_000, bitrate));
+    // One surface per picture the encoder can have in hand.
+    const IN_HAND: u64 = 20;
+    let surfaces = (0..IN_HAND + 4).map(|_| gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)).collect::<Result<Vec<_>>>()?;
+    let staging = if matches!(enc.mode, Mode::Sync) { Some(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_FLAG(0), true)?) } else { None };
+    let mut conv: Option<Converter> = None;
+    let mut sent = 0u64;
+    let mut send = |enc: &mut Encoder| -> Result<bool> {
+        let Some((picture, time, dur)) = next()? else { return Ok(false) };
+        let size = texture_size(&picture);
+        if conv.as_ref().map(|c| c.in_size() != size).unwrap_or(true) {
+            conv = Some(Converter::new(gpu, size, (w, h), fps)?.from_video());
+        }
+        let surf = &surfaces[(sent % surfaces.len() as u64) as usize];
+        conv.as_ref().unwrap().convert(&picture, surf)?;
+        let sample = surface_sample(gpu, staging.as_ref(), surf, w, h)?;
+        unsafe {
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(if dur > 0 { dur } else { SEC / fps as i64 })?;
+            enc.mft.ProcessInput(0, &sample, 0)?;
+        }
+        sent += 1;
+        Ok(true)
+    };
+    let r = (|| -> Result<()> {
+        match enc.mode {
+            Mode::Async(ref gen) => {
+                let gen = gen.clone();
+                let (mut wanted, mut in_hand, mut done) = (0u32, 0u64, false);
+                loop {
+                    while wanted > 0 && in_hand < IN_HAND && !done {
+                        wanted -= 1;
+                        if send(&mut enc)? {
+                            in_hand += 1;
+                        } else {
+                            done = true;
+                            unsafe {
+                                enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                                enc.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                            }
+                        }
+                    }
+                    let kind = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?.GetType()? };
+                    if kind == METransformNeedInput.0 as u32 {
+                        wanted += 1;
+                    } else if kind == METransformHaveOutput.0 as u32 {
+                        enc.drain(&out)?;
+                        in_hand = in_hand.saturating_sub(1);
+                    } else if kind == METransformDrainComplete.0 as u32 {
+                        return Ok(());
+                    }
+                }
+            }
+            Mode::Sync => {
+                while send(&mut enc)? {
+                    enc.drain(&out)?;
+                }
+                unsafe { enc.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)? };
+                enc.drain(&out)
+            }
+        }
+    })();
+    enc.shut_down();
+    r?;
+    let mut ring = out.into_inner();
+    let format = ring.video.format.take().ok_or_else(|| anyhow!("the encoder gave nothing"))?;
+    Ok((format, ring.video.packets.drain(..).collect()))
+}
+
+/// A converted picture as the encoder takes it.
+fn surface_sample(gpu: &Gpu, staging: Option<&ID3D11Texture2D>, surf: &ID3D11Texture2D, w: u32, h: u32) -> Result<IMFSample> {
+    if let Some(st) = staging {
+        return nv12_to_sample(gpu, st, surf, w, h);
+    }
+    unsafe {
+        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf, 0, false)?;
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            let len = b2.GetContiguousLength()?;
+            buf.SetCurrentLength(len)?;
+        }
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buf)?;
+        Ok(s)
+    }
+}
+
+/// The game is back after a hold: waits for a picture that's really new
+/// before going on. A capture that went through a full-screen game being
+/// minimized can stay stuck on its last picture, so a new one is made (it
+/// starts with what's on screen now), again if that gives nothing.
+fn back_from_hold(gpu: &Gpu, capture: &mut Capture, source: &mut Source, frame: &mut Option<ID3D11Texture2D>, cfg: &VideoConfig, shared: &VideoShared, running: &AtomicBool) -> Result<()> {
+    let going = || running.load(Ordering::Relaxed) && !shared.held.load(Ordering::Relaxed);
+    for attempt in 1..=10 {
+        if let Some(to) = shared.switch_to.lock().take() {
+            *source = to;
+        }
+        match Capture::new(gpu, *source, cfg.cursor) {
+            Ok(c) => *capture = c,
+            Err(e) => crate::paths::log(format!("back from hold, attempt {attempt}: {e:#}")),
+        }
+        let since = Instant::now();
+        while going() && since.elapsed() < Duration::from_millis(1500) {
+            if capture.latest(gpu, frame)? {
+                if attempt > 1 {
+                    crate::paths::log(format!("back from hold: a new picture on attempt {attempt} ({source:?})"));
+                }
+                return Ok(());
+            }
+            if shared.switch_to.lock().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !going() {
+            return Ok(());
+        }
+        if attempt >= 2 && matches!(source, Source::Window(_)) {
+            shared.window_stuck.store(true, Ordering::Relaxed);
+        }
+    }
+    Err(anyhow!("no frames from the screen capture"))
+}
+
 /// Runs until `running` is cleared. Errors end the thread (the recorder restarts it).
 pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, running: Arc<AtomicBool>, clock: Instant) -> Result<()> {
     mf::init_thread();
@@ -308,26 +464,13 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         std::thread::sleep(Duration::from_millis(5));
     }
     let src_size = texture_size(frame_tex.as_ref().unwrap());
-    let (w, h) = output_size(src_size, cfg.height, &cfg.aspect);
-    *shared.size.lock() = (w, h);
+    let (mut w, mut h) = output_size(src_size, cfg.height, &cfg.aspect);
 
     let mut reset_token = 0u32;
     let mut manager = None;
     unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)? };
     let manager = manager.ok_or_else(|| anyhow!("no DXGI device manager"))?;
     unsafe { manager.ResetDevice(&gpu.device, reset_token)? };
-
-    let (mut enc, name) = Encoder::new(&gpu, &manager, cfg.codec, w, h, cfg.fps, cfg.bitrate)?;
-    crate::paths::log(format!("recording {w}x{h}@{} with {name}", cfg.fps));
-    *shared.encoder_name.lock() = name;
-
-    let mut conv = Converter::new(&gpu, src_size, (w, h), cfg.fps)?;
-    // A few NV12 surfaces in rotation so the encoder can still read one while we fill the next.
-    let mut surfaces = Vec::new();
-    for _ in 0..6 {
-        surfaces.push(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)?);
-    }
-    let staging = if matches!(enc.mode, Mode::Sync) { Some(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_FLAG(0), true)?) } else { None };
 
     let frame_dur = SEC / cfg.fps as i64;
     // Frame times follow the shared clock so audio and video line up.
@@ -341,119 +484,185 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     let mut kbm_failed = false;
     let mut composite: Option<ID3D11Texture2D> = None;
 
-    let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
-        // Wait for this frame's moment, then take whatever the screen shows now.
-        let due = Duration::from_nanos((*index * frame_dur * 100) as u64);
-        let now = clock.elapsed();
-        if due > now {
-            std::thread::sleep(due - now);
-        } else if now - due > Duration::from_millis(250) {
-            // Fell far behind (system stall): skip ahead instead of rushing frames.
-            // A minute or more behind: the PC slept (see `WOKE_UP`).
-            if now - due > Duration::from_secs(60) {
-                super::WOKE_UP.store(true, Ordering::Relaxed);
-            }
-            *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
-        }
-        let mut fresh = capture.latest(&gpu, frame_tex)?;
-        if cfg.vfr {
-            // Variable frame rate: wait (up to a second) until the screen changes.
-            let waited = Instant::now();
-            while !fresh && waited.elapsed() < Duration::from_secs(1) && running.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(2));
-                fresh = capture.latest(&gpu, frame_tex)?;
-            }
-            *index = (*index).max((clock.elapsed().as_nanos() as i64 / 100) / frame_dur);
-        }
-        let src = frame_tex.as_ref().unwrap();
-        let size = texture_size(src);
-        if size != conv.in_size() {
-            *conv = Converter::new(&gpu, size, conv.out_size(), cfg.fps)?;
-        }
-        let surf = &surfaces[surface_i % surfaces.len()];
-        surface_i += 1;
-        // Screenshots and the kill detector see the game without the overlay.
-        side_jobs(&gpu, src, &shared, &mut probes, clock)?;
-        let overlay = shared.input_overlay.load(Ordering::Relaxed);
-        let mut drawn = false;
-        if overlay > 0 && !kbm_failed {
-            let r = (|| -> Result<()> {
-                if kbm.is_none() {
-                    kbm = Some(super::kbm::KbmOverlay::new(&gpu)?);
-                }
-                if composite.as_ref().map(|c| texture_size(c) != size).unwrap_or(true) {
-                    composite = Some(gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, false)?);
-                }
-                let c = composite.as_ref().unwrap();
-                unsafe { gpu.context.CopyResource(c, src) };
-                kbm.as_mut().unwrap().draw(c, overlay - 1)?;
-                Ok(())
-            })();
-            match r {
-                Ok(()) => drawn = true,
-                Err(e) => {
-                    // Never let the overlay stop a recording.
-                    crate::paths::log(format!("keyboard & mouse overlay off: {e:#}"));
-                    kbm_failed = true;
-                }
-            }
-        }
-        conv.convert(if drawn { composite.as_ref().unwrap() } else { src }, surf)?;
+    // What to capture next, when to (re)try, and how often that failed.
+    let mut switching: Option<(Source, Instant, u32)> = None;
+    let mut source = cfg.source;
 
-        let sample = match &staging {
-            Some(st) => nv12_to_sample(&gpu, st, surf, w, h)?,
-            None => unsafe {
-                let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf, 0, false)?;
-                if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                    let len = b2.GetContiguousLength()?;
-                    buf.SetCurrentLength(len)?;
-                }
-                let s = MFCreateSample()?;
-                s.AddBuffer(&buf)?;
-                s
-            },
-        };
-        unsafe {
-            sample.SetSampleTime(*index * frame_dur)?;
-            sample.SetSampleDuration(frame_dur)?;
-            enc.mft.ProcessInput(0, &sample, 0)?;
-        }
-        *index += 1;
-        shared.frames.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    };
+    // The size to go on at, with a new encoder; and a bigger one the window
+    // has had since.
+    let grow: std::cell::Cell<Option<(u32, u32)>> = Default::default();
+    let mut bigger: Option<((u32, u32), Instant)> = None;
 
-    let result = (|| -> Result<()> {
-        match enc.mode {
-            Mode::Async(ref gen) => {
-                let gen = gen.clone();
-                while running.load(Ordering::Relaxed) {
-                    let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
-                    let kind = unsafe { ev.GetType()? };
-                    if kind == METransformNeedInput.0 as u32 {
-                        submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
-                    } else if kind == METransformHaveOutput.0 as u32 {
-                        enc.drain(&ring)?;
+    // Once per size: see `grow`.
+    loop {
+        *shared.size.lock() = (w, h);
+        let (mut enc, name) = Encoder::new(&gpu, &manager, cfg.codec, w, h, cfg.fps, cfg.bitrate)?;
+        crate::paths::log(format!("recording {w}x{h}@{} with {name}", cfg.fps));
+        *shared.encoder_name.lock() = name;
+
+        let mut conv = Converter::new(&gpu, texture_size(frame_tex.as_ref().unwrap()), (w, h), cfg.fps)?;
+        // A few NV12 surfaces in rotation so the encoder can still read one while we fill the next.
+        let mut surfaces = Vec::new();
+        for _ in 0..6 {
+            surfaces.push(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)?);
+        }
+        let staging = if matches!(enc.mode, Mode::Sync) { Some(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_FLAG(0), true)?) } else { None };
+
+        let mut submit = |enc: &mut Encoder, conv: &mut Converter, frame_tex: &mut Option<ID3D11Texture2D>, index: &mut i64| -> Result<()> {
+            if shared.held.load(Ordering::Relaxed) {
+                while shared.held.load(Ordering::Relaxed) {
+                    if !running.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if let Some(to) = shared.switch_to.lock().take() {
+                    source = to;
+                }
+                switching = None;
+                back_from_hold(&gpu, &mut capture, &mut source, frame_tex, &cfg, &shared, &running)?;
+                *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+            }
+            // Wait for this frame's moment, then take whatever the screen shows now.
+            let due = Duration::from_nanos((*index * frame_dur * 100) as u64);
+            let now = clock.elapsed();
+            if due > now {
+                std::thread::sleep(due - now);
+            } else if now - due > Duration::from_millis(250) {
+                // Fell far behind (system stall): skip ahead instead of rushing frames.
+                // A minute or more behind: the PC slept (see `WOKE_UP`).
+                if now - due > Duration::from_secs(60) {
+                    super::WOKE_UP.store(true, Ordering::Relaxed);
+                }
+                *index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
+            }
+            if let Some(to) = shared.switch_to.lock().take() {
+                switching = Some((to, Instant::now(), 0u32));
+            }
+            // The old picture stays until the new window's first frame.
+            if let Some((to, at, tries)) = switching.filter(|(_, at, _)| *at <= Instant::now()) {
+                match Capture::new(&gpu, to, cfg.cursor) {
+                    Ok(c) => {
+                        capture = c;
+                        source = to;
+                        switching = None;
+                    }
+                    Err(e) if tries < 10 => {
+                        if tries == 0 {
+                            crate::paths::log(format!("couldn't follow the game to {to:?} yet: {e:#}"));
+                        }
+                        switching = Some((to, at + Duration::from_secs(1), tries + 1));
+                    }
+                    Err(e) => return Err(e.context("capture the game's new window")),
+                }
+            }
+            let mut fresh = capture.latest(&gpu, frame_tex)?;
+            if cfg.vfr {
+                // Variable frame rate: wait (up to a second) until the screen changes.
+                let waited = Instant::now();
+                while !fresh && waited.elapsed() < Duration::from_secs(1) && running.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    fresh = capture.latest(&gpu, frame_tex)?;
+                }
+                *index = (*index).max((clock.elapsed().as_nanos() as i64 / 100) / frame_dur);
+            }
+            let src = frame_tex.as_ref().unwrap();
+            let size = texture_size(src);
+            // The window outgrew the recording: go on at its size, once it has
+            // settled there (see `outgrows`).
+            let full = output_size(size, cfg.height, &cfg.aspect);
+            if outgrows((w, h), full) {
+                let (to, since) = *bigger.get_or_insert((full, Instant::now()));
+                if to != full {
+                    bigger = Some((full, Instant::now()));
+                } else if since.elapsed() >= GROW_AFTER && ring.lock().retire_video() {
+                    grow.set(Some(full));
+                }
+            } else {
+                bigger = None;
+            }
+            if size != conv.in_size() {
+                *conv = Converter::new(&gpu, size, conv.out_size(), cfg.fps)?;
+            }
+            let surf = &surfaces[surface_i % surfaces.len()];
+            surface_i += 1;
+            // Screenshots and the kill detector see the game without the overlay.
+            side_jobs(&gpu, src, &shared, &mut probes, clock)?;
+            let overlay = shared.input_overlay.load(Ordering::Relaxed);
+            let mut drawn = false;
+            if overlay > 0 && !kbm_failed {
+                let r = (|| -> Result<()> {
+                    if kbm.is_none() {
+                        kbm = Some(super::kbm::KbmOverlay::new(&gpu)?);
+                    }
+                    if composite.as_ref().map(|c| texture_size(c) != size).unwrap_or(true) {
+                        composite = Some(gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, false)?);
+                    }
+                    let c = composite.as_ref().unwrap();
+                    unsafe { gpu.context.CopyResource(c, src) };
+                    kbm.as_mut().unwrap().draw(c, overlay - 1)?;
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => drawn = true,
+                    Err(e) => {
+                        // Never let the overlay stop a recording.
+                        crate::paths::log(format!("keyboard & mouse overlay off: {e:#}"));
+                        kbm_failed = true;
                     }
                 }
             }
-            Mode::Sync => {
-                while running.load(Ordering::Relaxed) {
-                    submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
-                    enc.drain(&ring)?;
+            conv.convert(if drawn { composite.as_ref().unwrap() } else { src }, surf)?;
+
+            let sample = surface_sample(&gpu, staging.as_ref(), surf, w, h)?;
+            unsafe {
+                sample.SetSampleTime(*index * frame_dur)?;
+                sample.SetSampleDuration(frame_dur)?;
+                enc.mft.ProcessInput(0, &sample, 0)?;
+            }
+            *index += 1;
+            shared.frames.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+
+        let result = (|| -> Result<()> {
+            match enc.mode {
+                Mode::Async(ref gen) => {
+                    let gen = gen.clone();
+                    while running.load(Ordering::Relaxed) && grow.get().is_none() {
+                        let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+                        let kind = unsafe { ev.GetType()? };
+                        if kind == METransformNeedInput.0 as u32 {
+                            submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
+                        } else if kind == METransformHaveOutput.0 as u32 {
+                            enc.drain(&ring)?;
+                        }
+                    }
+                }
+                Mode::Sync => {
+                    while running.load(Ordering::Relaxed) && grow.get().is_none() {
+                        submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
+                        // (Growing: the buffer is waiting for the new encoder's.)
+                        if grow.get().is_none() {
+                            enc.drain(&ring)?;
+                        }
+                    }
                 }
             }
-        }
-        Ok(())
-    })();
-    unsafe {
-        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-        if let Ok(s) = enc.mft.cast::<IMFShutdown>() {
-            let _ = s.Shutdown();
+            Ok(())
+        })();
+        enc.shut_down();
+        result?;
+        match grow.take() {
+            Some(size) => {
+                (w, h) = size;
+                if ring.lock().start_converting() {
+                    super::join::catch_up(ring.clone());
+                }
+            }
+            None => return Ok(()),
         }
     }
-    result
 }
 
 /// The event detector's screen probes, read back from the GPU without
@@ -572,4 +781,17 @@ pub fn read_region(gpu: &Gpu, src: &ID3D11Texture2D, (x, y, w, h): (u32, u32, u3
     let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
     unsafe { gpu.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&bx)) };
     Ok(map_rows(gpu, &staging, w, h, false)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod grow_tests {
+    use super::outgrows;
+
+    #[test]
+    fn sizes() {
+        let hd = (1920, 1080);
+        assert!(outgrows((640, 360), hd) && outgrows((1280, 720), hd) && outgrows(hd, (2560, 1440)));
+        // Smaller, the same, or only a title bar more: fitted in.
+        assert!(!outgrows(hd, (1280, 960)) && !outgrows(hd, hd) && !outgrows((1920, 1032), hd));
+    }
 }

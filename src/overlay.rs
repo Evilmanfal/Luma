@@ -61,6 +61,8 @@ pub struct Notice {
 
 pub enum Command {
     Show(Notice),
+    /// The notice with this id has news: shown in its place, or anew if it's gone.
+    Update(Notice),
     /// The thumbnail for the clip notice with this id is ready.
     Thumb(u64, PathBuf),
     Corner(u32),
@@ -107,6 +109,11 @@ impl Overlay {
     /// A saved clip. Returns the notice's id, for `thumb`.
     pub fn clip(&self, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) -> u64 {
         self.show(title.into(), detail.into(), Style::Clip { length: length.into() }, 4000)
+    }
+
+    /// What became of a notice from `clip`.
+    pub fn clip_update(&self, id: u64, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) {
+        self.send(Command::Update(Notice { id, title: title.into(), detail: detail.into(), style: Style::Clip { length: length.into() }, ms: 4000 }));
     }
 
     pub fn thumb(&self, id: u64, path: PathBuf) {
@@ -624,7 +631,14 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
         // About 30 frames a second while a notice is up.
         let wait = if live.is_some() { 33 } else { 100 };
         match rx.recv_timeout(Duration::from_millis(wait)) {
-            Ok(Command::Show(n)) => {
+            Ok(Command::Update(n)) if live.as_ref().is_some_and(|l| l.notice.id == n.id) => {
+                let l = live.as_mut().unwrap();
+                l.drawn = draw(&n, None, l.scale);
+                l.pos = place(l.drawn.pic.w, l.drawn.pic.h, corner);
+                l.until = Instant::now() + Duration::from_millis(n.ms);
+                l.notice = n;
+            }
+            Ok(Command::Show(n) | Command::Update(n)) => {
                 let s = scale();
                 let drawn = draw(&n, None, s);
                 let pos = place(drawn.pic.w, drawn.pic.h, corner);

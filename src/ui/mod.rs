@@ -20,6 +20,7 @@ mod shortcuts;
 mod whats_new;
 pub mod theme;
 mod tray_menu;
+mod welcome;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -236,6 +237,8 @@ pub struct AppView {
 
     // Settings page
     pub rebinding: Option<settings_page::HotkeyField>,
+    /// The "Get started" step showing.
+    welcome: Option<usize>,
     pub clips_dir_input: Entity<TextInput>,
     pub custom_game_input: Entity<TextInput>,
     pub file_name_input: Entity<TextInput>,
@@ -253,7 +256,13 @@ pub struct AppView {
     last_unread: usize,
     ticks: u64,
     /// The game the last background check found (see `detect_game`).
-    detected: Option<games::RunningGame>,
+    detected: games::Seen,
+    /// Keeps the recorded game through alt-tabs and moments without a window.
+    game_hold: games::GameHold,
+    /// Since when the recorded game has had no window, or been closed.
+    away_since: Option<Instant>,
+    /// Luma was brought up for the recorded game closing (auto focus).
+    closed_shown: bool,
     /// A background game check is running.
     detecting: bool,
     /// Closed to the tray: the window is gone (and with it everything only
@@ -370,12 +379,18 @@ pub fn spawn_job<T: Send + 'static>(
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let mut settings = settings::load();
-        // Updated since this PC last ran Luma: What's new shows once. (Luma
-        // ran here before if it saved settings or a library, looked at before
-        // this run saves either.)
-        let ran_before = settings::saved_before() || crate::paths::data_dir().join("library.json").exists();
-        let show_whats_new = whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, ran_before);
-        if settings.app.seen_version != whats_new::VERSION {
+        // A first start on this PC shows Get started; a start on a newer
+        // version than this PC last ran shows What's new, once. (Looked at
+        // before this run saves anything.)
+        let first = welcome::first_start();
+        if first {
+            // (Saved, so it comes back if Luma is closed before it's through.)
+            settings.app.welcomed = false;
+        }
+        let welcome = (!settings.app.welcomed).then_some(0);
+        // Not over Get started (a first start, or one left unfinished).
+        let show_whats_new = welcome.is_none() && whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, !first);
+        if first || settings.app.seen_version != whats_new::VERSION {
             settings.app.seen_version = whats_new::VERSION.to_string();
             settings::save(&settings);
         }
@@ -386,6 +401,8 @@ impl AppView {
         library.rescan(std::path::Path::new(settings.clips_dir()));
         library.show_folders(&settings.storage.folders);
         library.save();
+        // A buffer on hold when Luma last ended (its file would go unused).
+        let _ = std::fs::remove_dir_all(crate::capture::hold_dir());
 
         // Open the speakers now, so the first Play has sound at once.
         editor::warm_output();
@@ -429,6 +446,7 @@ impl AppView {
 
         let hwnd = crate::tray::hwnd_of(window);
         let mut this = AppView {
+            welcome,
             focus: cx.focus_handle(),
             settings,
             library,
@@ -438,7 +456,7 @@ impl AppView {
             tray: None,
             themed_icon: crate::tray::ThemedIcon::new(),
             hwnd,
-            page: if opened_at.is_some() { Page::Settings } else { Page::Clips },
+            page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
             game_since: 0,
             game_clips: 0,
@@ -534,7 +552,10 @@ impl AppView {
             last_disk_warning: None,
             last_unread: 0,
             ticks: 0,
-            detected: None,
+            detected: Default::default(),
+            game_hold: Default::default(),
+            away_since: None,
+            closed_shown: false,
             detecting: false,
             in_tray: false,
             reopening: false,
@@ -957,7 +978,8 @@ impl AppView {
     /// What Discord shows: the game and its clips while one is open, "Browsing
     /// clips" while Luma's window is up, otherwise nothing.
     fn update_discord(&self) {
-        let p = match &self.game {
+        // (A closed game is still kept for a while, but isn't being played.)
+        let p = match self.game.as_ref().filter(|_| !self.detected.closed) {
             Some(g) => {
                 let state = match (self.recorder.is_recording(), self.game_clips) {
                     (false, _) => "Not recording".to_string(),
@@ -974,6 +996,10 @@ impl AppView {
     }
 
     fn apply_system_settings(&self) {
+        // (A test build opened for a look doesn't change Windows.)
+        if crate::LOOK.load(Ordering::Relaxed) {
+            return;
+        }
         // The keyboard & mouse overlay in recordings (picked up live by the video thread).
         self.recorder.video.input_overlay.store(self.settings.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
         let a = &self.settings.app;
@@ -1399,13 +1425,15 @@ impl AppView {
         self.detecting = true;
         let custom: Vec<(String, String)> = self.settings.custom_games.clone();
         let unknown = self.settings.recording.record_unknown_games;
+        let current = self.game.as_ref().map(|g| g.pid);
         // Not `spawn_job`: that redraws the window after every check.
         cx.spawn(async move |this, cx| {
-            let game = cx.background_executor().spawn(async move { games::detect(&custom, unknown) }).await;
+            let seen = cx.background_executor().spawn(async move { games::look(&custom, unknown, current) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.detecting = false;
-                let changed = game.as_ref().map(|g| g.pid) != this.game.as_ref().map(|g| g.pid);
-                this.detected = game;
+                let pid = |s: &games::Seen| s.game.as_ref().map(|g| g.pid);
+                let changed = pid(&seen) != pid(&this.detected);
+                this.detected = seen;
                 if changed {
                     this.tick(cx);
                 }
@@ -1424,9 +1452,23 @@ impl AppView {
             crate::system::trim_memory();
         }
         self.detect_game(cx);
-        let game = self.detected.clone();
+        let hold = if self.settings.recording.record_desktop || self.recorder.session_running().is_some() { games::HOLD_SHORT } else { games::HOLD };
+        let game = self.game_hold.settle(self.game.as_ref(), &self.detected, hold, Instant::now());
+        // Medal's "auto focus": the game closed, bring Luma up. (Straight
+        // away, not once it's been waited for.)
+        let closed = self.detected.closed && self.detected.game.is_none() && self.game.as_ref().is_some_and(|g| self.detected.current.map(|c| c.0) == Some(g.pid));
+        if closed && !self.closed_shown && self.settings.app.auto_focus {
+            self.show_window(cx);
+        }
+        self.closed_shown = closed;
+        if closed {
+            // Nothing left to watch for auto-clips (it starts again with the game).
+            if let Some(stop) = self.event_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
         // Uploads go slower (about 3 MB/s) while a game is open, so it keeps its bandwidth.
-        crate::medal::UPLOAD_RATE.store(if game.is_some() { 3_000_000 } else { 0 }, Ordering::Relaxed);
+        crate::medal::UPLOAD_RATE.store(if game.is_some() && !self.detected.closed { 3_000_000 } else { 0 }, Ordering::Relaxed);
         let changed = game.as_ref().map(|g| g.pid) != self.game.as_ref().map(|g| g.pid);
         if changed {
             // New game (or the game closed): restart its event source.
@@ -1443,13 +1485,14 @@ impl AppView {
                 }
                 self.event_stop = Some(stop);
                 self.maybe_inject(g);
-            } else if self.game.is_some() && self.settings.app.auto_focus {
-                // Medal's "auto focus": the game closed, bring Luma up.
-                self.show_window(cx);
             }
+            // The same game in a new process (Roblox going to another place) carries on.
+            let same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
             self.game = game.clone();
-            self.game_since = crate::paths::unix_now();
-            self.game_clips = 0;
+            if !same {
+                self.game_since = crate::paths::unix_now();
+                self.game_clips = 0;
+            }
             self.window_capture_failed = None;
         }
         self.update_discord();
@@ -1465,6 +1508,13 @@ impl AppView {
             }
         }
 
+        // Back from an alt-tab, but its window gives no picture: its screen then.
+        if self.recorder.video.window_stuck.swap(false, Ordering::Relaxed) {
+            if let Some(g) = &self.game {
+                crate::paths::log(format!("{}: no picture from its window, using its screen while it fills it", g.name));
+                self.window_capture_failed = Some(g.pid);
+            }
+        }
         let r = &self.settings.recording;
         let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
         let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
@@ -1509,7 +1559,33 @@ impl AppView {
                     .unwrap_or(Source::PrimaryMonitor),
             ),
         };
-        if let (true, Some(source)) = (want, source) {
+        // The game is away (alt-tabbed out and minimized, between windows, or
+        // closed): the buffer is kept as it is, and goes on when the game is
+        // back, however long that takes; closed, for up to `hold`. Not under a
+        // full recording: that has to carry on (and `hold` is short then).
+        let full = self.recorder.session_running().is_some() || self.recorder.session_starting();
+        let away = game_allowed
+            && !full
+            && !self.game.as_ref().is_some_and(|g| {
+                g.window.is_some_and(|h| match r.capture {
+                    // (One that's recorded by its screen: only while it fills it.)
+                    CaptureMode::GameWindow => win::is_visible(h) && (self.window_capture_failed != Some(g.pid) || win::covers_monitor(h)),
+                    _ => win::window_alive(h),
+                })
+            });
+        let gone = away && !self.game.as_ref().and_then(|g| g.window).is_some_and(win::window_alive);
+        let over = gone && self.away_since.get_or_insert_with(Instant::now).elapsed() >= hold;
+        if !gone {
+            self.away_since = None;
+        }
+        let recording = self.recorder.is_recording();
+        // (A closed game's screen isn't recorded; nor is anything once it's been away too long.)
+        let want = want && !(away && (over || (self.detected.closed && !recording)));
+        let waiting = want && away && recording;
+        self.recorder.hold(waiting);
+        if waiting {
+            // On hold.
+        } else if let (true, Some(source)) = (want, source) {
             let was = self.recorder.is_recording();
             // Enough for a clip and for an auto-clip's "seconds before".
             let a = &self.settings.autoclip;
@@ -1529,7 +1605,7 @@ impl AppView {
                 }
             }
         } else if self.recorder.is_recording() && !(want && source.is_none() && self.recorder.session_running().is_some()) {
-            // Not wanted, or the game's window went away (a new one is picked up next time).
+            // Not wanted, or the game's window stayed away (a new one is picked up next time).
             self.recorder.stop();
         }
 
@@ -1537,6 +1613,10 @@ impl AppView {
             let label = plan.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", ");
             if self.settings.game(&plan.game).autoclip {
                 let title = if self.settings.autoclip.title_from_events { plan.events.last().map(|e| e.1.clone()).unwrap_or_default() } else { String::new() };
+                let notice = self.recorder.is_recording().then(|| {
+                    self.play(Alert::AutoClip);
+                    self.overlay.clip("Saving clip…", format!("{label} · auto-clip"), duration((plan.before as f64).min(self.recorder.buffered_secs())))
+                });
                 self.recorder.save_clip(
                     self.clips_dir(),
                     ClipRequest {
@@ -1547,6 +1627,7 @@ impl AppView {
                         events: plan.events,
                         name_pattern: self.settings.storage.file_name.clone(),
                         title,
+                        notice,
                     },
                 );
                 crate::paths::log(format!("auto-clip: {label}"));
@@ -1728,7 +1809,11 @@ impl AppView {
             self.notify("Not recording right now", false, cx);
             return;
         }
-        let req = self.request(trigger, seconds, 0);
+        let mut req = self.request(trigger, seconds, 0);
+        // Said at once: what's in the clip is settled the moment it's asked for.
+        self.play(Alert::ClipSaved);
+        let game = if req.game.is_empty() { "Desktop".to_string() } else { req.game.clone() };
+        req.notice = Some(self.overlay.clip("Saving clip…", game, duration((seconds as f64).min(self.recorder.buffered_secs()))));
         self.recorder.save_clip(self.clips_dir(), req);
     }
 
@@ -1773,7 +1858,13 @@ impl AppView {
                 } else {
                     game
                 };
-                let id = self.overlay.clip(what, detail, duration(secs));
+                let id = match request.notice {
+                    Some(id) => {
+                        self.overlay.clip_update(id, what, detail, duration(secs));
+                        id
+                    }
+                    None => self.overlay.clip(what, detail, duration(secs)),
+                };
                 // The notice shows a placeholder until the thumbnail is made.
                 let overlay = self.overlay.clone();
                 let thumb_of = path.clone();
@@ -1783,12 +1874,15 @@ impl AppView {
                         overlay.thumb(id, t);
                     }
                 });
-                self.play(match request.trigger.as_str() {
-                    "bookmark" => Alert::ClipSaved,
-                    "session" => Alert::SessionStop,
-                    _ if auto => Alert::AutoClip,
-                    _ => Alert::ClipSaved,
-                });
+                // (With a notice, it sounded when it was asked for.)
+                if request.notice.is_none() {
+                    self.play(match request.trigger.as_str() {
+                        "bookmark" => Alert::ClipSaved,
+                        "session" => Alert::SessionStop,
+                        _ if auto => Alert::AutoClip,
+                        _ => Alert::ClipSaved,
+                    });
+                }
                 let up = match self.settings.upload.auto_upload {
                     AutoUpload::Off => false,
                     AutoUpload::All => request.trigger != "session",
@@ -2368,6 +2462,9 @@ impl AppView {
             (format!("Starting {what}…"), true)
         } else if let (true, Some(d)) = (rec, session) {
             (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
+        } else if rec && self.recorder.on_hold() {
+            // The game is away: what's in the buffer waits for it.
+            (format!("{what} · {:.0}s on hold", self.recorder.buffered_secs().min(self.clip_len() as f64).floor()), false)
         } else if rec {
             {
                 // Counts up while the buffer fills, then "Ready" once a full-length clip can be saved.
@@ -2827,6 +2924,10 @@ impl Render for AppView {
                     this.restart_app(cx);
                     return;
                 }
+                // The page behind "Get started" gets no keys.
+                if this.welcome.is_some() {
+                    return;
+                }
                 // ? shows every shortcut (not while typing: then it's text).
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
@@ -2972,6 +3073,7 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
+            .children(welcome::render(self, window, cx))
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))

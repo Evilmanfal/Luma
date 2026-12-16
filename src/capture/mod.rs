@@ -5,6 +5,7 @@ pub mod audio;
 pub mod d3d;
 pub mod heap;
 pub mod inputs;
+mod join;
 pub mod kbm;
 pub mod mf;
 pub mod mux;
@@ -54,6 +55,8 @@ pub struct ClipRequest {
     pub name_pattern: String,
     /// Used for {event} in the name and as the clip's title.
     pub title: String,
+    /// The overlay's notice from when it was asked for, to be updated.
+    pub notice: Option<u64>,
 }
 
 /// Everything a recording start needs.
@@ -76,6 +79,14 @@ pub struct StartConfig {
 /// like that, the encoder's memory grew to gigabytes and stayed there until
 /// recording restarted.
 pub static WOKE_UP: AtomicBool = AtomicBool::new(false);
+
+/// How long the buffer is on hold before its memory is freed (seconds).
+pub static FREE_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10 * 60);
+
+/// Where a buffer on hold waits in a file.
+pub fn hold_dir() -> PathBuf {
+    crate::paths::data_dir().join("hold")
+}
 
 pub struct Recorder {
     pub ring: Arc<Mutex<Ring>>,
@@ -101,6 +112,11 @@ pub struct Recorder {
     /// The level meters' own audio readers while nothing records: their run
     /// flag and the settings they were opened with.
     monitor: Mutex<Option<(Arc<AtomicBool>, String)>>,
+    /// Since when the buffer has been on hold (or was last in memory while it was).
+    held_since: Mutex<Option<Instant>>,
+    /// It's being moved to or from its file.
+    parking: AtomicBool,
+    moving: Mutex<()>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,6 +146,9 @@ impl Recorder {
             session: Mutex::new(None),
             power_paused: Mutex::new(None),
             monitor: Mutex::new(None),
+            held_since: Mutex::new(None),
+            parking: AtomicBool::new(false),
+            moving: Mutex::new(()),
         });
         (r, rx)
     }
@@ -156,7 +175,7 @@ impl Recorder {
             return;
         }
         let running = Arc::new(AtomicBool::new(true));
-        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false };
+        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false, chat: None };
         let sources = [
             (audio.system_audio, audio::AudioConfig { device: audio.output_device.clone(), ..base.clone() }, self.system.clone()),
             (audio.microphone, audio::AudioConfig { source: audio::AudioSource::Mic, device: audio.mic_device.clone(), ..base }, self.mic.clone()),
@@ -182,11 +201,82 @@ impl Recorder {
         self.running.load(Ordering::Relaxed)
     }
 
+    /// Puts the replay buffer on hold while the game is away, or goes on (see
+    /// `Ring::hold`). Nothing is captured meanwhile; the buffer stays as it
+    /// is, its memory moved out to a file after `FREE_AFTER`. Called again and
+    /// again while the game is away, and while it's back.
+    pub fn hold(self: &Arc<Self>, on: bool) {
+        if !self.is_recording() {
+            return;
+        }
+        let was = self.video.held.load(Ordering::Relaxed);
+        let game = || self.state.lock().game.clone();
+        if on && !was {
+            crate::paths::log(format!("{}: away, buffer on hold ({:.0} s)", game(), self.buffered_secs()));
+            *self.held_since.lock() = Some(Instant::now());
+            self.ring.lock().hold(true);
+            self.video.held.store(true, Ordering::Relaxed);
+            return;
+        }
+        let parked = self.ring.lock().is_parked();
+        let long = self.held_since.lock().is_some_and(|t| t.elapsed() >= Duration::from_secs(FREE_AFTER.load(Ordering::Relaxed)));
+        // Into a file after a while on hold, and back before going on (the
+        // next call does, once that's done): in the background, it's a few
+        // hundred MB.
+        if (on && !parked && long) || (!on && parked) {
+            if !self.parking.swap(true, Ordering::Relaxed) {
+                let me = self.clone();
+                std::thread::spawn(move || {
+                    me.move_buffer(on);
+                    me.parking.store(false, Ordering::Relaxed);
+                });
+            }
+            return;
+        }
+        if !on && was && !self.parking.load(Ordering::Relaxed) {
+            crate::paths::log(format!("{}: back, going on from {:.0} s", game(), self.buffered_secs()));
+            *self.held_since.lock() = None;
+            self.ring.lock().hold(false);
+            self.video.held.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits for a buffer that's in a file to be back in memory.
+    fn move_buffer_back(&self) {
+        drop(self.moving.lock());
+        if self.ring.lock().is_parked() {
+            self.move_buffer(false);
+        }
+    }
+
+    /// Moves the buffer on hold out to a file, or back into memory.
+    fn move_buffer(&self, out: bool) {
+        let _one_at_a_time = self.moving.lock();
+        let mb = self.ring.lock().memory_bytes() / 1_000_000;
+        // (Not again straight away: after a clip was saved from it, or if it failed.)
+        if let Some(t) = self.held_since.lock().as_mut() {
+            *t = Instant::now();
+        }
+        let r = if out { ring::park(&self.ring, &hold_dir()) } else { ring::unpark(&self.ring) };
+        match r {
+            Ok(()) if out && self.ring.lock().is_parked() => {
+                crate::system::trim_memory();
+                crate::paths::log(format!("buffer on hold moved to a file: {mb} MB of memory freed"));
+            }
+            Ok(()) => {}
+            Err(e) => crate::paths::log(format!("buffer on hold: {e}")),
+        }
+    }
+
+    pub fn on_hold(&self) -> bool {
+        self.is_recording() && self.video.held.load(Ordering::Relaxed)
+    }
+
     /// Seconds of video currently in the buffer.
     pub fn buffered_secs(&self) -> f64 {
         let r = self.ring.lock();
-        match (r.video.packets.front(), r.video.packets.back()) {
-            (Some(a), Some(b)) => (b.time - a.time) as f64 / SEC as f64,
+        match (r.video_start(), r.video_end()) {
+            (Some(a), Some(b)) => (b - a) as f64 / SEC as f64,
             _ => 0.0,
         }
     }
@@ -198,8 +288,15 @@ impl Recorder {
         self.mic.ptt_vk.store(if audio.push_to_talk { audio.push_to_talk_vk } else { 0 }, Ordering::Relaxed);
     }
 
-    /// Starts (or keeps) recording. Restarts if the source or any setting
-    /// that needs a restart changed.
+    /// Whether the running recording can go on with `cfg`'s source instead of
+    /// starting over: the same game. At another size it's fitted in, or the
+    /// recording grows with it (see `video::run`).
+    fn can_switch(&self, cfg: &StartConfig) -> bool {
+        !cfg.game.is_empty() && self.state.lock().game == cfg.game && self.ring.lock().video_end().is_some()
+    }
+
+    /// Starts (or keeps) recording. Restarts if any setting that needs a
+    /// restart changed, or the source did and the recording can't follow it.
     pub fn start(self: &Arc<Self>, cfg: &StartConfig) {
         // Volumes and push-to-talk apply live; everything else needs a restart.
         let mut audio_key = cfg.audio.clone();
@@ -213,6 +310,13 @@ impl Recorder {
             let same_settings = self.started_with.lock().as_ref() == Some(&wanted);
             if same_source && same_settings {
                 self.state.lock().game = cfg.game.clone();
+                return;
+            }
+            // The game's new window: the buffer (and a full recording) goes on.
+            if same_settings && self.can_switch(cfg) {
+                crate::paths::log(format!("{}: following it to {:?}, keeping the last {:.0} s", cfg.game, cfg.source, self.buffered_secs()));
+                self.state.lock().source = Some(cfg.source);
+                *self.video.switch_to.lock() = Some(cfg.source);
                 return;
             }
             self.stop();
@@ -232,6 +336,9 @@ impl Recorder {
             let mut ring = self.ring.lock();
             *ring = Ring::new(cfg.keep_secs.max(5), cfg.rec.bitrate_mbps.clamp(2, 150) * 1_000_000);
         }
+        *self.video.switch_to.lock() = None;
+        self.video.held.store(false, Ordering::Relaxed);
+        self.video.window_stuck.store(false, Ordering::Relaxed);
         let clock = Instant::now();
         *self.clock.lock() = clock;
         self.running.store(true, Ordering::Relaxed);
@@ -307,6 +414,7 @@ impl Recorder {
                     noise_suppression: false,
                     mix: mix.clone(),
                     mic_into_mix: false,
+                    chat: (a.chat_elsewhere && !a.game_audio_only).then(Default::default),
                 },
                 self.system.clone(),
             ),
@@ -321,6 +429,7 @@ impl Recorder {
                     noise_suppression: a.noise_suppression,
                     mix: mix.clone(),
                     mic_into_mix: single,
+                    chat: None,
                 },
                 self.mic.clone(),
             ),
@@ -342,6 +451,11 @@ impl Recorder {
                     AudioSource::Mic => r.expect_mic = !acfg.mic_into_mix,
                 }
             }
+            if let Some(chat) = acfg.chat.clone() {
+                let (acfg, running) = (acfg.clone(), self.running.clone());
+                let t = std::thread::Builder::new().name("luma-voice-chat".into()).spawn(move || audio::run_chat(acfg, chat, running));
+                threads.push(t.expect("spawn voice chat thread"));
+            }
             let (ring, running) = (self.ring.clone(), self.running.clone());
             threads.push(
                 std::thread::Builder::new()
@@ -357,6 +471,9 @@ impl Recorder {
     }
 
     pub fn stop(&self) {
+        if self.on_hold() {
+            crate::paths::log(format!("{}: buffer on hold let go ({:.0} s)", self.state.lock().game, self.buffered_secs()));
+        }
         if !self.running.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -404,6 +521,26 @@ impl Recorder {
         self.clock.lock().elapsed().as_nanos() as i64 / 100
     }
 
+    /// A clip from both sides of the window growing, all at the biggest size;
+    /// only the part that was recorded at that size if it can't be converted.
+    fn joined(&self, clip: ring::ClipData) -> ring::ClipData {
+        let t = Instant::now();
+        let (last, sound, duration) = (clip.video.clone(), clip.audio.clone(), clip.duration);
+        match join::join(clip, &hold_dir()) {
+            Ok(c) => {
+                crate::paths::log(format!("clip of two sizes joined in {:.1} s", t.elapsed().as_secs_f64()));
+                c
+            }
+            Err(e) => {
+                crate::paths::log(format!("clip of two sizes: keeping only the bigger part ({e:#})"));
+                let start = last.1.first().map(|p| p.time).unwrap_or(0);
+                let moved = |p: Vec<ring::Packet>| p.into_iter().filter(|p| p.time >= start).map(|mut p| { p.time -= start; p }).collect::<Vec<_>>();
+                let audio = sound.into_iter().map(|(f, p, n)| (f, moved(p), n)).collect();
+                ring::ClipData { before: Vec::new(), video: (last.0, moved(last.1)), audio, duration: duration - start }
+            }
+        }
+    }
+
     /// Saves a clip: `before` seconds before now plus `after` seconds after.
     pub fn save_clip(self: &Arc<Self>, dir: PathBuf, req: ClipRequest) {
         if !self.is_recording() {
@@ -411,17 +548,36 @@ impl Recorder {
             return;
         }
         let me = self.clone();
-        let at = self.now();
+        crate::paths::log(format!("clip asked for ({}): {} s, {:.0} s in the buffer", req.trigger, req.before, self.buffered_secs()));
+        // On hold, "now" is where the buffer stopped.
+        let (at, shifted) = {
+            let r = self.ring.lock();
+            (r.held_at().unwrap_or_else(|| self.now()), r.shifted)
+        };
         std::thread::spawn(move || {
             if req.after > 0 {
                 std::thread::sleep(Duration::from_secs(req.after as u64));
             }
-            // Let the encoder flush the last frames.
-            std::thread::sleep(Duration::from_millis(300));
-            let from = at - req.before as i64 * SEC;
-            let to = at + req.after as i64 * SEC;
-            let clip = me.ring.lock().snapshot(from, to);
+            let asked = Instant::now();
+            // The last pictures and sound are still being encoded: until
+            // they're in (nothing comes from a still screen, or on hold).
+            while asked.elapsed() < Duration::from_millis(300) {
+                let r = me.ring.lock();
+                if r.held_at().is_some() || r.complete_to(at + r.shifted - shifted + req.after as i64 * SEC) {
+                    break;
+                }
+                drop(r);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waited = asked.elapsed();
+            me.move_buffer_back();
+            let ring = me.ring.lock();
+            // (It may have come off hold, and moved on, since.)
+            let at = at + ring.shifted - shifted;
+            let clip = ring.snapshot(at - req.before as i64 * SEC, at + req.after as i64 * SEC);
+            drop(ring);
             let Some(clip) = clip else {
+                crate::paths::log(format!("no clip: nothing between {:.1} and {:.1} s in the buffer", (at - req.before as i64 * SEC) as f64 / SEC as f64, at as f64 / SEC as f64));
                 let _ = me.events.try_send(RecorderEvent::Error("Nothing recorded yet".into()));
                 return;
             };
@@ -429,8 +585,11 @@ impl Recorder {
             let name = session::file_name(&req.name_pattern, &game, &req.title);
             let path = session::unique_path(&dir, &game, &name, "mp4");
             mf::init_thread();
+            // Of two sizes: made one, at the biggest.
+            let clip = if clip.before.is_empty() { clip } else { me.joined(clip) };
             match mux::write_mp4(&path, &clip) {
                 Ok(()) => {
+                    crate::paths::log(format!("clip saved in {:.2} s ({:.2} s for the last pictures)", asked.elapsed().as_secs_f64(), waited.as_secs_f64()));
                     let mut req = req;
                     req.events.retain(|(t, _)| *t >= 0.0);
                     let _ = me.events.try_send(RecorderEvent::ClipSaved { path, request: req });
