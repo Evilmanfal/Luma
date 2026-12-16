@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, GetSystemMetrics,
     IsIconic, LoadImageW, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WM_SETICON, WNDCLASSW,
+    SM_CYSMICON, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_APP, WM_CONTEXTMENU, WM_SETICON, WNDCLASSW,
 };
 
 use crate::ui::mark;
@@ -307,12 +307,6 @@ pub fn hwnd_of(window: &gpui::Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
-    }
-}
-
-pub fn hide_window(hwnd: isize) {
-    unsafe {
-        ShowWindow(hwnd as HWND, SW_HIDE);
     }
 }
 

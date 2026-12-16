@@ -1055,7 +1055,7 @@ fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Vec<usize>>>,
         // Frames waiting to be played (each track's left and right side by
         // side, `w` numbers a frame), and the time of the first one.
         let mut queue: VecDeque<f32> = VecDeque::new();
-        let mut w = 2usize;
+        let mut w;
         let mut head = 0.0f64;
         let mut ended = false;
         let mut first_sound = false;

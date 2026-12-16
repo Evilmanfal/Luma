@@ -37,7 +37,8 @@ fn id_string<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Stri
 }
 
 pub enum LoginResult {
-    Ok(Session),
+    /// Signed in (the session is kept in the client).
+    Ok,
     /// 2FA needed: pass the token and the code to `verify_totp`.
     /// `callback` is set for browser sign-ins (Google, Discord...).
     NeedsCode { challenge: String, factors: Vec<String>, callback: Option<String> },
@@ -197,8 +198,8 @@ impl Client {
         }
         let session = Session { user_id, key };
         credentials::save(&session);
-        self.session = Some(session.clone());
-        Ok(LoginResult::Ok(session))
+        self.session = Some(session);
+        Ok(LoginResult::Ok)
     }
 
     /// Providers Medal offers for sign-in ("google", "discord", ...).

@@ -439,15 +439,6 @@ impl Library {
         self.clips.iter().filter(|c| c.groups.iter().any(|g| g == id)).count()
     }
 
-    /// Sends a clip to the Recycle Bin and forgets it.
-    pub fn delete(&mut self, path: &Path) -> bool {
-        let ok = self.delete_unsaved(path);
-        if ok {
-            self.save();
-        }
-        ok
-    }
-
     /// Takes clips out of the library without touching their files yet:
     /// `commit_staged` sends them to the Recycle Bin, `undo_staged` puts them
     /// back. Clips already waiting are sent first. Returns how many were taken.

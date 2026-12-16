@@ -315,8 +315,6 @@ pub const ON_ACCENT: u32 = 0x0a0a0b;
 pub const RED: u32 = 0xff5a5a;
 pub const GOLD: u32 = 0xf2c14e;
 pub const BLUE: u32 = 0x7cc4ff;
-/// Kept for older call sites.
-pub const SIDEBAR: u32 = BG;
 
 pub fn card() -> Div {
     div().bg(rgb(PANEL)).rounded(px(14.)).border_1().border_color(rgb(LINE)).p(px(20.))
@@ -418,54 +416,6 @@ pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: 
     } else {
         d.border_color(rgb(BORDER_2)).text_color(rgb(SOFT)).hover(|s| s.border_color(rgb(MUTED)).text_color(rgb(TEXT)))
     }
-}
-
-/// An on/off switch with a label and a hint underneath.
-pub fn toggle_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, hint: &str, on: bool) -> Stateful<Div> {
-    let knob = div()
-        .w(px(38.))
-        .h(px(22.))
-        .flex_none()
-        .rounded(px(999.))
-        .bg(rgb(if on { ACCENT } else { BORDER_2 }))
-        .flex()
-        .items_center()
-        .px(px(3.))
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(16.)).rounded(px(999.)).bg(rgb(if on { ON_ACCENT } else { MUTED })));
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .py(px(8.))
-        .cursor_pointer()
-        .child(knob)
-        .child(
-            // Takes the row's width and wraps long hints inside the card
-            // (without min_w(0) it grew to fit the hint on one line).
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label.into()))
-                .when(!hint.is_empty(), |d| d.child(muted(hint.to_string()))),
-        )
-}
-
-/// A row with a label on the left and controls on the right.
-pub fn setting_row(label: impl Into<SharedString>, hint: &str) -> Div {
-    div().flex().items_center().justify_between().gap(px(16.)).py(px(8.)).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .min_w(px(0.))
-            .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(label.into()))
-            .when(!hint.is_empty(), |d| d.child(muted(hint.to_string()))),
-    )
 }
 
 /// A text input box.

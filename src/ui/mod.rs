@@ -25,8 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window};
-use parking_lot::Mutex;
+use gpui::{WindowControlArea, div, prelude::*, px, Context, Div, Entity, FocusHandle, Focusable, MouseButton, Window};
 
 use crate::capture::d3d::Source;
 use crate::win;
@@ -244,7 +243,6 @@ pub struct AppView {
     pub settings_search: Entity<TextInput>,
     voice: Option<crate::voice::VoiceClipper>,
     pub voice_error: Option<String>,
-    voice_rx: async_channel::Receiver<()>,
     voice_tx: async_channel::Sender<()>,
     last_disk_warning: Option<Instant>,
     last_unread: usize,
@@ -516,7 +514,6 @@ impl AppView {
             settings_search,
             voice: None,
             voice_error: None,
-            voice_rx: voice_rx.clone(),
             voice_tx,
             last_disk_warning: None,
             last_unread: 0,
@@ -1354,12 +1351,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Settings that change the encoder need a restart of the recording.
-    pub fn restart_recording(&mut self, cx: &mut Context<Self>) {
-        self.recorder.stop();
-        self.tick(cx);
-    }
-
     fn clips_dir(&self) -> PathBuf {
         PathBuf::from(self.settings.clips_dir())
     }
@@ -1832,7 +1823,7 @@ impl AppView {
                 self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
                 cx.notify();
             }
-            RecorderEvent::Started { .. } | RecorderEvent::Stopped => cx.notify(),
+            RecorderEvent::Started | RecorderEvent::Stopped => cx.notify(),
         }
     }
 
@@ -2820,7 +2811,7 @@ impl Render for AppView {
                 // ? shows every shortcut (not while typing: then it's text).
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
-                let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref(), m.shift);
+                let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
                 if this.shortcuts.is_open() {
                     if e.keystroke.key == "escape" || question {
                         this.shortcuts.set(false);
@@ -3057,8 +3048,6 @@ pub fn perf_mode() -> bool {
     PERF_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub type Shared<T> = Arc<Mutex<T>>;
-
 /// The Dragon Kit's crest, in place of Luma's star: a dark six-sided badge
 /// with an accent edge and the letters in it (or your own picture, see
 /// `local_kit_badge`).
@@ -3221,7 +3210,3 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
-fn logo() -> Arc<gpui::Image> {
-    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/luma.png").to_vec()))).clone()
-}

@@ -349,7 +349,3 @@ pub fn monitors() -> Vec<(isize, String, String)> {
     out
 }
 
-/// The primary monitor's size, used before the first frame arrives.
-pub fn primary_monitor() -> HMONITOR {
-    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
-}

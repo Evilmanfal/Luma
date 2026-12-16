@@ -38,8 +38,8 @@ impl Sheet {
 }
 
 /// Whether a key press is "?" (Shift+/ on most keyboards).
-pub fn is_question(key: &str, key_char: Option<&str>, shift: bool) -> bool {
-    key == "?" || key_char == Some("?") || (key == "/" && shift)
+pub fn is_question(key: &str, key_char: Option<&str>) -> bool {
+    key == "?" || key_char == Some("?")
 }
 
 fn ease_out(t: f32) -> f32 {

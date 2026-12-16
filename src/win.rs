@@ -306,8 +306,10 @@ pub fn drag_files(paths: &[std::path::PathBuf]) -> bool {
             let h = drop_files(&names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
             if !h.is_null() {
                 let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: windows::Win32::Foundation::HGLOBAL(h) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-                // Taken over by the data object (freed with it).
-                let _ = data.SetData(&format, &medium, true);
+                // Taken over by the data object (freed with it); freed here if it refused.
+                if data.SetData(&format, &medium, true).is_err() {
+                    windows_sys::Win32::Foundation::GlobalFree(h);
+                }
             }
         }
         // Copy only: Luma's clips stay where they are.
@@ -367,14 +369,3 @@ unsafe fn set_clipboard(format: u32, h: *mut core::ffi::c_void) -> bool {
     ok
 }
 
-/// Short system sound when a clip is saved.
-pub fn beep_saved() {
-    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
-    // Off the window's thread: a slow sound device can take seconds to open.
-    std::thread::spawn(|| {
-        let alias = wide("SystemAsterisk");
-        unsafe {
-            PlaySoundW(alias.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
-        }
-    });
-}

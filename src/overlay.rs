@@ -65,7 +65,6 @@ pub enum Command {
     Thumb(u64, PathBuf),
     Corner(u32),
     WindowEnabled(bool),
-    Quit,
 }
 
 #[derive(Clone)]
@@ -647,7 +646,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
                 }
             }
-            Ok(Command::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         let Some(l) = live.as_mut() else { continue };

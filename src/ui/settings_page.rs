@@ -9,7 +9,7 @@ use super::theme::*;
 use super::AppView;
 use crate::settings::{AutoUpload, CaptureMode, Codec, Hotkey, PRESETS};
 use crate::text_input::{Changed, Submitted, TextInput};
-use gpui::{relative, Animation, AnimationExt};
+use gpui::{Animation, AnimationExt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -1126,11 +1126,6 @@ fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&s
         })));
     }
     row
-}
-
-/// An on/off switch.
-fn knob(on: bool) -> Div {
-    knob_for("", on)
 }
 
 /// An on/off switch whose knob slides across when `key` was just pressed.
