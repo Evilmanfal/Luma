@@ -207,16 +207,20 @@ pub struct ThemedIcon {
     big: HICON,
     /// The window that has them.
     window: Option<isize>,
+    /// Counts the times a window was given one.
+    given: u32,
 }
 
 impl ThemedIcon {
     pub fn new() -> ThemedIcon {
-        ThemedIcon { colors: None, small: std::ptr::null_mut(), big: std::ptr::null_mut(), window: None }
+        ThemedIcon { colors: None, small: std::ptr::null_mut(), big: std::ptr::null_mut(), window: None, given: 0 }
     }
 
     /// Gives `window` and `tray` the picked theme's icon, drawing it first
-    /// when the theme changed. Costs nothing when nothing did.
-    pub fn show(&mut self, window: Option<isize>, tray: Option<&mut Tray>) {
+    /// when the theme changed. Costs nothing when nothing did. When a
+    /// window was given one, returns what to call `again` with a little later.
+    pub fn show(&mut self, window: Option<isize>, tray: Option<&mut Tray>) -> Option<u32> {
+        let mut given = None;
         let colors = mark::Colors::picked();
         let mut old = None;
         if self.colors != Some(colors) {
@@ -241,6 +245,8 @@ impl ThemedIcon {
                         SendMessageW(h as HWND, WM_SETICON, ICON_SMALL as WPARAM, self.small as LPARAM);
                         SendMessageW(h as HWND, WM_SETICON, ICON_BIG as WPARAM, self.big as LPARAM);
                     }
+                    self.given = self.given.wrapping_add(1);
+                    given = Some(self.given);
                 }
                 self.window = window;
             }
@@ -254,6 +260,20 @@ impl ThemedIcon {
                 DestroyIcon(small);
                 DestroyIcon(big);
             }
+        }
+        given
+    }
+
+    /// Gives them the icon again, newly made. The taskbar asks a window for
+    /// its icon once, and when the window is too busy to answer (a theme with
+    /// a lot to draw first), it shows the exe's until the icon changes. The
+    /// same icon sent again doesn't count as a change. Nothing if a window was
+    /// given another since `given` (a colour being dragged in the theme editor).
+    pub fn again(&mut self, given: u32, window: Option<isize>, tray: Option<&mut Tray>) {
+        if self.given == given {
+            self.colors = None;
+            self.show(window, tray);
+            self.given = given;
         }
     }
 }

@@ -2778,7 +2778,16 @@ impl Render for AppView {
         settings_page::set_animate(self.settings.app.animate());
         theme::set_custom(&self.settings.app.custom_theme);
         theme::set_theme(&self.settings.app.theme, self.settings.app.animate());
-        self.themed_icon.show(self.hwnd, self.tray.as_mut());
+        if let Some(given) = self.themed_icon.show(self.hwnd, self.tray.as_mut()) {
+            // Once Luma has had time to draw, and once more for a slow PC.
+            cx.spawn(async move |this, cx| {
+                for wait in [1500, 4000] {
+                    cx.background_executor().timer(Duration::from_millis(wait)).await;
+                    let _ = this.update(cx, |this, _| this.themed_icon.again(given, this.hwnd, this.tray.as_mut()));
+                }
+            })
+            .detach();
+        }
         if theme::begin_frame() {
             window.request_animation_frame();
         }
