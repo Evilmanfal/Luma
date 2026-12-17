@@ -126,28 +126,56 @@ h2 em{font-style:normal;color:var(--muted)}
 .reveal{opacity:0;translate:0 50px;filter:blur(8px);transition:opacity 1s,translate 1s cubic-bezier(.2,.8,.2,1),filter 1s}
 .reveal.in{opacity:1;translate:0 0;filter:none}
 
-/* pinned buffer section */
-.buffer{height:320vh}
-.buffer .stick{position:sticky;top:0;height:100svh;display:grid;grid-template-columns:minmax(0,1fr);align-content:center;gap:56px;overflow:hidden}
+/* pinned buffer section: a match plays, a clip happens, F8 saves it */
+.buffer{height:480vh}
+.buffer .stick{position:sticky;top:0;height:100svh;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);align-items:center;gap:56px;overflow:hidden}
+.copy{display:grid;gap:24px}
+.copy h2{font-size:clamp(40px,4.8vw,68px)}
 .buffer h2 .swap{display:inline-grid;overflow:hidden;vertical-align:bottom;padding-bottom:.12em;margin-bottom:-.12em}
 .buffer h2 .swap > *{grid-area:1/1;transition:opacity .45s,translate .55s cubic-bezier(.2,.8,.2,1)}
+.copy .sub{font-size:clamp(17px,1.6vw,21px);line-height:1.45;color:var(--soft)}
 .stack{display:inline-grid}
 .stack > *{grid-area:1/1;transition:opacity .35s}
 .stack > :not(.on){opacity:0}
-.timeline{position:relative;height:110px;border-radius:18px;background:var(--panel);border:1px solid var(--border);overflow:hidden}
-.frames{position:absolute;inset:12px;display:flex;gap:4px}
-.frames i{flex:1;border-radius:4px;background:var(--surface);transition:background-color .2s}
+.demo{display:grid;gap:14px;min-width:0}
+.box{position:relative;aspect-ratio:16/9}
+.screen,.tile{position:absolute;border-radius:14px;overflow:hidden;background:#0e0d14}
+.screen{inset:0;transform-origin:0 0;will-change:transform;container-type:inline-size;box-shadow:0 40px 90px -40px #000,0 0 0 1px var(--border)}
+.screen video,.tile video,.notice .th img{width:100%;height:100%;display:block;object-fit:cover}
+.tile{width:calc(50% - 6px);height:calc(50% - 6px);opacity:0;will-change:transform,opacity;box-shadow:0 0 0 1px var(--border)}
+.tile.b{left:calc(50% + 6px);top:0}.tile.c{left:0;bottom:0}.tile.d{right:0;bottom:0}
+.len{position:absolute;right:8px;bottom:8px;font:600 11px/1 ui-monospace,Consolas,monospace;padding:4px 6px;border-radius:5px;background:#0a0a0bc0;color:var(--text)}
+.fresh{position:absolute;left:0;top:0;width:calc(50% - 6px);height:calc(50% - 6px);border-radius:10px;opacity:0;pointer-events:none;
+  box-shadow:0 0 0 2px var(--gold),0 0 36px -6px var(--gold)}
+/* Luma's in-game notice, sized to the game screen */
+.notice{position:absolute;top:3cqw;right:3cqw;width:42cqw;display:grid;grid-template-columns:14cqw minmax(0,1fr);gap:1.8cqw;padding:1.6cqw;border-radius:2.2cqw;
+  background:#0a0a0be6;box-shadow:inset 0 0 0 1px #f4f1ec14;translate:calc(100% + 4cqw) 0;will-change:translate}
+.notice .th{position:relative;aspect-ratio:16/9;border-radius:1.1cqw;overflow:hidden}
+.notice .th b{position:absolute;right:.5cqw;bottom:.5cqw;font:600 max(8px,1.4cqw)/1 ui-monospace,Consolas,monospace;padding:.4cqw .5cqw;border-radius:.5cqw;background:#0a0a0bc0}
+.notice .tx{display:flex;flex-direction:column;gap:.7cqw;min-width:0}
+.notice .tt{display:flex;align-items:center;gap:.9cqw;font-weight:800;font-size:max(10px,2.3cqw);white-space:nowrap}
+.notice .tt img{width:2.8cqw;height:2.8cqw}
+.notice .dt{font-size:max(9px,1.9cqw);color:var(--soft)}
+.notice .bar{height:.5cqw;min-height:2px;border-radius:9px;background:#f4f1ec1f;overflow:hidden;margin-top:auto}
+.notice .bar i{display:block;height:100%;background:var(--accent);transform-origin:0 50%}
+.timeline{position:relative;height:64px;border-radius:14px;background:var(--panel);border:1px solid var(--border);overflow:hidden;transition:opacity .5s}
+.frames{position:absolute;inset:10px;display:flex;gap:3px}
+.frames i{flex:1;border-radius:3px;background:var(--surface);transition:background-color .25s}
 .frames i.on{background:color-mix(in srgb,var(--accent) var(--h,50%),var(--surface))}
-.playhead{position:absolute;top:0;bottom:0;width:2px;background:var(--text);box-shadow:0 0 16px var(--text);left:0}
-.clipsel{position:absolute;top:6px;bottom:6px;border:2px solid var(--gold);border-radius:10px;opacity:0;box-shadow:0 0 30px -4px var(--gold),inset 0 0 30px -10px var(--gold);transition:opacity .3s}
-.buf-meta{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;color:var(--soft);font-size:15px}
-.press{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap}
-.press span{white-space:nowrap}
-.press kbd{font-size:22px;transition:transform .1s,background-color .2s,color .2s}
-.press kbd.hit{transform:translateY(3px);background:var(--accent);color:#0a0a0b;border-bottom-width:1px}
-.toast{display:flex;align-items:center;gap:12px;padding:12px 18px;border-radius:14px;background:var(--surface);border:1px solid var(--border);opacity:0;translate:0 12px;transition:.4s}
-.toast.show{opacity:1;translate:0 0}
-.toast .dot{width:10px;height:10px;border-radius:50%;background:#4ade80;box-shadow:0 0 12px #4ade80}
+.frames i.on.cut{background:color-mix(in srgb,var(--gold) var(--h,50%),var(--surface))}
+.playhead{position:absolute;top:0;bottom:0;width:2px;background:var(--text);box-shadow:0 0 16px var(--text);left:0;will-change:transform}
+.clipsel{position:absolute;top:5px;bottom:5px;left:calc(10px + (100% - 20px) * .7);width:calc((100% - 20px) * .3);border:2px solid var(--gold);border-radius:9px;opacity:0;
+  box-shadow:0 0 30px -4px var(--gold),inset 0 0 30px -10px var(--gold);transition:opacity .3s}
+.press{display:flex;align-items:center;gap:12px 22px;flex-wrap:wrap;color:var(--soft);font-size:15px}
+.press span{display:inline-flex;align-items:center;gap:10px;white-space:nowrap}
+.press kbd{font-size:20px;position:relative;border-bottom-width:1px;box-shadow:0 2px 0 var(--border);transition:background-color .3s,color .3s,border-color .3s,box-shadow .3s}
+/* F8: pressed down, lit, and a ring that spreads from it */
+#f8.lit{background:var(--accent);border-color:var(--accent);color:#0a0a0b;box-shadow:0 2px 0 color-mix(in srgb,var(--accent) 50%,#000),0 8px 28px -10px var(--accent)}
+#f8.tap{animation:tap .45s cubic-bezier(.3,.7,.3,1)}
+@keyframes tap{24%{transform:translateY(2px) scale(.95);box-shadow:0 0 0 transparent}}
+#f8::after{content:"";position:absolute;inset:-1px;border-radius:inherit;border:2px solid var(--accent);opacity:0;pointer-events:none}
+#f8.tap::after{animation:ring .8s .1s cubic-bezier(.2,.8,.2,1)}
+@keyframes ring{from{opacity:.8;transform:scale(1)}to{opacity:0;transform:scale(1.9,2.2)}}
 
 /* features */
 .features{padding:160px 0}
@@ -198,23 +226,68 @@ h2 em{font-style:normal;color:var(--muted)}
 .tcard.more p{margin-top:12px;color:var(--soft);font-size:15px}
 
 /* final */
-.final{min-height:100svh;display:grid;place-items:center;text-align:center;padding:120px 24px;overflow:hidden}
-.final h2{font-size:clamp(56px,12vw,180px)}
-.final .ringbg{position:absolute;width:140vmin;aspect-ratio:1;border-radius:50%;left:50%;top:50%;translate:-50% -50%;
-  background:conic-gradient(from var(--a,0deg),transparent 0 60%,var(--accent) 80%,var(--gold) 90%,transparent);mask:radial-gradient(closest-side,transparent 96%,#000 97%,#000 99%,transparent);opacity:.6;animation:rot 8s linear infinite}
-@property --a{syntax:"<angle>";inherits:false;initial-value:0deg}
-@keyframes rot{to{--a:360deg}}
-.final .ringbg.b{width:100vmin;animation-duration:5s;animation-direction:reverse;opacity:.35}
-.final small{display:block;margin-top:18px;color:var(--muted)}
+.final{min-height:100svh;display:grid;place-items:center;text-align:center;padding:120px 24px;overflow:hidden;isolation:isolate}
+.final h2{font-size:clamp(56px,12vw,180px);text-shadow:0 4px 40px #0a0a0b}
+.final small{display:block;margin-top:18px;color:var(--soft)}
+.final::after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(ellipse 60% 55% at 50% 50%,#0a0a0be6,#0a0a0bb3 55%,#0a0a0b59 80%),linear-gradient(#0a0a0b,transparent 22%,transparent 70%,#0a0a0b)}
+/* Luma's Clips page, rebuilt from the app's layout, behind the closing words */
+.app{position:absolute;left:50%;top:50%;z-index:-2;width:1180px;height:760px;transform-origin:50% 50%;transform:translate(-50%,-50%) scale(.6);will-change:transform;text-align:left;
+  border-radius:16px;overflow:hidden;background:#0a0a0b;border:1px solid var(--border);box-shadow:0 60px 120px -40px #000;font-size:14px;color:var(--text);pointer-events:none}
+.app *{transition:none}
+.bar{height:56px;display:flex;align-items:center;gap:20px;padding-left:28px;border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:6px;width:88px;font-weight:800;font-size:19px;letter-spacing:-.04em}
+.logo img{width:22px;height:22px;border-radius:6px}
+.tabs{display:flex;gap:4px;font-weight:600}
+.tabs span{padding:8px 14px;border-radius:10px;color:var(--soft)}
+.tabs .on{background:var(--panel-2,#1a1a1d);color:var(--text)}
+.find{margin-left:auto;width:260px;height:36px;display:flex;align-items:center;gap:8px;padding:0 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border);color:var(--muted);font-size:13px}
+.wbtn{display:flex;margin-left:12px}.wbtn i{width:56px;height:55px;display:grid;place-items:center;color:var(--soft);font-style:normal;font-size:13px}
+.pg{padding:24px 28px;display:grid;gap:20px}
+.top{display:flex;gap:24px;height:360px}
+.feat{position:relative;flex:1;border-radius:14px;overflow:hidden;background:#1a1a1d;box-shadow:inset 0 0 0 2px var(--accent)}
+.feat video,.feat img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}
+.feat{isolation:isolate}
+.feat::before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(transparent 45%,#000000d9)}
+.fi{position:absolute;left:28px;right:28px;bottom:24px;display:flex;align-items:flex-end;gap:24px}
+.fi > div{flex:1;min-width:0}
+.tg{display:flex;gap:8px;margin-bottom:10px}
+.tg b{padding:3px 8px;border-radius:6px;font-size:12px;background:#00000080}
+.tg .hot{background:var(--accent);color:#0a0a0b}
+.fi h5{font-size:40px;line-height:42px;font-weight:800;letter-spacing:-.02em}
+.fi p{margin-top:6px;color:var(--soft)}
+.acts{display:flex;gap:8px;flex:none}
+.acts i{height:44px;min-width:44px;display:grid;place-items:center;padding:0 12px;border-radius:10px;background:#0a0a0bb0;font-style:normal;font-weight:700;font-size:13px}
+.acts .pri{background:var(--accent);color:#0a0a0b;padding:0 18px}
+.recent{width:300px;display:flex;flex-direction:column;gap:12px}
+.recent h6{font-size:15px;font-weight:700;height:30px;display:flex;align-items:center}
+.rr{display:flex;align-items:center;gap:12px;padding:6px;margin:0 -6px;border-radius:10px;position:relative}
+.rr.ring{box-shadow:inset 0 0 0 2px var(--accent)}
+.rr img{width:120px;height:67.5px;border-radius:8px;object-fit:cover;flex:none}
+.rr b{display:block;font-size:14px}.rr span{font-size:13px;color:var(--muted)}
+.chips{display:flex;gap:8px}
+.chips span{height:36px;display:flex;align-items:center;padding:0 14px;border-radius:99px;font-size:13px;font-weight:600;border:1px solid var(--border);color:var(--soft)}
+.chips .on{background:var(--surface);color:var(--text)}
+.app h6.m{font-size:15px;font-weight:700}
+.cg{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.ct .pic{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden}
+.ct .pic img{width:100%;height:100%;object-fit:cover;display:block}
+.ct .pic em{position:absolute;right:6px;bottom:6px;font-style:normal;font-size:12px;font-weight:600;padding:3px 8px;border-radius:6px;background:#0a0a0bbf}
+.ct b{display:block;margin-top:8px;font-size:14px}.ct span{font-size:13px;color:var(--muted)}
+footer .legal{flex-basis:100%;font-size:12px;line-height:1.5;opacity:.7}
 footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);font-size:14px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;max-width:1180px;margin:0 auto;position:relative;z-index:2}
 
+@media (max-width:1000px){
+  .buffer .stick{grid-template-columns:minmax(0,1fr);align-content:center;gap:28px}
+  .copy{gap:14px}
+  .press{font-size:14px}
+}
 @media (max-width:860px){
   nav .links{display:none}
   .card,.card.wide{grid-column:span 6}
   .stats{grid-template-columns:repeat(2,1fr)}
   .tcard{flex-basis:270px;height:360px}
   .scroll-hint{display:none}
-  .buffer .stick{gap:36px}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
@@ -268,18 +341,31 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
 
 <section class="buffer" id="buffer">
   <div class="stick wrap">
-    <div>
-      <div class="eyebrow">How it works</div>
-      <h2><span class="swap" id="swap"><span>Always rolling.</span><span style="opacity:0;translate:0 110%">One key.</span><span style="opacity:0;translate:0 110%">Saved.</span></span><br><em class="stack" id="swapSub"><span class="on">Your last minutes live in memory.</span><span>Hit F8 the second it happens.</span><span>Clipped, named and in your library.</span></em></h2>
+    <div class="copy">
+      <div class="eyebrow" style="margin:0">How it works</div>
+      <h2><span class="swap" id="swap"><span>Always rolling.</span><span style="opacity:0;translate:0 110%">One key.</span><span style="opacity:0;translate:0 110%">Saved.</span></span></h2>
+      <p class="sub stack" id="swapSub"><span class="on">Your last minutes live in memory.</span><span>Hit F8 the second it happens.</span><span>Clipped, named and in your library.</span></p>
+      <div class="press"><span><kbd id="f8">F8</kbd>Save clip</span><span><kbd>F10</kbd>Screenshot</span><span><kbd>F7</kbd>Full session</span></div>
     </div>
-    <div class="timeline" id="timeline">
-      <div class="frames" id="frames"></div>
-      <div class="clipsel" id="clipsel"></div>
-      <div class="playhead" id="playhead"></div>
-    </div>
-    <div class="buf-meta">
-      <div class="press"><kbd id="f8">F8</kbd><span>Save clip</span><span style="opacity:.4">·</span><kbd>F10</kbd><span>Screenshot</span><span style="opacity:.4">·</span><kbd>F7</kbd><span>Full session</span></div>
-      <div class="toast" id="toast"><span class="dot"></span><b>Clip saved</b><span style="color:var(--muted)">Valorant · 0:30</span></div>
+    <div class="demo">
+      <div class="box" id="box">
+        <div class="tile b"><video data-src="assets/lib-sekiro.mp4" poster="assets/lib-sekiro.jpg" muted loop playsinline preload="none"></video><span class="len">2:00</span></div>
+        <div class="tile c"><video data-src="assets/lib-ascent.mp4" poster="assets/lib-ascent.jpg" muted loop playsinline preload="none"></video><span class="len">0:23</span></div>
+        <div class="tile d"><video data-src="assets/lib-lotus.mp4" poster="assets/lib-lotus.jpg" muted loop playsinline preload="none"></video><span class="len">1:35</span></div>
+        <div class="screen" id="screen">
+          <video id="game" src="assets/ace.mp4" poster="assets/poster.jpg" muted playsinline preload="auto" aria-label="A Valorant round that ends in an ace, saved with F8"></video>
+          <div class="notice" id="notice">
+            <div class="th"><img src="assets/ace-thumb.jpg" alt=""><b>0:30</b></div>
+            <div class="tx"><div class="tt"><img src="assets/luma.png" alt="">Clip saved</div><div class="dt">VALORANT</div><div class="bar"><i id="noticeBar"></i></div></div>
+          </div>
+        </div>
+        <div class="fresh" id="fresh"></div>
+      </div>
+      <div class="timeline" id="timeline">
+        <div class="frames" id="frames"></div>
+        <div class="clipsel" id="clipsel"></div>
+        <div class="playhead" id="playhead"></div>
+      </div>
     </div>
   </div>
 </section>
@@ -319,7 +405,37 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
 </section>
 
 <section class="final">
-  <div class="ringbg"></div><div class="ringbg b"></div>
+  <div class="app" id="app" aria-hidden="true">
+    <div class="bar">
+      <div class="logo"><img src="assets/luma.png" alt="">luma</div>
+      <div class="tabs"><span class="on">Clips</span><span>Editor</span><span>Medal</span><span>Settings</span></div>
+      <div class="find">⌕ Search clips</div>
+      <div class="wbtn"><i>─</i><i>☐</i><i>✕</i></div>
+    </div>
+    <div class="pg">
+      <div class="top">
+        <div class="feat"><video data-src="assets/app-ace.mp4" poster="assets/app-ace.jpg" muted loop playsinline preload="none"></video>
+          <div class="fi"><div><div class="tg"><b class="hot">Ace</b><b>0:19</b></div><h5>The ace</h5><p>VALORANT · Just now</p></div>
+          <div class="acts"><i class="pri">Edit</i><i>⧉</i><i>↑</i><i>⋯</i></div></div>
+        </div>
+        <div class="recent"><h6>Recent</h6>
+          <div class="rr ring"><img src="assets/app-ace.jpg" alt=""><div><b>The ace</b><span>Ace · Just now</span></div></div>
+          <div class="rr"><img src="assets/lib-sekiro.jpg" alt=""><div><b>Sword Saint down</b><span>Kill · 1h ago</span></div></div>
+          <div class="rr"><img src="assets/lib-ascent.jpg" alt=""><div><b>Round win</b><span>Round win · 3h ago</span></div></div>
+          <div class="rr"><img src="assets/lib-lotus.jpg" alt=""><div><b>Another ace</b><span>Ace · Yesterday</span></div></div>
+        </div>
+      </div>
+      <div class="chips"><span class="on">All games</span><span>VALORANT</span><span>Sekiro</span></div>
+      <h6 class="m">December</h6>
+      <div class="cg">
+        <div class="ct"><div class="pic"><img src="assets/app-ace.jpg" alt="" loading="lazy"><em>0:19</em></div><b>The ace</b><span>VALORANT · Today · 25 MB</span></div>
+        <div class="ct"><div class="pic"><img src="assets/lib-sekiro.jpg" alt="" loading="lazy"><em>2:00</em></div><b>Sword Saint down</b><span>Sekiro · Today · 65 MB</span></div>
+        <div class="ct"><div class="pic"><img src="assets/s-lotus3.jpg" alt="" loading="lazy"><em>1:35</em></div><b>Another ace</b><span>VALORANT · Yesterday · 87 MB</span></div>
+        <div class="ct"><div class="pic"><img src="assets/s-ascent2.jpg" alt="" loading="lazy"><em>0:23</em></div><b>Round win</b><span>VALORANT · Today · 24 MB</span></div>
+        <div class="ct"><div class="pic"><img src="assets/s-sekiro2.jpg" alt="" loading="lazy"><em>1:12</em></div><b>Isshin fight</b><span>Sekiro · Dec 15 · 41 MB</span></div>
+      </div>
+    </div>
+  </div>
   <div class="reveal" style="position:relative">
     <div class="eyebrow">Free · MIT licensed</div>
     <h2>Never miss<br>a play again.</h2>
@@ -330,12 +446,20 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
   </div>
 </section>
 
-<footer><span>© Luma · MIT</span><span>Luma is not made by or affiliated with Medal.</span></footer>
+<footer><span>© Luma · MIT</span><span>Luma is not made by or affiliated with Medal.</span><span class="legal">Luma isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc. Other games shown belong to their owners.</span></footer>
 
 <script>
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const $ = s => document.querySelector(s);
 const root = document.documentElement;
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const ss = k => (k = clamp01(k), k * k * k * (k * (k * 6 - 15) + 10));
+// Where v sits between a and b, as 0..1.
+const span = (v, a, b) => clamp01((v - a) / (b - a));
+
+/* smooth scroll: every scroll-driven element reads `sy`, which eases toward
+   the real scroll position, so wheel steps glide instead of jumping. */
+let sy = scrollY;
 
 /* cursor glow */
 addEventListener('pointermove', e => { root.style.setProperty('--mx', e.clientX + 'px'); root.style.setProperty('--my', e.clientY + 'px'); });
@@ -346,15 +470,18 @@ let W, H, stars = [];
 function size(){ W = cv.width = innerWidth * devicePixelRatio; H = cv.height = cv.parentElement.offsetHeight * devicePixelRatio;
   stars = Array.from({length: 180}, () => ({x: Math.random()*W, y: Math.random()*H, z: Math.random()*1.5+.3, t: Math.random()*6})); }
 size(); addEventListener('resize', size);
-let mx = 0, my = 0;
+let mx = 0, my = 0, smx = 0, smy = 0;
 addEventListener('pointermove', e => { mx = e.clientX/innerWidth - .5; my = e.clientY/innerHeight - .5; });
 function drawStars(t){
-  cx.clearRect(0,0,W,H);
-  for (const s of stars){
-    const x = (s.x + mx*40*s.z*devicePixelRatio + W) % W, y = (s.y - scrollY*.3*s.z*devicePixelRatio + my*40*s.z + H*10) % H;
-    cx.globalAlpha = .3 + .5*Math.abs(Math.sin(t/900 + s.t));
-    cx.fillStyle = s.z > 1.5 ? '#ffb89f' : '#f4f1ec';
-    cx.beginPath(); cx.arc(x, y, s.z*devicePixelRatio*.8, 0, 7); cx.fill();
+  if (sy < H / devicePixelRatio){
+    smx += (mx - smx) * .08; smy += (my - smy) * .08;
+    cx.clearRect(0,0,W,H);
+    for (const s of stars){
+      const x = (s.x + smx*40*s.z*devicePixelRatio + W) % W, y = (s.y - sy*.3*s.z*devicePixelRatio + smy*40*s.z + H*10) % H;
+      cx.globalAlpha = .3 + .5*Math.abs(Math.sin(t/900 + s.t));
+      cx.fillStyle = s.z > 1.5 ? '#ffb89f' : '#f4f1ec';
+      cx.beginPath(); cx.arc(x, y, s.z*devicePixelRatio*.8, 0, 7); cx.fill();
+    }
   }
   if (!reduce) requestAnimationFrame(drawStars);
 }
@@ -374,27 +501,55 @@ const io = new IntersectionObserver(es => es.forEach(e => {
     requestAnimationFrame(step);
   });
   io.unobserve(e.target);
-}), {threshold: .2});
+}), {threshold: .15, rootMargin: '0px 0px -6% 0px'});
 document.querySelectorAll('.reveal').forEach((el, i) => { el.style.transitionDelay = (i % 3) * 90 + 'ms'; io.observe(el); });
 
-/* 3D tilt cards */
+/* 3D tilt cards: ease toward the pointer instead of snapping */
 document.querySelectorAll('.tilt').forEach(c => {
+  let tx = 0, ty = 0, x = 0, y = 0, on = false, raf = 0;
+  const step = () => {
+    x += (tx - x) * .15; y += (ty - y) * .15;
+    c.style.transform = `perspective(900px) rotateY(${x*8}deg) rotateX(${-y*8}deg)`;
+    raf = (Math.abs(tx - x) + Math.abs(ty - y) > .001 || on) ? requestAnimationFrame(step) : 0;
+    if (!raf && !on) c.style.transform = '';
+  };
   c.addEventListener('pointermove', e => {
-    const r = c.getBoundingClientRect(), x = (e.clientX - r.left)/r.width, y = (e.clientY - r.top)/r.height;
-    c.style.setProperty('--cx', x*100 + '%'); c.style.setProperty('--cy', y*100 + '%');
-    c.style.transform = `perspective(900px) rotateY(${(x-.5)*8}deg) rotateX(${(.5-y)*8}deg)`;
+    const r = c.getBoundingClientRect(), px = (e.clientX - r.left)/r.width, py = (e.clientY - r.top)/r.height;
+    c.style.setProperty('--cx', px*100 + '%'); c.style.setProperty('--cy', py*100 + '%');
+    tx = px - .5; ty = py - .5; on = true; if (!raf) raf = requestAnimationFrame(step);
   });
-  c.addEventListener('pointerleave', () => c.style.transform = '');
+  c.addEventListener('pointerleave', () => { tx = ty = 0; on = false; if (!raf) raf = requestAnimationFrame(step); });
 });
 
 /* waveforms */
 ['#wave1','#wave2'].forEach(id => $(id).innerHTML = Array.from({length: 48}, (_, i) => `<i style="--i:${(i*7)%23}"></i>`).join(''));
 
+/* the clip: scroll seeks it. One seek at a time; while one runs, the newest
+   wanted time waits and goes next, so fast scrolling never queues up. */
+const vid = $('#game');
+let want = 0, seeking = false;
+function seek(){
+  if (seeking || vid.readyState < 1 || Math.abs(vid.currentTime - want) < 1 / 60) return;
+  seeking = true; vid.currentTime = want;
+}
+vid.addEventListener('seeked', () => { seeking = false; seek(); });
+vid.addEventListener('loadedmetadata', seek);
+// Some phones only fetch frames once a video has played: play and stop at once.
+vid.play().then(() => { vid.pause(); seek(); }).catch(() => {});
+const play = t => { want = t; seek(); };
+
 /* buffer timeline */
-const N = 72, frames = $('#frames');
+const N = 64, frames = $('#frames');
 frames.innerHTML = Array.from({length: N}, (_, i) => `<i style="--h:${30 + Math.round(60*Math.abs(Math.sin(i*1.7)*Math.cos(i*.3)))}%"></i>`).join('');
 const fr = [...frames.children];
-const swaps = [...$('#swap').children];
+const swaps = [...$('#swap').children], subEls = [...$('#swapSub').children];
+const screen = $('#screen'), notice = $('#notice'), noticeBar = $('#noticeBar'), tiles = [...document.querySelectorAll('.tile')];
+const tileVids = tiles.map(t => t.querySelector('video'));
+// Short loops load only when their section is near, and play only while seen.
+const load = v => { if (!v.src && v.dataset.src){ v.src = v.dataset.src; v.load(); } };
+const run = (v, on) => { if (on){ load(v); if (v.paused) v.play().catch(() => {}); } else if (!v.paused) v.pause(); };
+const appVid = $('.feat video');
+new IntersectionObserver(es => es.forEach(e => run(appVid, e.isIntersecting)), {rootMargin: '200px 0px'}).observe($('#app'));
 
 /* themes */
 // A few well-known ones; the last card stands for the rest (their accents).
@@ -434,58 +589,129 @@ function resetTheme(){ if (curTheme === -1) return; curTheme = -1;
   ['--accent','--accent-2','--gold'].forEach(p => root.style.removeProperty(p)); tcards.forEach(c => c.classList.remove('active'));
   showName(0); }
 
-/* scroll loop */
-const nav = $('#nav'), prog = $('#progress'), ring = $('#ring');
-let lastY = 0, ticking = false, lastStage = -1;
-const subEls = [...$('#swapSub').children];
-function onScroll(){
-  const y = scrollY, max = document.body.scrollHeight - innerHeight;
-  prog.style.transform = `scaleX(${y/max})`;
-  nav.classList.toggle('hide', y > lastY && y > 200); lastY = y;
+/* layout, read once per resize so the scroll loop never forces a reflow */
+const nav = $('#nav'), prog = $('#progress'), ring = $('#ring'), rail = $('#rail'), f8 = $('#f8');
+const bufEl = $('#buffer'), thEl = $('#themes'), finEl = $('.final'), app = $('#app');
+let L = {};
+function measure(){
+  L = {
+    max: Math.max(1, root.scrollHeight - innerHeight), vh: innerHeight,
+    bTop: bufEl.offsetTop, bLen: bufEl.offsetHeight - innerHeight,
+    tTop: thEl.offsetTop, tLen: thEl.offsetHeight - innerHeight, tH: thEl.offsetHeight,
+    step: tcards[0].offsetWidth + 24, boxW: screen.offsetWidth, boxH: screen.offsetHeight,
+    fTop: finEl.offsetTop, fH: finEl.offsetHeight,
+    // The app picture fits the width on a computer and fills more of a phone.
+    appS: Math.min(1, Math.max(innerWidth * .94 / 1180, innerHeight * .62 / 760)),
+  };
+  rail.style.paddingLeft = thEl.querySelector('h2').getBoundingClientRect().left + 'px';
+}
 
-  // hero ring: zoom/spin away
-  const hp = Math.min(1, y / innerHeight);
-  ring.style.transform = `translateY(${hp*-80}px) scale(${1 + hp*.6}) rotate(${hp*90}deg)`;
-  ring.style.opacity = 1 - hp*1.1;
+/* the story, by how far through the section you are:
+   0–.58 the round (set up, then the ace), .58 F8,
+   .6–.77 Luma's notice, .78–1 the screen becomes a clip in the library
+   and plays the fight back. */
+// Seconds in ace.mp4: the push starts at 9.8, the fifth kill lands at 14.2,
+// the ACE banner is up from 14.3, the clip ends at 18.7.
+const clipAt = p => p < .2 ? 9.8 * p / .2
+  : p < .5 ? 9.8 + 4.6 * (p - .2) / .3
+  : p < .78 ? 14.4 + 4.2 * (p - .5) / .28
+  : 9.8 + 4.6 * span(p, .8, 1);
+let lastStage = -1, lastP = 0, f8On = false;
+function story(p){
+  play(clipAt(p));
 
-  // buffer section
-  const b = $('#buffer'), br = b.getBoundingClientRect();
-  const p = Math.max(0, Math.min(1, -br.top / (b.offsetHeight - innerHeight)));
-  const fill = Math.min(1, p / .55);
-  const lit = Math.round(fill * N);
-  fr.forEach((f, i) => f.classList.toggle('on', i < lit));
-  $('#playhead').style.left = `calc(12px + (100% - 24px) * ${fill})`;
-  const stage = p < .55 ? 0 : p < .72 ? 1 : 2;
+  const stage = p < .58 ? 0 : p < .78 ? 1 : 2;
   if (stage !== lastStage){
     lastStage = stage;
     swaps.forEach((s, i) => { s.style.opacity = i === stage ? 1 : 0; s.style.translate = `0 ${i === stage ? 0 : (i < stage ? -110 : 110)}%`; });
     subEls.forEach((el, i) => el.classList.toggle('on', i === stage));
   }
-  const cs = $('#clipsel');
-  cs.style.opacity = stage >= 1 ? 1 : 0;
-  cs.style.left = `calc(12px + (100% - 24px) * ${fill - .3})`; cs.style.width = `calc((100% - 24px) * .3)`;
-  $('#f8').classList.toggle('hit', stage === 1);
-  $('#toast').classList.toggle('show', stage === 2);
+  // F8 goes down the moment the round's moment is over, and stays lit while
+  // the notice is up. The press plays only going forward.
+  const on = p > .575 && p < .78;
+  if (on !== f8On){
+    f8On = on; f8.classList.toggle('lit', on);
+    if (on && lastP <= .575){ f8.classList.remove('tap'); void f8.offsetWidth; f8.classList.add('tap'); }
+  }
+  lastP = p;
+
+  // buffer fills while you play; F8 marks the last 30 seconds
+  const fill = Math.min(1, p / .58), lit = Math.round(fill * N), cut = p > .58;
+  fr.forEach((f, i) => { f.classList.toggle('on', i < lit); f.classList.toggle('cut', cut && i >= N * .7); });
+  $('#playhead').style.transform = `translateX(${10 + (L.boxW - 20) * fill}px)`;
+  $('#clipsel').style.opacity = cut ? 1 : 0;
+  $('#timeline').style.opacity = p > .8 ? .35 : 1;
+
+  // the notice slides in, its bar runs down, it slides away
+  const nin = ss(span(p, .585, .615)), nout = ss(span(p, .75, .78));
+  notice.style.translate = `calc(${(1 - nin + nout)} * (100% + 4cqw)) 0`;
+  noticeBar.style.transform = `scaleX(${1 - span(p, .615, .75)})`;
+
+  // the screen shrinks into the first library tile, the other clips join it
+  const k = ss(span(p, .78, .86));
+  const tx = (L.boxW / 2 - 6) / L.boxW, ty = (L.boxH / 2 - 6) / L.boxH;
+  screen.style.transform = k ? `scale(${1 + (tx - 1) * k},${1 + (ty - 1) * k})` : '';
+  screen.style.borderRadius = `${14 / (1 + (tx - 1) * k)}px / ${14 / (1 + (ty - 1) * k)}px`;
+  tiles.forEach((el, i) => {
+    const a = ss(span(p, .82 + i * .025, .88 + i * .025));
+    el.style.opacity = a; el.style.transform = a < 1 ? `translateY(${(1 - a) * 24}px) scale(${.96 + a * .04})` : '';
+  });
+  $('#fresh').style.opacity = ss(span(p, .86, .9));
+  tileVids.forEach(v => run(v, p > .8 && p < 1));
+}
+
+function frame(){
+  const y = sy, vh = L.vh;
+  prog.style.transform = `scaleX(${y / L.max})`;
+
+  // hero ring: zoom/spin away
+  if (y < vh * 1.2){
+    const hp = Math.min(1, y / vh);
+    ring.style.transform = `translateY(${hp*-80}px) scale(${1 + hp*.6}) rotate(${hp*90}deg)`;
+    ring.style.opacity = 1 - hp*1.1;
+  }
+
+  // the match, while its section is on screen
+  if (y > L.bTop - vh && y < L.bTop + L.bLen + vh) story(clamp01((y - L.bTop) / L.bLen));
+  else if (lastStage !== -1 && (y < L.bTop - vh || y > L.bTop + L.bLen + vh)) tileVids.forEach(v => run(v, false));
+
+  // the Clips page rises and settles as the last section comes in
+  if (y > L.fTop - vh * 1.5){
+    const k = ss(clamp01((y + vh - L.fTop) / vh));
+    app.style.transform = `translate(-50%, calc(-50% + ${(1 - k) * 80}px)) scale(${L.appS * (.92 + .08 * k)})`;
+  }
 
   // themes rail
-  const t = $('#themes'), tr = t.getBoundingClientRect(), rail = $('#rail');
-  const tp = Math.max(0, Math.min(1, -tr.top / (t.offsetHeight - innerHeight)));
-  // Line the rail up with the heading, and slide one card per step so the
-  // current theme's card always sits right under "Make it yours."
-  rail.style.paddingLeft = t.querySelector('h2').getBoundingClientRect().left + 'px';
+  const tp = clamp01((y - L.tTop) / L.tLen);
   // Each card rests under the heading for a while, then glides to the next.
-  const step = tcards[0].offsetWidth + 24, raw = tp * (themes.length - 1);
+  const raw = tp * (themes.length - 1);
   const i = Math.min(themes.length - 1, Math.floor(raw)), f = raw - i;
-  const k = Math.max(0, Math.min(1, (f - .35) / .5)), pos = i + k * k * (3 - 2 * k);
-  rail.style.transform = `translate3d(${-pos * step}px,0,0)`;
-  if (tr.top < innerHeight*.5 && tr.bottom > innerHeight*.5) applyTheme(Math.round(pos));
+  const k = clamp01((f - .35) / .5), pos = i + k * k * (3 - 2 * k);
+  rail.style.transform = `translate3d(${-pos * L.step}px,0,0)`;
+  const mid = y + vh * .5;
+  if (mid > L.tTop && mid < L.tTop + L.tH) applyTheme(Math.round(pos));
   else resetTheme();
-
-  ticking = false;
 }
-addEventListener('scroll', () => { if (!ticking){ ticking = true; requestAnimationFrame(onScroll); } }, {passive: true});
-addEventListener('resize', onScroll);
-onScroll();
+
+/* one loop: ease sy toward scrollY with a time-based damping, stop when there */
+let raf = 0, lastT = 0, lastY = scrollY;
+function tick(now){
+  const dt = Math.min(50, now - lastT); lastT = now;
+  const target = scrollY;
+  sy = reduce ? target : target + (sy - target) * Math.exp(-dt / 85);
+  if (Math.abs(target - sy) < .25) sy = target;
+  frame();
+  raf = sy !== target ? requestAnimationFrame(tick) : 0;
+}
+function kick(){ if (!raf){ lastT = performance.now(); raf = requestAnimationFrame(tick); } }
+addEventListener('scroll', () => {
+  const y = scrollY;
+  if (Math.abs(y - lastY) > 6){ nav.classList.toggle('hide', y > lastY && y > 200); lastY = y; }
+  kick();
+}, {passive: true});
+addEventListener('resize', () => { measure(); frame(); });
+measure(); frame();
+document.fonts.ready.then(() => { measure(); frame(); });
 </script>
 </body>
 </html>
