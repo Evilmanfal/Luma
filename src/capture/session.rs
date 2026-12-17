@@ -13,8 +13,74 @@ use windows::core::HSTRING;
 use windows::Win32::Media::MediaFoundation::*;
 
 use super::mf;
-use super::mux::media_type_for;
-use super::ring::{Packet, Ring};
+use super::mux::{self, media_type_for};
+use super::ring::{Packet, Ring, StreamFormat};
+use super::mp4;
+
+/// The file being written: by us, or by Windows' writer for anything we don't
+/// know. That one does a small job on other threads for every picture and bit
+/// of sound, which piles up while a game uses the whole CPU.
+enum Out {
+    Ours(mp4::Writer),
+    Windows(IMFSinkWriter, Vec<u32>),
+}
+
+impl Out {
+    /// `first`: the first picture, a keyframe.
+    fn start(tmp: &Path, video: &StreamFormat, first: &Packet, audio: &[(StreamFormat, &'static str)]) -> Result<Out> {
+        let ours = mux::sample(tmp, video, first, audio).and_then(|s| mp4::Writer::start(tmp, video, audio, s));
+        match ours {
+            Ok(w) => return Ok(Out::Ours(w)),
+            Err(e) => crate::paths::log(format!("leaving the recording's file to Windows: {e:#}")),
+        }
+        unsafe {
+            let mut a = None;
+            MFCreateAttributes(&mut a, 2)?;
+            let a = a.unwrap();
+            a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            a.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
+            let w = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create recording file")?;
+            let mut streams = Vec::new();
+            for f in std::iter::once(video).chain(audio.iter().map(|(f, _)| f)) {
+                let t = media_type_for(f)?;
+                let s = w.AddStream(&t)?;
+                w.SetInputMediaType(s, &t, None)?;
+                streams.push(s);
+            }
+            w.BeginWriting()?;
+            Ok(Out::Windows(w, streams))
+        }
+    }
+
+    /// The next packet of a track (0: the video, then the sounds in order).
+    fn push(&mut self, track: usize, p: &Packet) -> Result<()> {
+        match self {
+            Out::Ours(w) => w.push(track, p),
+            Out::Windows(w, streams) => unsafe {
+                let s = mf::sample_from_bytes(&p.data, p.time, p.dur)?;
+                if track == 0 && p.key {
+                    s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+                }
+                Ok(w.WriteSample(streams[track], &s)?)
+            },
+        }
+    }
+
+    fn finish(self, tmp: &Path, audio: &[(StreamFormat, &'static str)]) -> Result<()> {
+        match self {
+            Out::Ours(w) => w.finish().context("finish recording file"),
+            Out::Windows(w, _) => {
+                unsafe { w.Finalize() }.context("finish recording file")?;
+                // (In the order they were added.)
+                let names: Vec<&str> = audio.iter().map(|(_, n)| *n).collect();
+                if let Err(e) = mux::name_audio_tracks(tmp, &names) {
+                    crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Writes packets from the ring's tap until the channel closes.
 /// Returns the finished file's path and its length in seconds.
@@ -65,42 +131,19 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
     }
     let tmp = path.with_extension("part.mp4");
     let mut last_time = 0i64;
-    unsafe {
-        let mut a = None;
-        MFCreateAttributes(&mut a, 2)?;
-        let a = a.unwrap();
-        a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        a.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
-        let w = MFCreateSinkWriterFromURL(&HSTRING::from(tmp.as_os_str()), None, &a).context("create recording file")?;
-        let add = |f: &super::ring::StreamFormat, name: Option<&str>| -> Result<u32> {
-            let t = media_type_for(f)?;
-            let _ = name; // (named after writing: see mux::name_audio_tracks)
-            let s = w.AddStream(&t)?;
-            w.SetInputMediaType(s, &t, None)?;
-            Ok(s)
-        };
-        let vs = add(&vf, None)?;
-        // Both mixed first: most players only play a file's first sound track.
-        let all_s = match &all {
-            Some(f) => Some(add(f, Some("All Audio"))?),
-            None => None,
-        };
-        let ss = match &sf {
-            Some(f) => Some(add(f, Some(names.0))?),
-            None => None,
-        };
-        let ms = match &mf_ {
-            Some(f) => Some(add(f, Some(names.1))?),
-            None => None,
-        };
-        w.BeginWriting()?;
+    // Both mixed first: most players only play a file's first sound track.
+    let audio: Vec<(u8, (StreamFormat, &'static str))> =
+        [(3, all, "All Audio"), (1, sf.clone(), names.0), (2, mf_.clone(), names.1)].into_iter().filter_map(|(kind, f, name)| Some((kind, (f?, name)))).collect();
+    let (kinds, audio): (Vec<u8>, Vec<_>) = audio.into_iter().unzip();
+    let mut out: Option<Out> = None;
+    {
         let mut t0: Option<i64> = None;
         // When each audio track first delivered sound, and the first video seen.
         let (mut first_sys, mut first_mic, mut first_video): (Option<i64>, Option<i64>, Option<i64>) = (None, None, None);
         // Sound that arrived before the start was chosen (it may belong just after it),
         // and packets waiting to be written.
-        let mut early: Vec<(u8, super::ring::Packet)> = Vec::new();
-        let mut pending: std::collections::VecDeque<(u8, super::ring::Packet)> = Default::default();
+        let mut early: Vec<(u8, Packet)> = Vec::new();
+        let mut pending: std::collections::VecDeque<(u8, Packet)> = Default::default();
         loop {
             let (kind, p) = match pending.pop_front() {
                 Some(x) => x,
@@ -133,7 +176,7 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
                     }
                     _ => {
                         let first = *first_video.get_or_insert(p.time);
-                        let sound_from = [ss.map(|_| first_sys), ms.map(|_| first_mic)].into_iter().flatten().collect::<Option<Vec<i64>>>().map(|v| v.into_iter().max().unwrap_or(0));
+                        let sound_from = [sf.as_ref().map(|_| first_sys), mf_.as_ref().map(|_| first_mic)].into_iter().flatten().collect::<Option<Vec<i64>>>().map(|v| v.into_iter().max().unwrap_or(0));
                         let gave_up = p.time - first > 10 * 10_000_000;
                         let ready = match sound_from {
                             Some(from) => p.time >= from,
@@ -158,33 +201,24 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             if t < 0 {
                 continue;
             }
-            let stream = match kind {
-                0 => Some(vs),
-                1 => ss,
-                2 => ms,
-                _ => all_s,
+            let Some(track) = (if kind == 0 { Some(0) } else { kinds.iter().position(|k| *k == kind).map(|i| i + 1) }) else { continue };
+            // The file is laid out with the first picture.
+            let out = match &mut out {
+                Some(o) => o,
+                None => out.insert(Out::start(&tmp, &vf, &p, &audio)?),
             };
-            let Some(stream) = stream else { continue };
-            let s = mf::sample_from_bytes(&p.data, t, p.dur)?;
-            if kind == 0 && p.key {
-                s.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
-            }
-            w.WriteSample(stream, &s)?;
+            out.push(track, &Packet { time: t, ..p.clone() })?;
             last_time = last_time.max(t + p.dur);
         }
         let stopped = std::time::Instant::now();
         if t0.is_none() {
             // Never started: no file.
-            drop(w);
             let _ = std::fs::remove_file(&tmp);
             return Err(anyhow!(CANCELLED));
         }
         let _hurry = mf::Hurry::start();
-        w.Finalize().context("finish recording file")?;
-        // Name the audio tracks (in the order they were added).
-        let added: Vec<&str> = [all_s.map(|_| "All Audio"), ss.map(|_| names.0), ms.map(|_| names.1)].into_iter().flatten().collect();
-        if let Err(e) = super::mux::name_audio_tracks(&tmp, &added) {
-            crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+        if let Some(out) = out {
+            out.finish(&tmp, &audio)?;
         }
         crate::paths::log(format!("full recording saved in {:.2} s", stopped.elapsed().as_secs_f64()));
     }

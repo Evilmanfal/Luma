@@ -1,6 +1,6 @@
-//! Writes a clip's MP4 file. Everything in it is encoded already, so this is
-//! only copying it into place and writing the index after it, in one go on
-//! one thread.
+//! Writes MP4 files, of a clip or of a full-length recording as it's made.
+//! Everything in them is encoded already, so this is only copying it into
+//! place and writing the index after it, in one go on one thread.
 //!
 //! Windows' own writer does a small job on another thread for each picture
 //! and each bit of sound. With the CPU maxed out every one waits its turn, and
@@ -63,30 +63,54 @@ fn table(kind: &[u8; 4], count: usize, numbers: impl Iterator<Item = u32>) -> Ve
     make(kind, &[&[0; 4], &(count as u32).to_be_bytes(), &body])
 }
 
-/// One track on its way into the file.
-struct Track<'a> {
-    packets: &'a [Packet],
+/// One track of the file.
+struct Track {
     /// How its packets go in the file (None: as they are).
     codec: Option<Codec>,
     scale: i64,
-    name: Option<&'a str>,
+    name: Option<&'static str>,
+    /// Packets that came since the last piece was written.
+    waiting: Vec<Packet>,
+    /// When it starts and, so far, ends, in its own units. The last packet's
+    /// start is kept: how long it lasts is only known from the next one.
+    first: i64,
+    last: i64,
+    end: i64,
+    /// How many packets last how long, equal ones counted together.
+    lasts: Vec<(u32, u32)>,
     /// Each packet's size in the file.
     sizes: Vec<u32>,
+    /// The packets a player can start at, if that isn't all of them.
+    keys: Vec<u32>,
     /// Each piece: where it is, and how many packets.
     pieces: Vec<(u64, u32)>,
-    next: usize,
 }
 
-impl Track<'_> {
-    /// A packet's time in the track's units.
-    fn at(&self, time: i64) -> i64 {
-        (time.max(0) * self.scale + SEC / 2) / SEC
+impl Track {
+    /// Notes a packet that was just written.
+    fn note(&mut self, p: &Packet, size: u32) {
+        let scale = self.scale;
+        let at = |time: i64| (time.max(0) * scale + SEC / 2) / SEC;
+        // (Never before the one before it: the index has no way to say so.)
+        let start = at(p.time).max(self.last);
+        if self.sizes.is_empty() {
+            self.first = start;
+        } else {
+            self.lasted((start - self.last) as u32);
+        }
+        self.last = start;
+        self.end = at(p.time.max(0) + p.dur.max(1)).max(start + 1);
+        self.sizes.push(size);
+        if p.key {
+            self.keys.push(self.sizes.len() as u32);
+        }
     }
 
-    /// When each packet starts, and the last one ends.
-    fn times(&self) -> Vec<i64> {
-        let end = self.packets.last().map(|p| p.time.max(0) + p.dur.max(1));
-        self.packets.iter().map(|p| p.time).chain(end).map(|t| self.at(t)).collect()
+    fn lasted(&mut self, d: u32) {
+        match self.lasts.last_mut() {
+            Some((n, same)) if *same == d => *n += 1,
+            _ => self.lasts.push((1, d)),
+        }
     }
 }
 
@@ -174,28 +198,19 @@ fn with_duration(b: &[u8], track: bool, duration: i64) -> Result<Vec<u8>> {
 }
 
 /// A track's entry in the index. `like`: the same track's in the sample file.
-fn trak(t: &Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
-    let times = t.times();
-    let (first, end) = (times[0], *times.last().unwrap());
-    let length = end - first;
+fn trak(t: &mut Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
+    t.lasted((t.end - t.last) as u32);
     let to_movie = |v: i64| v * movie_scale / t.scale;
     let mdia = find(like, b"mdia")?;
     let minf = find(mdia, b"minf")?;
     let stbl = find(minf, b"stbl")?;
 
-    // How long each packet lasts, equal ones counted together.
-    let mut lasts: Vec<(u32, u32)> = Vec::new();
-    for w in times.windows(2) {
-        let d = u32::try_from(w[1] - w[0]).context("pictures out of order")?;
-        match lasts.last_mut() {
-            Some((n, same)) if *same == d => *n += 1,
-            _ => lasts.push((1, d)),
-        }
-    }
-    let stts = table(b"stts", lasts.len(), lasts.iter().flat_map(|(n, d)| [*n, *d]));
-    // Where a player can start.
-    let keys: Vec<u32> = t.packets.iter().zip(1..).filter(|(p, _)| p.key).map(|(_, i)| i).collect();
-    let stss = if keys.len() == t.packets.len() { Vec::new() } else { table(b"stss", keys.len(), keys.into_iter()) };
+    let stts = table(b"stts", t.lasts.len(), t.lasts.iter().flat_map(|(n, d)| [*n, *d]));
+    // Starts a little after the file does: every packet plays that much later.
+    // (As Windows' writer says it. Its reader, which Luma uses, doesn't go by
+    // an edit list, the other way to.)
+    let ctts = if t.first > 0 { table(b"ctts", 1, [t.sizes.len() as u32, u32::try_from(t.first)?].into_iter()) } else { Vec::new() };
+    let stss = if t.keys.len() == t.sizes.len() { Vec::new() } else { table(b"stss", t.keys.len(), t.keys.iter().copied()) };
     let mut runs: Vec<[u32; 3]> = Vec::new();
     for ((_, n), i) in t.pieces.iter().zip(1..) {
         if runs.last().is_none_or(|r| r[1] != *n) {
@@ -211,102 +226,146 @@ fn trak(t: &Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
     } else {
         table(b"stco", t.pieces.len(), t.pieces.iter().map(|(at, _)| *at as u32))
     };
-    let stbl = make(b"stbl", &[&make(b"stsd", &[find(stbl, b"stsd")?]), &stts, &stss, &stsc, &stsz, &places]);
+    let stbl = make(b"stbl", &[&make(b"stsd", &[find(stbl, b"stsd")?]), &stts, &ctts, &stss, &stsc, &stsz, &places]);
 
     let mut inside: Vec<u8> = Vec::new();
     for (kind, b) in boxes(minf)?.into_iter().filter(|(k, _)| k != b"stbl") {
         inside.extend(make(&kind, &[b]));
     }
     // Version 1 (wide times), "und"etermined language.
-    let mdhd = make(b"mdhd", &[&[1, 0, 0, 0], &[0; 16], &(t.scale as u32).to_be_bytes(), &(length as u64).to_be_bytes(), &[0x55, 0xc4, 0, 0]]);
+    let mdhd = make(b"mdhd", &[&[1, 0, 0, 0], &[0; 16], &(t.scale as u32).to_be_bytes(), &(t.end as u64).to_be_bytes(), &[0x55, 0xc4, 0, 0]]);
     let mdia = make(b"mdia", &[&mdhd, &make(b"hdlr", &[find(mdia, b"hdlr")?]), &make(b"minf", &[&inside, &stbl])]);
 
-    // Starts a little after the clip does: that long nothing, then the track.
-    let delay = to_movie(first);
-    let mut edits = Vec::new();
-    if delay > 0 {
-        edits.extend((delay as u64).to_be_bytes());
-        edits.extend((-1i64).to_be_bytes());
-        edits.extend([0, 1, 0, 0]);
-    }
-    edits.extend((to_movie(length) as u64).to_be_bytes());
-    edits.extend(0i64.to_be_bytes());
-    edits.extend([0, 1, 0, 0]);
-    let elst = make(b"elst", &[&[1, 0, 0, 0], &(edits.len() as u32 / 20).to_be_bytes(), &edits]);
-    let tkhd = with_duration(find(like, b"tkhd")?, true, delay + to_movie(length))?;
+    let tkhd = with_duration(find(like, b"tkhd")?, true, to_movie(t.end))?;
     // (Players, Luma and Medal's included, go by the name.)
     let udta = t.name.map(|n| make(b"udta", &[&make(b"name", &[n.as_bytes()])])).unwrap_or_default();
-    Ok(make(b"trak", &[&make(b"tkhd", &[&tkhd]), &make(b"edts", &[&elst]), &mdia, &udta]))
+    Ok(make(b"trak", &[&make(b"tkhd", &[&tkhd]), &mdia, &udta]))
 }
 
-/// Writes `clip` to `path`. `sample`: an MP4 of the same formats, tracks in
-/// the same order, to copy their descriptions from.
-pub fn write(path: &Path, clip: &ClipData, sample: &[u8]) -> Result<()> {
-    let StreamFormat::Video { codec, .. } = clip.video.0 else { bail!("no video") };
-    let track = |packets, codec, scale, name| Track { packets, codec, scale, name, sizes: Vec::new(), pieces: Vec::new(), next: 0 };
-    let mut tracks = vec![track(&clip.video.1[..], Some(codec), VIDEO_SCALE, None)];
-    for (format, packets, name) in &clip.audio {
-        let StreamFormat::Aac { rate, .. } = format else { bail!("sound that isn't AAC") };
-        tracks.push(track(&packets[..], None, *rate as i64, Some(*name)));
-    }
-    for t in &tracks {
-        if t.packets.is_empty() || t.packets.windows(2).any(|w| w[1].time < w[0].time) {
-            bail!("a track with nothing in it, or out of order");
+/// A file being written: `push` packets as they come, then `finish`.
+pub struct Writer {
+    out: BufWriter<std::fs::File>,
+    tracks: Vec<Track>,
+    sample: Vec<u8>,
+    /// Where the data box is, and the next packet goes.
+    data_at: u64,
+    at: u64,
+}
+
+impl Writer {
+    /// Starts a file with these tracks, the video first. `sample`: an MP4 of
+    /// the same formats in the same order, to copy their descriptions from.
+    pub fn start(path: &Path, video: &StreamFormat, audio: &[(StreamFormat, &'static str)], sample: Vec<u8>) -> Result<Writer> {
+        let track = |codec, scale, name| Track {
+            codec,
+            scale,
+            name,
+            waiting: Vec::new(),
+            first: 0,
+            last: 0,
+            end: 0,
+            lasts: Vec::new(),
+            sizes: Vec::new(),
+            keys: Vec::new(),
+            pieces: Vec::new(),
+        };
+        let StreamFormat::Video { codec, .. } = video else { bail!("no video") };
+        let mut tracks = vec![track(Some(*codec), VIDEO_SCALE, None)];
+        for (format, name) in audio {
+            let StreamFormat::Aac { rate, .. } = format else { bail!("sound that isn't AAC") };
+            tracks.push(track(None, *rate as i64, Some(*name)));
         }
+        // Everything the index will need is there (looked at now: later, what's
+        // been recorded would be lost).
+        let (_, likes, _) = described(&sample)?;
+        if likes.len() != tracks.len() {
+            bail!("{} tracks in the sample, not {}", likes.len(), tracks.len());
+        }
+        for (t, like) in tracks.iter().zip(&likes) {
+            let is = if t.codec.is_some() { b"vide" } else { b"soun" };
+            let mdia = find(like, b"mdia")?;
+            if find(mdia, b"hdlr")?.get(8..12) != Some(&is[..]) {
+                bail!("the sample's tracks are in another order");
+            }
+            find(find(find(mdia, b"minf")?, b"stbl")?, b"stsd")?;
+            with_duration(find(like, b"tkhd")?, true, 0)?;
+        }
+
+        let mut out = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+        let ftyp = make(b"ftyp", &[find(&sample, b"ftyp")?]);
+        out.write_all(&ftyp)?;
+        // Its size is filled in at the end (wide: it can be over 4 GB).
+        out.write_all(&[0, 0, 0, 1])?;
+        out.write_all(b"mdat")?;
+        out.write_all(&[0; 8])?;
+        let data_at = ftyp.len() as u64;
+        Ok(Writer { out, tracks, sample, data_at, at: data_at + 16 })
     }
+
+    /// The next packet of a track (in the order they were given).
+    pub fn push(&mut self, track: usize, p: &Packet) -> Result<()> {
+        let t = &mut self.tracks[track];
+        t.waiting.push(p.clone());
+        // Half a second of each track at a time, so it plays while it loads.
+        if p.time - t.waiting[0].time >= PIECE { self.piece() } else { Ok(()) }
+    }
+
+    /// Writes what's waiting, one track after the other.
+    fn piece(&mut self) -> Result<()> {
+        for t in self.tracks.iter_mut().filter(|t| !t.waiting.is_empty()) {
+            t.pieces.push((self.at, t.waiting.len() as u32));
+            for p in std::mem::take(&mut t.waiting) {
+                let size = put(&mut self.out, &p.data, t.codec)?;
+                t.note(&p, size);
+                self.at += size as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the rest and the index. A track nothing came for is left out.
+    pub fn finish(mut self) -> Result<()> {
+        self.piece()?;
+        let (mvhd, likes, movie_scale) = described(&self.sample)?;
+        let mut traks = Vec::new();
+        let mut duration = 0;
+        for (t, like) in self.tracks.iter_mut().zip(likes).filter(|(t, _)| !t.sizes.is_empty()) {
+            duration = duration.max(t.end * movie_scale / t.scale);
+            traks.extend(trak(t, like, movie_scale)?);
+        }
+        self.out.write_all(&make(b"moov", &[&make(b"mvhd", &[&with_duration(mvhd, false, duration)?]), &traks]))?;
+        let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(self.data_at + 8))?;
+        file.write_all(&(self.at - self.data_at).to_be_bytes())?;
+        Ok(())
+    }
+}
+
+/// A sample file's movie header, its tracks, and the units a second the
+/// header's times are in.
+fn described(sample: &[u8]) -> Result<(&[u8], Vec<&[u8]>, i64)> {
     let moov = find(sample, b"moov")?;
-    let likes: Vec<&[u8]> = boxes(moov)?.into_iter().filter(|(k, _)| k == b"trak").map(|(_, b)| b).collect();
-    if likes.len() != tracks.len() {
-        bail!("{} tracks in the sample, not {}", likes.len(), tracks.len());
-    }
-    for (t, like) in tracks.iter().zip(&likes) {
-        let is = if t.codec.is_some() { b"vide" } else { b"soun" };
-        if find(find(like, b"mdia")?, b"hdlr")?.get(8..12) != Some(&is[..]) {
-            bail!("the sample's tracks are in another order");
-        }
-    }
     let mvhd = find(moov, b"mvhd")?;
-    let scale_at = if mvhd.first() == Some(&1) { 20 } else { 12 };
-    let movie_scale = mvhd.get(scale_at..scale_at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as i64).filter(|s| *s > 0).context("no timescale")?;
+    let at = if mvhd.first() == Some(&1) { 20 } else { 12 };
+    let scale = mvhd.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as i64).filter(|s| *s > 0).context("no timescale")?;
+    Ok((mvhd, boxes(moov)?.into_iter().filter(|(k, _)| k == b"trak").map(|(_, b)| b).collect(), scale))
+}
 
-    let mut out = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
-    let ftyp = make(b"ftyp", &[find(sample, b"ftyp")?]);
-    out.write_all(&ftyp)?;
-    // Its size is filled in at the end (wide: clips can be over 4 GB).
-    out.write_all(&[0, 0, 0, 1])?;
-    out.write_all(b"mdat")?;
-    out.write_all(&[0; 8])?;
-    let data_at = ftyp.len() as u64;
-    let mut at = data_at + 16;
-    // Half a second of each track at a time, so it plays while it loads.
-    let mut until = PIECE;
-    while tracks.iter().any(|t| t.next < t.packets.len()) {
-        for t in &mut tracks {
-            let (from, start) = (t.next, at);
-            while let Some(p) = t.packets.get(t.next).filter(|p| p.time < until) {
-                let size = put(&mut out, &p.data, t.codec)?;
-                t.sizes.push(size);
-                at += size as u64;
-                t.next += 1;
-            }
-            if t.next > from {
-                t.pieces.push((start, (t.next - from) as u32));
-            }
-        }
-        until += PIECE;
+/// Writes `clip` to `path` (`sample`: see `Writer::start`).
+pub fn write(path: &Path, clip: &ClipData, sample: Vec<u8>) -> Result<()> {
+    let tracks: Vec<&[Packet]> = std::iter::once(&clip.video.1[..]).chain(clip.audio.iter().map(|(_, p, _)| &p[..])).collect();
+    if tracks.iter().any(|t| t.is_empty() || t.windows(2).any(|w| w[1].time < w[0].time)) {
+        bail!("a track with nothing in it, or out of order");
     }
-
-    let mut traks = Vec::new();
-    let mut duration = 0;
-    for (t, like) in tracks.iter().zip(likes) {
-        duration = duration.max(*t.times().last().unwrap() * movie_scale / t.scale);
-        traks.extend(trak(t, like, movie_scale)?);
+    let audio: Vec<(StreamFormat, &'static str)> = clip.audio.iter().map(|(f, _, n)| (f.clone(), *n)).collect();
+    let mut w = Writer::start(path, &clip.video.0, &audio, sample)?;
+    // In the order of time, as they'd come while recording.
+    let mut next = vec![0; tracks.len()];
+    while let Some((k, p)) = tracks.iter().zip(&next).enumerate().filter_map(|(k, (t, n))| Some((k, t.get(*n)?))).min_by_key(|(_, p)| p.time) {
+        w.push(k, p)?;
+        next[k] += 1;
     }
-    out.write_all(&make(b"moov", &[&make(b"mvhd", &[&with_duration(mvhd, false, duration)?]), &traks]))?;
-    let mut file = out.into_inner().map_err(|e| e.into_error())?;
-    file.seek(SeekFrom::Start(data_at + 8))?;
-    file.write_all(&(at - data_at).to_be_bytes())?;
-    Ok(())
+    w.finish()
 }
 
 #[cfg(test)]
@@ -326,6 +385,20 @@ mod tests {
         out.clear();
         assert_eq!(put(&mut out, &data, Some(Codec::Av1)).unwrap() as usize, data.len());
         assert_eq!(out, data);
+    }
+
+    /// Pictures that take turns with sound, one late: each lasts until the next.
+    #[test]
+    fn counts_time() {
+        let mut t = Track { codec: None, scale: 1000, name: None, waiting: Vec::new(), first: 0, last: 0, end: 0, lasts: Vec::new(), sizes: Vec::new(), keys: Vec::new(), pieces: Vec::new() };
+        for (i, ms) in [20, 40, 60, 100, 90].into_iter().enumerate() {
+            t.note(&Packet { data: super::super::ring::Data::copy_from(&[0]), time: ms * SEC / 1000, dur: SEC / 50, key: i == 0 }, 1);
+        }
+        t.lasted((t.end - t.last) as u32);
+        // (The one before its time counts as at the same time.)
+        assert_eq!((t.first, t.end), (20, 110));
+        assert_eq!(t.lasts, [(2, 20), (1, 40), (1, 0), (1, 10)]);
+        assert_eq!(t.keys, [1]);
     }
 
     #[test]

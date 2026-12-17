@@ -110,12 +110,14 @@ fn record_test(args: &[String]) {
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
     rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, has_mic: false, keep_secs: secs as u32 * 2 + 5 });
     let mut saving = None;
+    let mut stopped = None;
     // `--session`: a full-length recording started right away (as the hotkey
     // does when nothing was recording yet), stopped after `secs`.
     if args.iter().any(|a| a == "--session") {
         let req = capture::ClipRequest { game: "Test".into(), trigger: "session".into(), ..Default::default() };
         println!("session started: {}", rec.toggle_session(dir.clone(), req.clone()));
         std::thread::sleep(std::time::Duration::from_secs(secs));
+        stopped = Some(std::time::Instant::now());
         rec.toggle_session(dir, req);
     } else {
         std::thread::sleep(std::time::Duration::from_secs(secs));
@@ -157,6 +159,9 @@ fn record_test(args: &[String]) {
         if matches!(ev, capture::RecorderEvent::ClipSaved { .. } | capture::RecorderEvent::Error(_)) {
             break;
         }
+    }
+    if let Some(t) = stopped {
+        eprintln!("recording saved {:.2} s after it was stopped", t.elapsed().as_secs_f64());
     }
     if let Some((asked, from)) = saving {
         println!("saved after {:.1} s", asked.elapsed().as_secs_f64());

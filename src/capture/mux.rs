@@ -7,7 +7,7 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 
 use super::mf::{self, pack};
-use super::ring::{ClipData, Packet, StreamFormat};
+use super::ring::{ClipData, Data, Packet, StreamFormat, SEC};
 
 pub fn media_type_for(fmt: &StreamFormat) -> Result<IMFMediaType> {
     let t = mf::media_type()?;
@@ -63,20 +63,30 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
     Ok(())
 }
 
-/// Writes the file ourselves (see `mp4`), with Windows' writer's descriptions
-/// of the tracks from a file of the clip's first moment.
+/// Writes the file ourselves (see `mp4`).
 fn write_directly(tmp: &Path, clip: &ClipData) -> Result<()> {
-    let start = |p: &[Packet], n: usize| p[..p.len().min(n)].to_vec();
+    let first = clip.video.1.first().context("no pictures")?;
+    let audio: Vec<_> = clip.audio.iter().map(|(f, _, n)| (f.clone(), *n)).collect();
+    super::mp4::write(tmp, clip, sample(tmp, &clip.video.0, first, &audio)?)
+}
+
+/// Windows' writer's descriptions of these tracks: the file it makes of the
+/// first picture (a keyframe) and a bit of sound each. Beside `path`, for a
+/// moment.
+pub fn sample(path: &Path, video: &StreamFormat, first: &Packet, audio: &[(StreamFormat, &'static str)]) -> Result<Vec<u8>> {
+    let twice = |p: &Packet| (0..2).map(|i| Packet { time: i * p.dur.max(1), ..p.clone() }).collect::<Vec<_>>();
+    // (What's in it doesn't matter: sound is described by its format.)
+    let sound = Packet { data: Data::copy_from(&[0x21, 0x10, 4, 0x60, 0x8c, 0x1c]), time: 0, dur: SEC * 1024 / 48_000, key: true };
     let moment = ClipData {
         before: Vec::new(),
-        video: (clip.video.0.clone(), start(&clip.video.1, 2)),
-        audio: clip.audio.iter().map(|(f, p, n)| (f.clone(), start(p, 2), *n)).collect(),
+        video: (video.clone(), twice(first)),
+        audio: audio.iter().map(|(f, n)| (f.clone(), twice(&sound), *n)).collect(),
         duration: 0,
     };
-    let file = tmp.with_extension("sample.mp4");
+    let file = path.with_extension("sample.mp4");
     let sample = write_by_windows(&file, &moment).and_then(|_| Ok(std::fs::read(&file)?));
     let _ = std::fs::remove_file(&file);
-    super::mp4::write(tmp, clip, &sample?)
+    sample
 }
 
 /// Writes `clip` to `tmp` with Media Foundation's sink writer, in pass-through.
@@ -279,4 +289,36 @@ pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
     f.seek(SeekFrom::Start(moov_at))?;
     f.write_all(&out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long recording, over 4 GB: LUMA_TEST_CLIP over and over, as
+    /// LUMA_TEST_OUT (`cargo test big_file -- --ignored`).
+    #[test]
+    #[ignore]
+    fn big_file() {
+        mf::init_thread();
+        let path = |v: &str| std::path::PathBuf::from(std::env::var(v).unwrap());
+        let (clip, out) = (read_mp4(&path("LUMA_TEST_CLIP")).unwrap(), path("LUMA_TEST_OUT"));
+        let audio: Vec<_> = clip.audio.iter().map(|(f, _, n)| (f.clone(), *n)).collect();
+        let sample = sample(&out, &clip.video.0, &clip.video.1[0], &audio).unwrap();
+        let mut w = super::super::mp4::Writer::start(&out, &clip.video.0, &audio, sample).unwrap();
+        let mut bytes = 0;
+        let mut at = 0;
+        while bytes < 5_500_000_000u64 {
+            for (k, p) in std::iter::once(&clip.video.1).chain(clip.audio.iter().map(|a| &a.1)).enumerate() {
+                for p in p.iter().take_while(|p| p.time < clip.duration) {
+                    bytes += p.data.len() as u64;
+                    w.push(k, &Packet { time: p.time + at, ..p.clone() }).unwrap();
+                }
+            }
+            at += clip.duration;
+        }
+        let t = std::time::Instant::now();
+        w.finish().unwrap();
+        println!("{:.1} GB, {:.0} min, finished in {:.2} s", bytes as f64 / 1e9, at as f64 / SEC as f64 / 60., t.elapsed().as_secs_f64());
+    }
 }
