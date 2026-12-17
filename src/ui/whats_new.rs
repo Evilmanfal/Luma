@@ -95,6 +95,15 @@ fn notes_for(version: &str) -> Option<&'static str> {
     NOTES.iter().find(|(v, _)| *v == version).map(|(_, text)| *text)
 }
 
+/// Whether the build `now` shows `version`'s notes. Notes for the next release
+/// are often written before it's out, and a build can have them already.
+fn is_out(version: &str, now: &str) -> bool {
+    match (crate::updater::parse_version(version), crate::updater::parse_version(now)) {
+        (Some(v), Some(now)) => v <= now,
+        _ => true,
+    }
+}
+
 /// "1.0.0" as "1.0"; other versions as they are.
 fn shown(version: &str) -> String {
     match version.strip_suffix(".0") {
@@ -308,11 +317,11 @@ fn bullet(line: String, size: f32) -> gpui::Div {
 /// The heading of the list of updates in Settings → App.
 pub const HISTORY: &str = "What's new";
 
-/// Settings → App → What's new: every release with notes, newest first, one
+/// Settings → App → What's new: every release with notes up to this version, newest first, one
 /// open at a time (this version's, to start with).
 pub fn history(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let mut list = div().flex().flex_col().gap(px(10.)).max_w(px(720.));
-    for (version, text) in NOTES {
+    for (version, text) in NOTES.iter().filter(|(v, _)| is_out(v, VERSION)) {
         let open = this.whats_new_history == Some(*version);
         let notes = parse(text);
         let head = div()
@@ -365,6 +374,14 @@ mod tests {
         // Newest first.
         let versions: Vec<_> = NOTES.iter().map(|(v, _)| crate::updater::parse_version(v).unwrap()).collect();
         assert!(versions.windows(2).all(|w| w[0] > w[1]));
+    }
+
+    #[test]
+    fn hides_notes_for_later_versions() {
+        assert!(is_out("1.0.0", "1.0.0"));
+        assert!(is_out("0.2.22", "1.0.0"));
+        assert!(!is_out("1.0.1", "1.0.0"));
+        assert!(!is_out("1.0.10", "1.0.9"));
     }
 
     #[test]
