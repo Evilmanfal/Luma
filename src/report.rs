@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::library::Clip;
 
 /// The relay's address. Empty: not set up, and reports are saved to a file.
-const RELAY: &str = "";
+const RELAY: &str = "https://luma-reports.luma-clips.workers.dev/report";
 
 /// The relay to send to, if there is one (a test build can be given one).
 pub fn relay() -> Option<String> {

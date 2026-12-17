@@ -1,6 +1,6 @@
 # Report relay
 
-Takes the bug reports and logs people send from Luma (Settings → Bug Reports & Logs) and files each as an issue in a private GitHub repository. Until it's set up, Luma saves them to a file instead.
+Takes the bug reports and logs people send from Luma (Settings → Bug Reports & Logs) and files each as an issue in a private GitHub repository. It's online at `luma-reports.luma-clips.workers.dev`. Without an address in `RELAY`, Luma saves reports to a file instead.
 
 ## Set up, once
 
@@ -11,9 +11,9 @@ Takes the bug reports and logs people send from Luma (Settings → Bug Reports &
    - Note when it expires: sending stops working then, until there's a new one.
 3. **The relay.** Make a free account on [Cloudflare](https://dash.cloudflare.com/sign-up), install [Node.js](https://nodejs.org), and in this folder run:
    ```
-   npx wrangler login
-   npx wrangler deploy
-   npx wrangler secret put GITHUB_TOKEN
+   npx wrangler@4 login
+   npx wrangler@4 deploy
+   npx wrangler@4 secret put GITHUB_TOKEN
    ```
    The last one asks for the key from step 2. Paste it there and nowhere else.
 4. **Luma.** `wrangler deploy` prints an address ending in `workers.dev`. Put it, with `/report` at the end, in `RELAY` in `src/report.rs`. The Send buttons show from the next build on.
