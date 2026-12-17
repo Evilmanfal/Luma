@@ -10,11 +10,13 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ui::mark::Colors;
 use crate::win::wide;
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -128,6 +130,8 @@ fn do_install(dir: &Path, target: &Path) -> Result<(), String> {
     if !powershell(&script) {
         crate::paths::log("installer: couldn't make the shortcuts");
     }
+    // They have luma.exe's icon now: Luma gives them the theme's when it starts.
+    let _ = std::fs::remove_file(icons_dir().join("shown"));
     register(dir, target);
     Ok(())
 }
@@ -196,59 +200,111 @@ pub fn refresh_version() {
 /// Which picture luma.exe's icon is. Add one when assets/luma.ico changes.
 const ICON_ART: u32 = 2;
 
-/// After an update that changed Luma's icon. Windows keeps showing the old one
-/// on the shortcuts and a pinned taskbar button: it caches icons by file, and
-/// luma.exe kept its path. So the shortcuts are saved again and Windows is
-/// told its icons changed. Once per icon, in the background.
-pub fn refresh_icon() {
-    let Some(target) = installed_me() else { return };
-    let key = wide(UNINSTALL_KEY);
-    let mut h = std::ptr::null_mut();
-    let (mut art, mut size) = (0u32, 4u32);
-    let name = wide("IconArt");
-    unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut h) != 0 {
-            return;
-        }
-        RegQueryValueExW(h, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut art as *mut u32 as *mut u8, &mut size);
-    }
-    if art == ICON_ART {
-        unsafe { RegCloseKey(h) };
+/// Where the shortcuts' icon in the theme's colours is, and (`shown`) a note
+/// of which icon they have.
+fn icons_dir() -> PathBuf {
+    crate::paths::data_dir().join("icons")
+}
+
+/// The icon the shortcuts should have, once the theme stops changing.
+static ICON_WANTED: parking_lot::Mutex<Option<Colors>> = parking_lot::Mutex::new(None);
+static ICON_WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Puts Luma's icon in the theme's colours on its shortcuts: the Start menu's,
+/// the desktop's and one pinned to the taskbar. Windows shows the Start menu
+/// shortcut's icon on an installed app's taskbar button, not the window's.
+/// Also after an update that changed the icon, as Windows keeps the old one.
+/// In the background, and only when they don't have it already.
+pub fn theme_shortcuts(colors: Colors) {
+    if installed_me().is_none() {
         return;
     }
-    let h = h as isize;
-    std::thread::spawn(move || {
-        // Luma's shortcuts in the Start menu, on the desktop and pinned to the
-        // taskbar: each is saved again, pointing at luma.exe's icon.
-        let t = ps_str(&target);
-        let script = format!(
-            "$w = New-Object -ComObject WScript.Shell; \
-             $pinned = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; \
-             foreach ($f in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'), $pinned)) {{ \
-               if (-not $f -or -not (Test-Path -LiteralPath $f)) {{ continue }}; \
-               foreach ($l in Get-ChildItem -LiteralPath $f -Filter *.lnk) {{ \
-                 $s = $w.CreateShortcut($l.FullName); \
-                 if ($s.TargetPath -ieq {t}) {{ $s.IconLocation = {t} + ',0'; $s.Save(); $l.FullName }} }} }}"
-        );
-        let saved = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-            .creation_flags(NO_WINDOW)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW};
-        let files = std::iter::once(target.display().to_string()).chain(saved.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
-        for f in files {
-            let w = wide(&f);
-            unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, w.as_ptr() as *const _, std::ptr::null()) };
+    *ICON_WANTED.lock() = Some(colors);
+    if ICON_WORKING.swap(true, Ordering::SeqCst) {
+        return; // the thread below picks it up
+    }
+    std::thread::spawn(|| loop {
+        let Some(want) = *ICON_WANTED.lock() else { break };
+        // A colour being dragged in the theme editor changes many times a second.
+        std::thread::sleep(Duration::from_millis(700));
+        let mut wanted = ICON_WANTED.lock();
+        if *wanted != Some(want) {
+            continue;
         }
-        // Every icon Windows has cached is looked at again.
-        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
-        let _ = Command::new("ie4uinit.exe").arg("-show").creation_flags(NO_WINDOW).status();
-        let h = h as HKEY;
-        set_dword(h, "IconArt", ICON_ART);
-        unsafe { RegCloseKey(h) };
+        *wanted = None;
+        drop(wanted);
+        if let Err(e) = give_shortcuts(&want) {
+            crate::paths::log(format!("couldn't change the shortcuts' icon: {e}"));
+        }
+        // Under the lock, so a theme picked right now isn't missed.
+        let wanted = ICON_WANTED.lock();
+        if wanted.is_none() {
+            ICON_WORKING.store(false, Ordering::SeqCst);
+            break;
+        }
     });
+}
+
+/// The icon file's name for `c`: another name for each look, as Windows
+/// caches icons by file.
+fn icon_name(c: &Colors) -> String {
+    let h = format!("{ICON_ART} {c:?}").bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("luma-{h:016x}.ico")
+}
+
+fn give_shortcuts(c: &Colors) -> Result<(), String> {
+    let Some(target) = installed_me() else { return Ok(()) };
+    let dir = icons_dir();
+    // Luma's own colours are in luma.exe.
+    let own = *c == Colors::new(crate::ui::theme::BG, crate::ui::theme::ACCENT);
+    let name = icon_name(c);
+    let icon = if own { target.clone() } else { dir.join(&name) };
+    let note = format!("{ICON_ART} {}", icon.display());
+    let noted = dir.join("shown");
+    if std::fs::read_to_string(&noted).is_ok_and(|n| n == note) && icon.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if !own {
+        let ico = crate::ui::mark::ico(c).ok_or("it couldn't be drawn")?;
+        std::fs::write(&icon, ico).map_err(|e| e.to_string())?;
+    }
+    let (t, i) = (ps_str(&target), ps_str(&icon));
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $w = New-Object -ComObject WScript.Shell; \
+         $pinned = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; \
+         foreach ($f in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'), $pinned)) {{ \
+           if (-not $f -or -not (Test-Path -LiteralPath $f)) {{ continue }}; \
+           foreach ($l in Get-ChildItem -LiteralPath $f -Filter *.lnk) {{ \
+             $s = $w.CreateShortcut($l.FullName); \
+             if ($s.TargetPath -ieq {t}) {{ $s.IconLocation = {i} + ',0'; $s.Save(); $l.FullName }} }} }}"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let saved = String::from_utf8_lossy(&out.stdout).into_owned();
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW};
+    let files = std::iter::once(target.display().to_string()).chain(saved.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+    for f in files {
+        let w = wide(&f);
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, w.as_ptr() as *const _, std::ptr::null()) };
+    }
+    // Every icon Windows has cached is looked at again.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
+    let _ = Command::new("ie4uinit.exe").arg("-show").creation_flags(NO_WINDOW).status();
+    std::fs::write(&noted, note).map_err(|e| e.to_string())?;
+    // The icons of themes before this one.
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if f.path().extension().is_some_and(|x| x == "ico") && f.file_name().to_string_lossy() != name {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    Ok(())
 }
 
 pub fn uninstall() {

@@ -18,8 +18,10 @@ use serde_json::{json, Value};
 /// Empty: Rich Presence is off.
 pub const APP_ID: &str = "1578554634153230386";
 
-/// Luma's icon, as Discord shows it.
-const ICON: &str = "https://raw.githubusercontent.com/Evilmanfal/Luma/main/assets/luma.png";
+/// Luma's icon, as Discord shows it. Discord keeps its copy of a picture by
+/// address, so the version is in it: each release's is fetched again (GitHub
+/// ignores it), and a new logo shows.
+const ICON: &str = concat!("https://raw.githubusercontent.com/Evilmanfal/Luma/main/assets/luma.png?v=", env!("CARGO_PKG_VERSION"));
 const DOWNLOAD: &str = "https://github.com/Evilmanfal/Luma/releases";
 
 /// What the status says.

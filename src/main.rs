@@ -580,7 +580,11 @@ fn main() {
         return;
     }
     installer::refresh_version();
-    installer::refresh_icon();
+    // (Not left to the window: starting minimized, there may be none for hours.)
+    let app = settings::load().app;
+    ui::theme::set_custom(&app.custom_theme);
+    ui::theme::set_theme(&app.theme, false);
+    installer::theme_shortcuts(ui::mark::Colors::picked());
     discord::start();
     let hidden = args.iter().any(|a| a == "--minimized");
     Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {

@@ -169,6 +169,25 @@ pub fn png(side: u32, c: &Colors) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The app icon as an .ico file, 16 to 256 px.
+pub fn ico(c: &Colors) -> Option<Vec<u8>> {
+    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
+    let images: Vec<Vec<u8>> = sizes.iter().map(|s| png(*s, c)).collect::<Option<_>>()?;
+    let mut ico = Vec::new();
+    ico.extend([0u16, 1, sizes.len() as u16].iter().flat_map(|v| v.to_le_bytes()));
+    let mut at = 6 + 16 * sizes.len() as u32;
+    for (s, img) in sizes.iter().zip(&images) {
+        ico.extend([(*s % 256) as u8, (*s % 256) as u8, 0, 0]);
+        ico.extend(1u16.to_le_bytes());
+        ico.extend(32u16.to_le_bytes());
+        ico.extend((img.len() as u32).to_le_bytes());
+        ico.extend(at.to_le_bytes());
+        at += img.len() as u32;
+    }
+    images.iter().for_each(|img| ico.extend(img));
+    Some(ico)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,22 +239,8 @@ mod tests {
     #[ignore]
     fn write_icons() {
         let c = Colors::new(theme::BG, theme::ACCENT);
-        let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
-        let images: Vec<Vec<u8>> = sizes.iter().map(|s| png(*s, &c).unwrap()).collect();
-        let mut ico = Vec::new();
-        ico.extend([0u16, 1, sizes.len() as u16].iter().flat_map(|v| v.to_le_bytes()));
-        let mut at = 6 + 16 * sizes.len() as u32;
-        for (s, img) in sizes.iter().zip(&images) {
-            ico.extend([(*s % 256) as u8, (*s % 256) as u8, 0, 0]);
-            ico.extend(1u16.to_le_bytes());
-            ico.extend(32u16.to_le_bytes());
-            ico.extend((img.len() as u32).to_le_bytes());
-            ico.extend(at.to_le_bytes());
-            at += img.len() as u32;
-        }
-        images.iter().for_each(|img| ico.extend(img));
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        std::fs::write(assets.join("luma.ico"), ico).unwrap();
-        std::fs::write(assets.join("luma.png"), images.last().unwrap()).unwrap();
+        std::fs::write(assets.join("luma.ico"), ico(&c).unwrap()).unwrap();
+        std::fs::write(assets.join("luma.png"), png(256, &c).unwrap()).unwrap();
     }
 }

@@ -198,8 +198,8 @@ impl Drop for Tray {
 }
 
 /// Luma's icon in the picked theme's colours, on the window (its title,
-/// the taskbar and Alt+Tab) and in the tray. The exe's own icon, which
-/// Explorer and the Start menu show, stays in Luma's colours.
+/// the taskbar and Alt+Tab), in the tray and, installed, on its shortcuts.
+/// The exe's own icon, which Explorer shows, stays in Luma's colours.
 pub struct ThemedIcon {
     /// What the icons below were drawn in.
     colors: Option<mark::Colors>,
@@ -222,6 +222,7 @@ impl ThemedIcon {
         if self.colors != Some(colors) {
             // Not drawn again if it fails: the icon before stays.
             self.colors = Some(colors);
+            crate::installer::theme_shortcuts(colors);
             let (small, big) = unsafe { (draw_icon(&colors, GetSystemMetrics(SM_CXSMICON)), draw_icon(&colors, GetSystemMetrics(SM_CXICON))) };
             if small.is_null() || big.is_null() {
                 unsafe {
