@@ -28,7 +28,11 @@ enum Out {
 impl Out {
     /// `first`: the first picture, a keyframe.
     fn start(tmp: &Path, video: &StreamFormat, first: &Packet, audio: &[(StreamFormat, &'static str)]) -> Result<Out> {
-        let ours = mux::sample(tmp, video, first, audio).and_then(|s| mp4::Writer::start(tmp, video, audio, s));
+        let ours = mux::sample(tmp, video, first, audio).and_then(|s| {
+            let w = mp4::Writer::start(tmp, video, audio, s)?;
+            w.takes(first)?;
+            Ok(w)
+        });
         match ours {
             Ok(w) => return Ok(Out::Ours(w)),
             Err(e) => crate::paths::log(format!("leaving the recording's file to Windows: {e:#}")),
@@ -184,6 +188,8 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
                         };
                         if p.key && ready {
                             t0 = Some(p.time);
+                            // The file is laid out with the first picture.
+                            out = Some(Out::start(&tmp, &vf, &p, &audio)?);
                             // Now it's really recording: tell Luma (start sound, timer).
                             if let Some(f) = started.take() {
                                 f();
@@ -202,12 +208,12 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
                 continue;
             }
             let Some(track) = (if kind == 0 { Some(0) } else { kinds.iter().position(|k| *k == kind).map(|i| i + 1) }) else { continue };
-            // The file is laid out with the first picture.
-            let out = match &mut out {
-                Some(o) => o,
-                None => out.insert(Out::start(&tmp, &vf, &p, &audio)?),
-            };
-            out.push(track, &Packet { time: t, ..p.clone() })?;
+            let Some(out) = &mut out else { continue };
+            if let Err(e) = out.push(track, &Packet { time: t, ..p.clone() }) {
+                // What's recorded so far is worth keeping.
+                crate::paths::log(format!("the full recording ends here: {e:#}"));
+                break;
+            }
             last_time = last_time.max(t + p.dur);
         }
         let stopped = std::time::Instant::now();

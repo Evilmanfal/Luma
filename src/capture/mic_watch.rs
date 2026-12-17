@@ -3,6 +3,8 @@
 //! can't be reached, or when nothing at all has come from it since the start
 //! (muted, or the wrong one), and once a recording for each.
 
+use std::time::Instant;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
     /// It can't be opened, or it was unplugged or turned off.
@@ -24,17 +26,20 @@ pub struct MicWatch {
     silent: u32,
     heard: bool,
     said: Vec<Trouble>,
+    /// The recording it's about (when that started).
+    since: Option<Instant>,
 }
 
 impl MicWatch {
-    /// Once a second. `recording`: one that should have the mic in it. `here`:
+    /// Once a second. `recording`: when one that should have the mic in it
+    /// started (another start: the next game, looked at afresh). `here`:
     /// the mic is open. `peak`: the loudest it was since the last time.
     /// `worked`: this PC's mic was heard before (not everyone has one).
-    pub fn second(&mut self, recording: bool, here: bool, peak: f32, worked: bool) -> Option<Trouble> {
-        if !recording {
-            *self = MicWatch::default();
-            return None;
+    pub fn second(&mut self, recording: Option<Instant>, here: bool, peak: f32, worked: bool) -> Option<Trouble> {
+        if recording != self.since {
+            *self = MicWatch { since: recording, ..Default::default() };
         }
+        recording?;
         self.heard |= is_sound(peak);
         self.gone = if here { 0 } else { self.gone + 1 };
         self.silent = if here && !self.heard { self.silent + 1 } else { 0 };
@@ -64,7 +69,8 @@ mod tests {
 
     /// When it speaks up over `secs` seconds, each as `at` says: (here, peak).
     fn run(w: &mut MicWatch, secs: u32, worked: bool, at: impl Fn(u32) -> (bool, f32)) -> Vec<(u32, Trouble)> {
-        (1..=secs).filter_map(|s| { let (here, peak) = at(s); w.second(true, here, peak, worked).map(|t| (s, t)) }).collect()
+        let game = Instant::now();
+        (1..=secs).filter_map(|s| { let (here, peak) = at(s); w.second(Some(game), here, peak, worked).map(|t| (s, t)) }).collect()
     }
 
     #[test]
@@ -79,7 +85,8 @@ mod tests {
     fn muted_from_the_start() {
         let mut w = MicWatch::default();
         assert_eq!(run(&mut w, 900, false, |_| (true, 0.0)), [(120, Trouble::Silent)], "once");
-        w.second(false, false, 0.0, false);
+        // (Straight from one game into another.)
+        std::thread::sleep(std::time::Duration::from_millis(2));
         assert_eq!(run(&mut w, 200, false, |_| (true, 0.0)), [(120, Trouble::Silent)], "again in the next game");
     }
 

@@ -83,7 +83,8 @@ pub fn sample(path: &Path, video: &StreamFormat, first: &Packet, audio: &[(Strea
         audio: audio.iter().map(|(f, n)| (f.clone(), twice(&sound), *n)).collect(),
         duration: 0,
     };
-    let file = path.with_extension("sample.mp4");
+    // (Ends in ".part.mp4": the clips folder's scan leaves those alone.)
+    let file = path.with_extension("sample.part.mp4");
     let sample = write_by_windows(&file, &moment).and_then(|_| Ok(std::fs::read(&file)?));
     let _ = std::fs::remove_file(&file);
     sample

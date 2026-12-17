@@ -632,10 +632,15 @@ impl Recorder {
         matches!(self.session.lock().as_ref(), Some((None, _)))
     }
 
+    /// Ends the full-length recording, if one runs: its file is finished.
+    pub fn end_session(&self) {
+        self.ring.lock().tap = None; // the writer sees the channel close
+    }
+
     /// Starts a full-length recording, or stops the one running. Returns true if one started.
     pub fn toggle_session(self: &Arc<Self>, dir: PathBuf, req: ClipRequest) -> bool {
         if self.session.lock().is_some() {
-            self.ring.lock().tap = None; // the writer sees the channel close and finishes
+            self.end_session();
             return false;
         }
         if !self.is_recording() {

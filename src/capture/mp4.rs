@@ -192,7 +192,8 @@ fn with_duration(b: &[u8], track: bool, duration: i64) -> Result<Vec<u8>> {
     if wide {
         slot.copy_from_slice(&(duration as u64).to_be_bytes());
     } else {
-        slot.copy_from_slice(&u32::try_from(duration)?.to_be_bytes());
+        // (Over 20 hours: as much as it can say. Players go by the tracks.)
+        slot.copy_from_slice(&u32::try_from(duration).unwrap_or(u32::MAX).to_be_bytes());
     }
     Ok(b)
 }
@@ -232,8 +233,13 @@ fn trak(t: &mut Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
     for (kind, b) in boxes(minf)?.into_iter().filter(|(k, _)| k != b"stbl") {
         inside.extend(make(&kind, &[b]));
     }
-    // Version 1 (wide times), "und"etermined language.
-    let mdhd = make(b"mdhd", &[&[1, 0, 0, 0], &[0; 16], &(t.scale as u32).to_be_bytes(), &(t.end as u64).to_be_bytes(), &[0x55, 0xc4, 0, 0]]);
+    // "Und"etermined language. Wide times only when they're needed: not every
+    // program reads those.
+    let scale = (t.scale as u32).to_be_bytes();
+    let mdhd = match u32::try_from(t.end) {
+        Ok(end) => make(b"mdhd", &[&[0; 12], &scale, &end.to_be_bytes(), &[0x55, 0xc4, 0, 0]]),
+        Err(_) => make(b"mdhd", &[&[1, 0, 0, 0], &[0; 16], &scale, &(t.end as u64).to_be_bytes(), &[0x55, 0xc4, 0, 0]]),
+    };
     let mdia = make(b"mdia", &[&mdhd, &make(b"hdlr", &[find(mdia, b"hdlr")?]), &make(b"minf", &[&inside, &stbl])]);
 
     let tkhd = with_duration(find(like, b"tkhd")?, true, to_movie(t.end))?;
@@ -300,6 +306,12 @@ impl Writer {
         out.write_all(&[0; 8])?;
         let data_at = ftyp.len() as u64;
         Ok(Writer { out, tracks, sample, data_at, at: data_at + 16 })
+    }
+
+    /// Whether this picture is in a form that goes in a file (encoders differ).
+    /// Asked of the first one, before there's anything to lose.
+    pub fn takes(&self, p: &Packet) -> Result<()> {
+        put(&mut std::io::sink(), &p.data, self.tracks[0].codec).map(drop)
     }
 
     /// The next packet of a track (in the order they were given).
@@ -399,6 +411,14 @@ mod tests {
         assert_eq!((t.first, t.end), (20, 110));
         assert_eq!(t.lasts, [(2, 20), (1, 40), (1, 0), (1, 10)]);
         assert_eq!(t.keys, [1]);
+    }
+
+    #[test]
+    fn long_recordings() {
+        // A day, in the sample's 60,000ths of a second.
+        let b = with_duration(&[0; 100], false, 86_400 * 60_000).unwrap();
+        assert_eq!(b[16..20], [255; 4]);
+        assert_eq!(with_duration(&[0; 100], true, 5).unwrap()[20..24], [0, 0, 0, 5]);
     }
 
     #[test]

@@ -86,6 +86,8 @@ pub struct AppView {
     /// Luma's icon in the theme's colours, on the window and in the tray.
     themed_icon: crate::tray::ThemedIcon,
     mic_watch: crate::capture::mic_watch::MicWatch,
+    /// The full recording was ended for want of disk space: said when it's saved.
+    ended_for_space: bool,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -460,6 +462,7 @@ impl AppView {
             tray: None,
             themed_icon: crate::tray::ThemedIcon::new(),
             mic_watch: Default::default(),
+            ended_for_space: false,
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -1009,7 +1012,8 @@ impl AppView {
         let mic = &self.recorder.mic;
         let recording = self.recorder.is_recording() && a.microphone && a.mic_volume > 0.0;
         let peak = mic.raw_peak.swap(0, Ordering::Relaxed) as f32 / 1e6;
-        let trouble = self.mic_watch.second(recording, mic.here.load(Ordering::Relaxed), peak, self.settings.app.has_mic);
+        let since = self.recorder.state().started_at.filter(|_| recording);
+        let trouble = self.mic_watch.second(since, mic.here.load(Ordering::Relaxed), peak, self.settings.app.has_mic);
         if recording && is_sound(peak) && !self.settings.app.has_mic {
             self.settings.app.has_mic = true;
             settings::save(&self.settings);
@@ -1688,6 +1692,14 @@ impl AppView {
             self.push_to_medal(cx);
         }
         self.watch_mic();
+        // No room left would cost all of a full recording, not just its end:
+        // it's finished while there still is some.
+        if self.recorder.session_running().is_some() && crate::system::free_space(self.settings.clips_dir()).is_some_and(|free| free < 500_000_000) {
+            crate::paths::log("disk almost full: ending the full recording");
+            self.recorder.end_session();
+            self.play(Alert::DiskFull);
+            self.ended_for_space = true;
+        }
         // Low disk space (checked every minute, warned at most every 10 minutes).
         if self.ticks % 60 == 1 {
             if let Some(free) = crate::system::free_space(self.settings.clips_dir()) {
@@ -1883,8 +1895,10 @@ impl AppView {
                 }
                 self.library.add(clip);
                 let auto = !matches!(request.trigger.as_str(), "hotkey" | "bookmark" | "session" | "voice" | "test");
+                let no_space = request.trigger == "session" && std::mem::take(&mut self.ended_for_space);
                 let what = match request.trigger.as_str() {
                     "bookmark" => "Bookmark saved",
+                    "session" if no_space => "Disk almost full: recording stopped",
                     "session" => "Full recording saved",
                     _ => "Clip saved",
                 };

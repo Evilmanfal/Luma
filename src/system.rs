@@ -71,6 +71,10 @@ pub fn relaunch_as_admin(args: &str) -> bool {
 
 /// Free bytes on the drive holding `dir`.
 pub fn free_space(dir: &str) -> Option<u64> {
+    // Testing: what's in this file, in MB.
+    if let Some(mb) = std::env::var_os("LUMA_TEST_FREE").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Some(mb * 1_000_000);
+    }
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let mut p = std::path::PathBuf::from(dir);
     while !p.exists() {

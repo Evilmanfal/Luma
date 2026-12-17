@@ -120,6 +120,10 @@ impl Encoder {
             tries.push((Codec::H264, true));
         }
         tries.push((Codec::H264, false));
+        // Testing: as on a PC whose graphics card can't encode.
+        if std::env::var_os("LUMA_TEST_SOFTWARE").is_some() {
+            tries.retain(|(_, hw)| !hw);
+        }
         for (c, hw) in tries {
             let out = (MFMediaType_Video, subtype(c));
             let Ok((mft, name)) = mf::find_mft(MFT_CATEGORY_VIDEO_ENCODER, video_nv12, out, hw, &gpu.vendor) else { continue };
