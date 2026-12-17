@@ -372,6 +372,9 @@ fn main() {
             Ok(clip) => {
                 let bytes: usize = clip.video.1.iter().chain(clip.audio.iter().flat_map(|a| &a.1)).map(|p| p.data.len()).sum();
                 println!("{:.1} s, {} pictures, {} sounds, {:.0} MB", clip.duration as f64 / 1e7, clip.video.1.len(), clip.audio.iter().map(|a| a.1.len()).sum::<usize>(), bytes as f64 / 1e6);
+                let t = std::time::Instant::now();
+                let r = capture::mux::write_by_windows(&std::path::Path::new(dir).join("windows.mp4"), &clip);
+                println!("{r:?} in {:.0} ms by Windows", t.elapsed().as_secs_f64() * 1000.0);
                 for i in 0..3 {
                     let t = std::time::Instant::now();
                     let r = capture::mux::write_mp4(&std::path::Path::new(dir).join(format!("bench{i}.mp4")), &clip);

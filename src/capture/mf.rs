@@ -4,12 +4,56 @@ use anyhow::{anyhow, Result};
 use windows::core::GUID;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST};
 
 /// Call once per thread that uses COM / Media Foundation.
 pub fn init_thread() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    }
+}
+
+/// While one of these is held, Media Foundation's background work and the
+/// thread that took it go ahead of ordinary programs, so a clip is saved at
+/// once with the CPU maxed out too. Only for short, light work: it goes ahead
+/// of the game as well.
+pub struct Hurry {
+    /// The thread's priority before.
+    before: i32,
+    /// (Let go of on the thread that took it.)
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+/// How many are held now: Windows is told at the first and the last.
+static HURRYING: parking_lot::Mutex<u32> = parking_lot::Mutex::new(0);
+
+impl Hurry {
+    pub fn start() -> Hurry {
+        let mut n = HURRYING.lock();
+        *n += 1;
+        unsafe {
+            if *n == 1 {
+                let mut task = 0;
+                let _ = MFRegisterPlatformWithMMCSS(windows::core::w!("Capture"), &mut task, 0);
+            }
+            let before = GetThreadPriority(GetCurrentThread());
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            Hurry { before, _here: std::marker::PhantomData }
+        }
+    }
+}
+
+impl Drop for Hurry {
+    fn drop(&mut self) {
+        let mut n = HURRYING.lock();
+        *n -= 1;
+        unsafe {
+            if *n == 0 {
+                let _ = MFUnregisterPlatformFromMMCSS();
+            }
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.before));
+        }
     }
 }
 

@@ -8,6 +8,7 @@ pub mod inputs;
 mod join;
 pub mod kbm;
 pub mod mf;
+pub mod mp4;
 pub mod mux;
 pub mod ring;
 pub mod session;

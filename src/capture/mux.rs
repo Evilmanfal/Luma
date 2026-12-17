@@ -1,5 +1,4 @@
-//! Writes a slice of the replay buffer to an MP4 file without re-encoding
-//! (Media Foundation sink writer in pass-through mode).
+//! Writes a slice of the replay buffer to an MP4 file without re-encoding.
 
 use std::path::Path;
 
@@ -8,7 +7,7 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 
 use super::mf::{self, pack};
-use super::ring::{ClipData, StreamFormat};
+use super::ring::{ClipData, Packet, StreamFormat};
 
 pub fn media_type_for(fmt: &StreamFormat) -> Result<IMFMediaType> {
     let t = mf::media_type()?;
@@ -50,6 +49,38 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("part.mp4");
+    let _hurry = mf::Hurry::start();
+    let t = std::time::Instant::now();
+    if let Err(e) = write_directly(&tmp, clip) {
+        // Something it doesn't know: Windows' writer takes longer, but any of it.
+        crate::paths::log(format!("leaving the clip's file to Windows: {e:#}"));
+        write_by_windows(&tmp, clip)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if std::env::var_os("LUMA_PERF").is_some() {
+        crate::paths::log(format!("perf save: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0));
+    }
+    Ok(())
+}
+
+/// Writes the file ourselves (see `mp4`), with Windows' writer's descriptions
+/// of the tracks from a file of the clip's first moment.
+fn write_directly(tmp: &Path, clip: &ClipData) -> Result<()> {
+    let start = |p: &[Packet], n: usize| p[..p.len().min(n)].to_vec();
+    let moment = ClipData {
+        before: Vec::new(),
+        video: (clip.video.0.clone(), start(&clip.video.1, 2)),
+        audio: clip.audio.iter().map(|(f, p, n)| (f.clone(), start(p, 2), *n)).collect(),
+        duration: 0,
+    };
+    let file = tmp.with_extension("sample.mp4");
+    let sample = write_by_windows(&file, &moment).and_then(|_| Ok(std::fs::read(&file)?));
+    let _ = std::fs::remove_file(&file);
+    super::mp4::write(tmp, clip, &sample?)
+}
+
+/// Writes `clip` to `tmp` with Media Foundation's sink writer, in pass-through.
+pub fn write_by_windows(tmp: &Path, clip: &ClipData) -> Result<()> {
     unsafe {
         let attrs = {
             let mut a = None;
@@ -100,17 +131,15 @@ pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
         writer.Finalize().context("finish MP4")?;
     }
     let names: Vec<&str> = clip.audio.iter().map(|(_, _, n)| *n).collect();
-    if let Err(e) = name_audio_tracks(&tmp, &names) {
+    if let Err(e) = name_audio_tracks(tmp, &names) {
         crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
 /// A clip's packets read back out of its file, as the buffer had them (for
 /// `--mux-bench`).
 pub fn read_mp4(path: &Path) -> Result<ClipData> {
-    use super::ring::Packet;
     let mut streams = Vec::new();
     unsafe {
         let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;

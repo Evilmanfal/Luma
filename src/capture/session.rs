@@ -179,6 +179,7 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             let _ = std::fs::remove_file(&tmp);
             return Err(anyhow!(CANCELLED));
         }
+        let _hurry = mf::Hurry::start();
         w.Finalize().context("finish recording file")?;
         // Name the audio tracks (in the order they were added).
         let added: Vec<&str> = [all_s.map(|_| "All Audio"), ss.map(|_| names.0), ms.map(|_| names.1)].into_iter().flatten().collect();
