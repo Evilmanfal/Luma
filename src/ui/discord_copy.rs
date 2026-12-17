@@ -203,7 +203,13 @@ impl AppView {
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(clip.size_bytes);
         let trimmed = if kind == CopyKind::Original { None } else { clip.trimmed_parts() };
-        if clip.screenshot || kind == CopyKind::Original || (trimmed.is_none() && size < kind.limit()) {
+        // Clips from before 1.0.1 can have the mic only in a second track,
+        // which Discord doesn't play: those are always mixed into a copy.
+        let mic_unheard = || {
+            let names = crate::media::audio_track_names(&path);
+            names.len() > 1 && !names.iter().any(|n| n.eq_ignore_ascii_case("all audio"))
+        };
+        if clip.screenshot || kind == CopyKind::Original || (trimmed.is_none() && size < kind.limit() && !mic_unheard()) {
             let msg = match kind {
                 CopyKind::Original => format!("Copied the original ({}). Paste it anywhere", mb(size)),
                 _ => format!("Copied ({}, already under {}). Paste it into Discord", mb(size), kind.label()),

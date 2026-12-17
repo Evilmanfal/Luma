@@ -1,6 +1,7 @@
 //! Audio threads: system sound (WASAPI loopback of the default output) and
 //! the microphone, each resampled to 48 kHz stereo, encoded to AAC and put
-//! in the replay buffer as its own track (Medal-style separate tracks).
+//! in the replay buffer as its own track (Medal-style separate tracks), after
+//! one with both mixed: most players only play a file's first track.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -263,12 +264,121 @@ pub struct AudioConfig {
     pub mono: bool,
     pub noise_gate_db: Option<f32>,
     pub noise_suppression: bool,
-    /// Single-track mode: the mic hands its sound to the system track through this.
-    pub mix: Option<Arc<Mutex<std::collections::VecDeque<[f32; 2]>>>>,
-    /// The mic is mixed into the system track instead of getting its own.
-    pub mic_into_mix: bool,
+    /// The mic hands its sound to the system thread through this, which
+    /// encodes the two mixed.
+    pub mix: Option<Arc<Mutex<MicSound>>>,
+    /// The mix is the only track: game and mic don't get their own.
+    pub single: bool,
     /// System sound: a voice chat playing on another output, to add in.
     pub chat: Option<Arc<Chat>>,
+}
+
+/// The mic's sound waiting to be mixed in, placed on the recording's clock
+/// (48 kHz frames), so it lands where it was said however late either
+/// device started.
+#[derive(Default)]
+pub struct MicSound {
+    start: i64,
+    sound: std::collections::VecDeque<[f32; 2]>,
+}
+
+impl MicSound {
+    /// The most kept waiting: 2 s.
+    const MOST: usize = 2 * RATE as usize;
+
+    /// Adds sound that begins at frame `at`.
+    fn add(&mut self, at: i64, sound: &[[f32; 2]]) {
+        let gap = at - (self.start + self.sound.len() as i64);
+        if self.sound.is_empty() || gap < 0 || gap > Self::MOST as i64 {
+            self.sound.clear();
+            self.start = at;
+        } else {
+            self.sound.extend(std::iter::repeat_n([0.0; 2], gap as usize));
+        }
+        self.sound.extend(sound);
+        let over = self.sound.len().saturating_sub(Self::MOST);
+        self.sound.drain(..over);
+        self.start += over as i64;
+    }
+
+    /// Mixes it into `out`, which begins at frame `at`, and drops what's older.
+    fn mix_into(&mut self, at: i64, out: &mut [[f32; 2]]) {
+        let old = (at - self.start).clamp(0, self.sound.len() as i64);
+        self.sound.drain(..old as usize);
+        self.start += old;
+        let from = (self.start - at).clamp(0, out.len() as i64) as usize;
+        for (s, v) in out[from..].iter_mut().zip(self.sound.iter()) {
+            s[0] += v[0];
+            s[1] += v[1];
+        }
+    }
+}
+
+/// How far the mixed track runs behind (48 kHz frames), so the mic's sound is
+/// there by then: its thread is never more than 50 ms or so behind.
+const MIX_BEHIND: usize = RATE as usize / 10;
+/// A device whose clock runs fast gets this far ahead (300 ms) at most.
+const MOST_AHEAD: i64 = RATE as i64 * 3 / 10;
+
+/// One track being encoded: its sound on the way to whole 10 ms pieces.
+struct Output {
+    aac: Aac,
+    /// Where it goes in the replay buffer (see `Ring::add`).
+    kind: u8,
+    pending: Vec<i16>,
+    /// The time of `pending`'s first frame (48 kHz frames on the clock).
+    at: i64,
+    failed: bool,
+}
+
+impl Output {
+    fn new(kind: u8, at: i64, ring: &Mutex<Ring>) -> Result<Output> {
+        let aac = Aac::new()?;
+        ring.lock().set_audio_format(kind, aac.format());
+        Ok(Output { aac, kind, pending: Vec::new(), at, failed: false })
+    }
+
+    fn push(&mut self, sound: &[[f32; 2]]) {
+        for s in sound {
+            self.pending.push((s[0].clamp(-1.0, 1.0) * 32767.0) as i16);
+            self.pending.push((s[1].clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
+
+    fn encode(&mut self, ring: &Mutex<Ring>) {
+        const CHUNK: usize = (RATE / 100 * CHANNELS) as usize; // 10 ms
+        let mut packets = Vec::new();
+        let mut used = 0;
+        while self.pending.len() - used >= CHUNK {
+            let time = self.at * SEC / RATE as i64;
+            if let Err(e) = self.aac.encode(&self.pending[used..used + CHUNK], time, &mut packets) {
+                // That bit is lost; a new encoder carries on with the rest.
+                if !std::mem::replace(&mut self.failed, true) {
+                    crate::paths::log(format!("the sound encoder failed ({e:#}): starting another"));
+                }
+                if let Ok(aac) = Aac::new() {
+                    self.aac = aac;
+                }
+            }
+            used += CHUNK;
+            self.at += (CHUNK / CHANNELS as usize) as i64;
+        }
+        self.pending.drain(..used);
+        if !packets.is_empty() {
+            let mut r = ring.lock();
+            for p in packets {
+                r.add(self.kind, p);
+            }
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Ok(s) = self.aac.mft.cast::<IMFShutdown>() {
+            let _ = unsafe { s.Shutdown() };
+        }
+    }
 }
 
 /// Voice chats recorded from another output too, by their exe.
@@ -652,36 +762,52 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
         std::thread::sleep(Duration::from_millis(ms));
     }
     unsafe {
-        let (mut client, mut fmt, mut id) = open_client(&cfg, &shared)?;
-        let mut cap: IAudioCaptureClient = client.GetService()?;
-        // In single-track mode the mic doesn't encode a track of its own.
-        let mut aac = if cfg.mic_into_mix { None } else { Some(Aac::new()?) };
-        if let Some(aac) = &aac {
-            let mut r = ring.lock();
-            let t = match source {
-                AudioSource::System => &mut r.system,
-                AudioSource::Mic => &mut r.mic,
-            };
-            t.format = Some(aac.format());
-        }
-        client.Start()?;
-
-        let mut resampler = Resampler::new(fmt.rate);
+        // Testing: the device can't be opened for the first so many ms.
+        let shut = std::env::var("LUMA_TEST_AUDIO_SHUT_MS").ok().and_then(|v| v.parse::<u128>().ok()).unwrap_or(0);
+        let open = || -> Result<_> {
+            if clock.elapsed().as_millis() < shut {
+                return Err(anyhow!("kept shut for a test"));
+            }
+            let (client, fmt, id) = open_client(&cfg, &shared)?;
+            let cap: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok((client, fmt, id, cap))
+        };
+        // Can't be opened right now (in use, or just waking up): silence until
+        // it can. Giving up here left the whole recording without it.
+        let mut device = match open() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                crate::paths::log(format!("{source:?} audio can't be opened yet, trying on: {e:#}"));
+                None
+            }
+        };
+        let mut resampler = Resampler::new(device.as_ref().map_or(RATE, |d| d.1.rate));
         let mut gate = cfg.noise_gate_db.map(|t| Gate { threshold: t, gain: 0.0, hold: 0 });
         let mut denoise = cfg.noise_suppression.then(Denoise::new);
         let mut stereo: Vec<[f32; 2]> = Vec::new();
         let mut at48: Vec<[f32; 2]> = Vec::new();
-        let mut pending: Vec<i16> = Vec::new();
-        let mut packets = Vec::new();
         // Audio time is counted in 48 kHz frames from the shared clock's start.
-        let start_frames = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
-        let mut written: i64 = start_frames;
+        let mut written = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
+        // The source's own track, unless the mix is the only one.
+        let mut own = match source {
+            _ if cfg.single => None,
+            AudioSource::System => Some(Output::new(1, written, &ring)?),
+            AudioSource::Mic => Some(Output::new(2, written, &ring)?),
+        };
+        // Game and mic mixed, from the system thread. `late`: its sound still
+        // waiting for the mic's.
+        let mut both = match cfg.mix.as_ref().filter(|_| source == AudioSource::System) {
+            Some(_) => Some(Output::new(if cfg.single { 1 } else { 3 }, written, &ring)?),
+            None => None,
+        };
+        let mut late: Vec<[f32; 2]> = Vec::new();
+        // Testing: a tone (its Hz) in the mic's place.
+        let tone = std::env::var("LUMA_TEST_MIC").ok().and_then(|v| v.parse::<f64>().ok()).filter(|_| source == AudioSource::Mic);
         let mut peak = 0f32;
         let mut peak_at = Instant::now();
-        let chunk = (RATE / 100) as usize * CHANNELS as usize; // 10 ms
-        let kind = if source == AudioSource::System { 1u8 } else { 2u8 };
         // Unplugged, or another one is the default now: go on with that.
-        let mut lost = false;
+        let mut lost = device.is_none();
         let mut checked = Instant::now();
         let mut double = DoubleCheck::default();
 
@@ -690,26 +816,23 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
             stereo.clear();
             if checked.elapsed() > Duration::from_millis(1000) {
                 checked = Instant::now();
-                let moved = id.is_some() && wanted_device(&cfg).ok().and_then(|d| id_of(&d)).is_some_and(|now| Some(now) != id);
+                let id = device.as_ref().and_then(|d| d.2.as_ref());
+                let moved = id.is_some() && wanted_device(&cfg).ok().and_then(|d| id_of(&d)).is_some_and(|now| Some(&now) != id);
                 if lost || moved {
-                    let next = (|| -> Result<_> {
-                        let (client, fmt, id) = open_client(&cfg, &shared)?;
-                        let cap: IAudioCaptureClient = client.GetService()?;
-                        client.Start()?;
-                        Ok((client, fmt, id, cap))
-                    })();
                     // (If it can't be opened yet: again in a second.)
-                    if let Ok((c, f, i, p)) = next {
-                        let _ = client.Stop();
-                        (client, fmt, id, cap) = (c, f, i, p);
-                        resampler = Resampler::new(fmt.rate);
+                    if let Ok(next) = open() {
+                        if let Some((client, ..)) = &device {
+                            let _ = client.Stop();
+                        }
+                        resampler = Resampler::new(next.1.rate);
+                        device = Some(next);
                         double = DoubleCheck::default();
                         lost = false;
                         crate::paths::log(format!("{source:?} audio: going on with {}", shared.device_name.lock()));
                     }
                 }
             }
-            let mut read = || -> Result<()> { loop {
+            let mut read = |fmt: &Format, cap: &IAudioCaptureClient| -> Result<()> { loop {
                 let n = cap.GetNextPacketSize()?;
                 if n == 0 {
                     break;
@@ -733,8 +856,8 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 }
                 cap.ReleaseBuffer(frames)?;
             } Ok(()) };
-            if !lost {
-                if let Err(e) = read() {
+            if let Some((_, fmt, _, cap)) = device.as_ref().filter(|_| !lost) {
+                if let Err(e) = read(fmt, cap) {
                     crate::paths::log(format!("{source:?} audio: lost {} ({e:#})", shared.device_name.lock()));
                     lost = true;
                 }
@@ -746,20 +869,35 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
             // Loopback sends nothing while nothing plays: fill the gap with silence
             // so the track keeps time with the video.
             let expected = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
-            let have = written + (pending.len() / CHANNELS as usize) as i64 + at48.len() as i64;
-            let behind = expected - have;
+            let behind = expected - written - at48.len() as i64;
             if behind > MAX_SILENCE_FILL {
                 // The PC slept (the clock keeps counting) or the thread stalled:
                 // skip ahead, like the video thread does. Filling hours of sleep
                 // with silence used gigabytes and a whole CPU core.
                 crate::paths::log(format!("{source:?} audio: {:.0} s behind (the PC slept?), skipping ahead", behind as f64 / RATE as f64));
                 written += behind;
+                if let Some(o) = own.as_mut() {
+                    o.at += behind;
+                }
+                if let Some(o) = both.as_mut() {
+                    o.at += behind;
+                }
                 // A minute or more: a sleep, not a stall (see `WOKE_UP`).
                 if behind > 60 * RATE as i64 {
                     super::WOKE_UP.store(true, Ordering::Relaxed);
                 }
             } else if behind > (RATE / 20) as i64 {
                 at48.extend(std::iter::repeat([0.0, 0.0]).take(behind as usize));
+            } else if behind < -MOST_AHEAD {
+                // Over hours, a device's clock that runs fast would put its
+                // sound ever further behind the picture: leave out the few
+                // frames too many.
+                at48.truncate(at48.len().saturating_sub((-behind - MOST_AHEAD) as usize));
+            }
+            if let Some(hz) = tone {
+                for (i, s) in at48.iter_mut().enumerate() {
+                    *s = [((written + i as i64) as f64 / RATE as f64 * hz * std::f64::consts::TAU).sin() as f32 * 0.1; 2];
+                }
             }
             if let Some(chat) = cfg.chat.as_ref().filter(|c| !c.doubled.load(Ordering::Relaxed)) {
                 let mut q = chat.sound.lock();
@@ -798,52 +936,30 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 peak = 0.0;
                 peak_at = Instant::now();
             }
-            if cfg.mic_into_mix {
-                // Hand the mic's sound to the system track (keep at most 1 s waiting).
-                if let Some(m) = &cfg.mix {
-                    let mut q = m.lock();
-                    q.extend(at48.iter().copied());
-                    let excess = q.len().saturating_sub(RATE as usize);
-                    q.drain(..excess);
-                }
-                written += at48.len() as i64;
-                continue;
+            if let Some(o) = own.as_mut() {
+                o.push(&at48);
+                o.encode(&ring);
             }
-            if let Some(m) = &cfg.mix {
-                // Single-track mode, system side: add the mic in.
-                let mut q = m.lock();
-                for s in at48.iter_mut() {
-                    if let Some(v) = q.pop_front() {
-                        s[0] += v[0];
-                        s[1] += v[1];
+            match (&cfg.mix, both.as_mut()) {
+                // The mic's side: hand its sound over.
+                (Some(m), None) => m.lock().add(written, &at48),
+                (Some(m), Some(o)) => {
+                    late.extend_from_slice(&at48);
+                    let ready = late.len().saturating_sub(MIX_BEHIND);
+                    if ready > 0 {
+                        let at = o.at + (o.pending.len() / CHANNELS as usize) as i64;
+                        m.lock().mix_into(at, &mut late[..ready]);
+                        o.push(&late[..ready]);
+                        late.drain(..ready);
+                        o.encode(&ring);
                     }
                 }
+                _ => {}
             }
-            for s in &at48 {
-                pending.push((s[0].clamp(-1.0, 1.0) * 32767.0) as i16);
-                pending.push((s[1].clamp(-1.0, 1.0) * 32767.0) as i16);
-            }
-            let Some(enc) = aac.as_mut() else { continue };
-            let mut used = 0;
-            while pending.len() - used >= chunk {
-                let time = written * SEC / RATE as i64;
-                enc.encode(&pending[used..used + chunk], time, &mut packets)?;
-                used += chunk;
-                written += (chunk / CHANNELS as usize) as i64;
-            }
-            pending.drain(..used);
-            if !packets.is_empty() {
-                let mut r = ring.lock();
-                for p in packets.drain(..) {
-                    r.add(kind, p);
-                }
-            }
+            written += at48.len() as i64;
         }
-        let _ = client.Stop();
-        if let Some(a) = aac.take() {
-            if let Ok(s) = a.mft.cast::<IMFShutdown>() {
-                let _ = s.Shutdown();
-            }
+        if let Some((client, ..)) = &device {
+            let _ = client.Stop();
         }
     }
     Ok(())
@@ -921,6 +1037,28 @@ pub fn available(source: AudioSource) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_lands_where_it_was_said() {
+        let mut m = MicSound::default();
+        // The mic from frame 100 on; mixed into sound that began at 90.
+        m.add(100, &[[1.0; 2]; 20]);
+        let mut out = [[0.5; 2]; 20];
+        m.mix_into(90, &mut out);
+        assert!(out[..10].iter().all(|s| s[0] == 0.5) && out[10..].iter().all(|s| s[0] == 1.5));
+        // What comes next carries on, over a gap too.
+        m.add(130, &[[1.0; 2]; 10]);
+        let mut out = [[0.0; 2]; 30];
+        m.mix_into(110, &mut out);
+        let got: Vec<f32> = out.iter().map(|s| s[0]).collect();
+        assert_eq!(got, [[1.0f32; 10], [0.0; 10], [1.0; 10]].concat());
+        // The output opened long after the mic: nothing old is played.
+        m.add(140, &vec![[1.0; 2]; 10 * RATE as usize]);
+        assert_eq!(m.sound.len(), MicSound::MOST);
+        let mut out = [[0.0; 2]; 10];
+        m.mix_into(10 * RATE as i64 + 135, &mut out);
+        assert!(out[..5].iter().all(|s| s[0] == 1.0) && out[5..].iter().all(|s| s[0] == 0.0));
+    }
 
     /// Voices (noise in bursts) over a game (other noise), with and without
     /// the recorded output having them already, a little later.

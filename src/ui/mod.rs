@@ -1180,7 +1180,8 @@ impl AppView {
 
     /// Adds Luma's clips that aren't in the Medal app's library yet.
     pub fn push_to_medal(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.storage.add_to_medal || !crate::medal_local::installed() {
+        // (Not a test build opened for a look: its clips are only for a test.)
+        if !self.settings.storage.add_to_medal || !crate::medal_local::installed() || crate::LOOK.load(Ordering::Relaxed) {
             return;
         }
         // Clips already added to this Medal library aren't added again: one

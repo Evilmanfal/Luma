@@ -136,7 +136,7 @@ impl Track {
 /// long. The file goes with it.
 pub struct Parked {
     path: std::path::PathBuf,
-    /// Each packet's size, in the order they're in the file: video, system, mic.
+    /// Each packet's size, in the order they're in the file: video, system, mic, both.
     lens: Vec<usize>,
 }
 
@@ -163,10 +163,12 @@ pub struct Ring {
     converting: bool,
     pub system: Track,
     pub mic: Track,
+    /// The two mixed, for players that only play a file's first sound track.
+    pub all: Track,
     /// How much to keep (100 ns).
     pub keep: i64,
     /// While a full-length recording runs, every new packet is also sent here
-    /// (0 = video, 1 = system audio, 2 = mic).
+    /// (kinds as for `add`).
     pub tap: Option<std::sync::mpsc::Sender<(u8, Packet)>>,
     /// The audio tracks this recording started (system sound, mic): a full
     /// recording waits for these before it lays out its file.
@@ -313,7 +315,17 @@ impl Ring {
         (self.held || self.resuming).then(|| self.video_end()).flatten()
     }
 
-    /// Adds a packet (0 = video, 1 = system audio, 2 = mic), to the
+    /// The format of an audio track (its kind as for `add`), once it's known.
+    pub fn set_audio_format(&mut self, kind: u8, format: StreamFormat) {
+        let t = match kind {
+            1 => &mut self.system,
+            2 => &mut self.mic,
+            _ => &mut self.all,
+        };
+        t.format = Some(format);
+    }
+
+    /// Adds a packet (0 = video, 1 = system audio, 2 = mic, 3 = both), to the
     /// full-length recording too if one runs.
     pub fn add(&mut self, kind: u8, p: Packet) {
         if self.held {
@@ -331,7 +343,7 @@ impl Ring {
                 for t in self.tracks_mut() {
                     t.packets.iter_mut().for_each(|p| p.time += by);
                 }
-                for t in [&mut self.system, &mut self.mic] {
+                for t in [&mut self.system, &mut self.mic, &mut self.all] {
                     while t.packets.back().is_some_and(|a| a.time + a.dur > p.time) {
                         t.bytes -= t.packets.pop_back().map(|a| a.data.len()).unwrap_or(0);
                     }
@@ -354,12 +366,13 @@ impl Ring {
                 self.older.retain(|t| t.newest_time().is_some_and(|end| newest - end <= keep));
             }
             1 => self.system.push(p, keep),
-            _ => self.mic.push(p, keep),
+            2 => self.mic.push(p, keep),
+            _ => self.all.push(p, keep),
         }
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.older.iter().chain([&self.video, &self.system, &self.mic]).map(|t| t.bytes()).sum()
+        self.older.iter().chain([&self.video, &self.system, &self.mic, &self.all]).map(|t| t.bytes()).sum()
     }
 
     /// The recording goes on in another format (a bigger picture): the video
@@ -434,7 +447,7 @@ impl Ring {
 
     /// Whether everything up to `at` is in: the encoders run a little behind.
     pub fn complete_to(&self, at: i64) -> bool {
-        self.video_end().is_some_and(|end| end >= at) && [&self.system, &self.mic].iter().all(|t| t.format.is_none() || t.newest_time().is_none_or(|end| end >= at))
+        self.video_end().is_some_and(|end| end >= at) && [&self.system, &self.mic, &self.all].iter().all(|t| t.format.is_none() || t.newest_time().is_none_or(|end| end >= at))
     }
 
     /// When the video in the buffer starts and ends.
@@ -448,12 +461,12 @@ impl Ring {
 
     /// In the order of `packets`.
     fn tracks_mut(&mut self) -> impl Iterator<Item = &mut Track> {
-        self.older.iter_mut().chain([&mut self.video, &mut self.system, &mut self.mic])
+        self.older.iter_mut().chain([&mut self.video, &mut self.system, &mut self.mic, &mut self.all])
     }
 
     /// Every packet, in the order `Parked` has them.
     fn packets(&self) -> impl Iterator<Item = &Packet> {
-        self.older.iter().chain([&self.video, &self.system, &self.mic]).flat_map(|t| &t.packets)
+        self.older.iter().chain([&self.video, &self.system, &self.mic, &self.all]).flat_map(|t| &t.packets)
     }
 
     pub fn is_parked(&self) -> bool {
@@ -467,6 +480,7 @@ impl Ring {
         self.video.clear();
         self.system.clear();
         self.mic.clear();
+        self.all.clear();
     }
 }
 
@@ -477,8 +491,8 @@ pub struct ClipData {
     /// to fit `video`'s format before the clip is written (see `join.rs`).
     pub before: Vec<(StreamFormat, Vec<Packet>)>,
     pub video: (StreamFormat, Vec<Packet>),
-    /// Each audio track with its name ("Game", "Mic", or "All Audio" when the
-    /// mic is mixed into the game sound), in the order they're written.
+    /// Each audio track with its name ("All Audio", then "Game" and "Mic" when
+    /// they have their own), in the order they're written.
     pub audio: Vec<(StreamFormat, Vec<Packet>, &'static str)>,
     pub duration: i64,
 }
@@ -514,7 +528,7 @@ impl Ring {
         let end = video.1.last().map(|p| p.time + p.dur).unwrap_or(0);
         let mut audio = Vec::new();
         let names = self.track_names();
-        for (track, name) in [(&self.system, names.0), (&self.mic, names.1)] {
+        for (track, name) in [(&self.all, "All Audio"), (&self.system, names.0), (&self.mic, names.1)] {
             if let Some(fmt) = track.format.clone() {
                 let mut packets: Vec<Packet> =
                     track.range(t0, t0 + end, false).into_iter().filter(|p| p.time >= t0).collect();

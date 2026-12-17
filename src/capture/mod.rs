@@ -175,7 +175,7 @@ impl Recorder {
             return;
         }
         let running = Arc::new(AtomicBool::new(true));
-        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, mic_into_mix: false, chat: None };
+        let base = audio::AudioConfig { source: audio::AudioSource::System, device: String::new(), only_process: None, mono: false, noise_gate_db: None, noise_suppression: false, mix: None, single: false, chat: None };
         let sources = [
             (audio.system_audio, audio::AudioConfig { device: audio.output_device.clone(), ..base.clone() }, self.system.clone()),
             (audio.microphone, audio::AudioConfig { source: audio::AudioSource::Mic, device: audio.mic_device.clone(), ..base }, self.mic.clone()),
@@ -399,9 +399,11 @@ impl Recorder {
             );
         }
         let a = &cfg.audio;
-        // Single-track mode: the mic is mixed into the system track.
-        let single = !a.separate_tracks && a.system_audio && a.microphone;
-        let mix = single.then(|| Arc::new(Mutex::new(std::collections::VecDeque::new())));
+        // Game and mic mixed into one track: the only one, or first before
+        // their own (most players only play the first).
+        let mixed = a.system_audio && a.microphone && [AudioSource::System, AudioSource::Mic].into_iter().all(|s| audio::available(s).is_ok());
+        let single = mixed && !a.separate_tracks;
+        let mix = mixed.then(Default::default);
         let configs = [
             (
                 a.system_audio,
@@ -413,7 +415,7 @@ impl Recorder {
                     noise_gate_db: None,
                     noise_suppression: false,
                     mix: mix.clone(),
-                    mic_into_mix: false,
+                    single,
                     chat: (a.chat_elsewhere && !a.game_audio_only).then(Default::default),
                 },
                 self.system.clone(),
@@ -428,7 +430,7 @@ impl Recorder {
                     noise_gate_db: a.noise_gate.then_some(a.noise_gate_db),
                     noise_suppression: a.noise_suppression,
                     mix: mix.clone(),
-                    mic_into_mix: single,
+                    single,
                     chat: None,
                 },
                 self.mic.clone(),
@@ -448,7 +450,7 @@ impl Recorder {
                 let mut r = self.ring.lock();
                 match src {
                     AudioSource::System => r.expect_system = true,
-                    AudioSource::Mic => r.expect_mic = !acfg.mic_into_mix,
+                    AudioSource::Mic => r.expect_mic = !acfg.single,
                 }
             }
             if let Some(chat) = acfg.chat.clone() {

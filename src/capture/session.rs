@@ -56,7 +56,10 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
         sf = sf.or_else(|| r.system.format.clone());
         mf_ = mf_.or_else(|| r.mic.format.clone());
     }
-    let names = ring.lock().track_names();
+    let (names, all) = {
+        let r = ring.lock();
+        (r.track_names(), r.all.format.clone())
+    };
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -77,6 +80,11 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             Ok(s)
         };
         let vs = add(&vf, None)?;
+        // Both mixed first: most players only play a file's first sound track.
+        let all_s = match &all {
+            Some(f) => Some(add(f, Some("All Audio"))?),
+            None => None,
+        };
         let ss = match &sf {
             Some(f) => Some(add(f, Some(names.0))?),
             None => None,
@@ -111,11 +119,11 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             // most 10 s.
             if t0.is_none() {
                 match kind {
-                    1 | 2 => {
-                        if kind == 1 {
-                            first_sys.get_or_insert(p.time);
-                        } else {
-                            first_mic.get_or_insert(p.time);
+                    1..=3 => {
+                        match kind {
+                            1 => drop(first_sys.get_or_insert(p.time)),
+                            2 => drop(first_mic.get_or_insert(p.time)),
+                            _ => {}
                         }
                         // Keep the last few seconds of it.
                         let newest = p.time;
@@ -153,7 +161,8 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
             let stream = match kind {
                 0 => Some(vs),
                 1 => ss,
-                _ => ms,
+                2 => ms,
+                _ => all_s,
             };
             let Some(stream) = stream else { continue };
             let s = mf::sample_from_bytes(&p.data, t, p.dur)?;
@@ -172,7 +181,7 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
         }
         w.Finalize().context("finish recording file")?;
         // Name the audio tracks (in the order they were added).
-        let added: Vec<&str> = [ss.map(|_| names.0), ms.map(|_| names.1)].into_iter().flatten().collect();
+        let added: Vec<&str> = [all_s.map(|_| "All Audio"), ss.map(|_| names.0), ms.map(|_| names.1)].into_iter().flatten().collect();
         if let Err(e) = super::mux::name_audio_tracks(&tmp, &added) {
             crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
         }

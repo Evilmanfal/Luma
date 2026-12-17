@@ -44,8 +44,7 @@ pub fn media_type_for(fmt: &StreamFormat) -> Result<IMFMediaType> {
     Ok(t)
 }
 
-/// Writes `clip` to `path` (MP4). The first audio track is system sound,
-/// the second the microphone.
+/// Writes `clip` to `path` (MP4), its audio tracks in the order it has them.
 pub fn write_mp4(path: &Path, clip: &ClipData) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -151,8 +150,8 @@ pub fn read_mp4(path: &Path) -> Result<ClipData> {
     let at = streams.iter().position(|(f, _)| matches!(f, StreamFormat::Video { .. })).context("no video")?;
     let video: (StreamFormat, Vec<Packet>) = streams.remove(at);
     let duration = video.1.last().map(|p| p.time + p.dur).unwrap_or(0);
-    let names = if streams.len() > 1 { ["Game", "Mic"] } else { ["All Audio", "Mic"] };
-    Ok(ClipData { before: Vec::new(), video, audio: streams.into_iter().zip(names).map(|((f, p), n)| (f, p, n)).collect(), duration })
+    let names: &[&'static str] = if streams.len() == 2 { &["Game", "Mic"] } else { &["All Audio", "Game", "Mic"] };
+    Ok(ClipData { before: Vec::new(), video, audio: streams.into_iter().zip(names).map(|((f, p), n)| (f, p, *n)).collect(), duration })
 }
 
 /// Names the audio tracks of a finished MP4 (`names` in the order the tracks

@@ -133,11 +133,22 @@ pub fn audio_track_names(path: &Path) -> Vec<String> {
     names
 }
 
+/// The "All Audio" track of one of Luma's own clips that has game and mic
+/// apart as well: it's there for other players. Luma plays the two, each at
+/// its own volume, and doesn't list it.
+pub fn spare_mix(names: &[String]) -> Option<usize> {
+    let has = |n: &str| names.iter().position(|x| x == n);
+    (names.len() == 3 && has("Game").is_some() && has("Mic").is_some()).then(|| has("All Audio")).flatten()
+}
+
 /// Each track's volume when nothing else is chosen: a clip with an "All
 /// Audio" track (Medal's, beside the mic, game and voice-chat tracks it
 /// already contains) plays just that one, so nothing is heard twice; any
 /// other clip plays all its tracks (Luma's game and mic tracks).
 pub fn default_volumes(names: &[String], tracks: usize) -> Vec<f32> {
+    if let Some(spare) = spare_mix(names) {
+        return (0..tracks).map(|k| if k == spare { 0.0 } else { 1.0 }).collect();
+    }
     let all = names.iter().position(|n| n.eq_ignore_ascii_case("all audio") || n.eq_ignore_ascii_case("all"));
     (0..tracks)
         .map(|k| match all {
@@ -203,9 +214,10 @@ impl AudioReader {
             return Err(anyhow!("no sound in this clip"));
         }
         let names = stream_names(&r, &streams);
-        let tracks: Vec<usize> = match names.iter().position(|n| n.eq_ignore_ascii_case("all audio")) {
-            Some(k) => vec![k],
-            None => (0..streams.len()).collect(),
+        let tracks: Vec<usize> = match (spare_mix(&names), names.iter().position(|n| n.eq_ignore_ascii_case("all audio"))) {
+            (Some(spare), _) => (0..streams.len()).filter(|k| *k != spare).collect(),
+            (None, Some(k)) => vec![k],
+            (None, None) => (0..streams.len()).collect(),
         };
         let mut parts = Vec::new();
         for (i, &k) in tracks.iter().enumerate() {
@@ -1088,6 +1100,8 @@ mod tests {
         assert_eq!(default_volumes(&names(&["Discord", "VALORANT", "Microphone", "All Audio"]), 4), vec![0.0, 0.0, 0.0, 1.0]);
         // Luma: game and mic are separate, both play.
         assert_eq!(default_volumes(&names(&["Game", "Mic"]), 2), vec![1.0, 1.0]);
+        // With the mix for other players: still the two.
+        assert_eq!(default_volumes(&names(&["Mic", "Game", "All Audio"]), 3), vec![1.0, 1.0, 0.0]);
         // One track, or names unknown: everything plays.
         assert_eq!(default_volumes(&names(&["All Audio"]), 1), vec![1.0]);
         assert_eq!(default_volumes(&[], 3), vec![1.0, 1.0, 1.0]);

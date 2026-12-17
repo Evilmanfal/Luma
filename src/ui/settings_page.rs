@@ -2259,7 +2259,7 @@ fn audio(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         )
         .child(
             group("Tracks")
-                .child(switch("tracks", "Separate audio tracks", "Game sound and mic as their own tracks, so you can change each one in the editor. Off: one mixed track (plays the same everywhere)", a.separate_tracks, cx, |t| {
+                .child(switch("tracks", "Separate audio tracks", "Also keeps the game sound and mic apart, so you can change each one in the editor. Other apps play the two mixed, on or off", a.separate_tracks, cx, |t| {
                     t.settings.audio.separate_tracks = !t.settings.audio.separate_tracks
                 })),
         )

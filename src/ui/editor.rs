@@ -1770,7 +1770,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 ed.vol_drag = None;
             }
         }));
-    for k in track_order(&ed.track_names, ed.volumes.len()) {
+    let spare = media::spare_mix(&ed.track_names);
+    for k in track_order(&ed.track_names, ed.volumes.len()).into_iter().filter(|k| Some(*k) != spare) {
         let named = ed.track_names.get(k).filter(|n| !n.is_empty()).map(|n| friendly_track_name(n));
         let name = match (k, ed.volumes.len()) {
             _ if named.is_some() => named.unwrap(),
@@ -2176,7 +2177,8 @@ fn choose_layout(ed: &Editor, window: &Window) -> Layout {
     // The room the video (and the panel beside it) shares.
     let area_h = page_h - HEADER_ROW_H - TIMELINE_H - CONTROLS_H - 3. * ROW_GAP - lane;
 
-    let n = ed.volumes.len().max(1) as f32;
+    // (As many as are listed.)
+    let n = (ed.volumes.len() - media::spare_mix(&ed.track_names).is_some() as usize).max(1) as f32;
     let list_h = |h: f32, gap: f32| n * h + (n - 1.) * gap;
     let side_h = |h: f32, gap: f32| 2. * PANEL_PAD + 2. + CAPS_H + 14. + list_h(h, gap) + 14. + 14. + 1. + EXPORT_H;
     let side_full = side_h(TRACK_H, TRACK_GAP);
