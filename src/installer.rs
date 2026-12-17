@@ -131,7 +131,7 @@ fn do_install(dir: &Path, target: &Path) -> Result<(), String> {
         crate::paths::log("installer: couldn't make the shortcuts");
     }
     // They have luma.exe's icon now: Luma gives them the theme's when it starts.
-    let _ = std::fs::remove_file(icons_dir().join("shown"));
+    let _ = std::fs::remove_file(icon_note(target));
     register(dir, target);
     Ok(())
 }
@@ -200,10 +200,39 @@ pub fn refresh_version() {
 /// Which picture luma.exe's icon is. Add one when assets/luma.ico changes.
 const ICON_ART: u32 = 2;
 
-/// Where the shortcuts' icon in the theme's colours is, and (`shown`) a note
-/// of which icon they have.
+/// Where the shortcuts' icons in the theme's colours are, and a note of which
+/// icon each luma.exe's shortcuts have.
 fn icons_dir() -> PathBuf {
     crate::paths::data_dir().join("icons")
+}
+
+fn hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// A short name for one luma.exe: an installed Luma and another copy share
+/// the data folder, and each has its own shortcuts.
+fn copy_id(exe: &Path) -> String {
+    format!("{:08x}", hash(&exe.display().to_string().to_lowercase()) as u32)
+}
+
+/// Where it's noted which icon `exe`'s shortcuts have.
+fn icon_note(exe: &Path) -> PathBuf {
+    icons_dir().join(format!("{}.shown", copy_id(exe)))
+}
+
+/// A Luma that isn't installed has no Start menu shortcut, and Windows would
+/// show luma.exe's own icon on its taskbar button whatever the theme. With an
+/// app ID of its own, the button shows the window's icon, which is themed.
+/// (The installed one goes without: its button belongs with its shortcuts,
+/// which have no ID.) Before any window opens.
+pub fn set_app_id() {
+    if installed_me().is_some() {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let id = wide(&format!("Evilmanfal.Luma.{}", copy_id(&me)));
+    unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
 }
 
 /// The icon the shortcuts should have, once the theme stops changing.
@@ -212,13 +241,11 @@ static ICON_WORKING: AtomicBool = AtomicBool::new(false);
 
 /// Puts Luma's icon in the theme's colours on its shortcuts: the Start menu's,
 /// the desktop's and one pinned to the taskbar. Windows shows the Start menu
-/// shortcut's icon on an installed app's taskbar button, not the window's.
+/// shortcut's icon on an installed app's taskbar button, not the window's, and
+/// a pinned button always shows the pinned shortcut's.
 /// Also after an update that changed the icon, as Windows keeps the old one.
 /// In the background, and only when they don't have it already.
 pub fn theme_shortcuts(colors: Colors) {
-    if installed_me().is_none() {
-        return;
-    }
     *ICON_WANTED.lock() = Some(colors);
     if ICON_WORKING.swap(true, Ordering::SeqCst) {
         return; // the thread below picks it up
@@ -245,22 +272,24 @@ pub fn theme_shortcuts(colors: Colors) {
     });
 }
 
-/// The icon file's name for `c`: another name for each look, as Windows
-/// caches icons by file.
-fn icon_name(c: &Colors) -> String {
-    let h = format!("{ICON_ART} {c:?}").bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    format!("luma-{h:016x}.ico")
+/// The icon file's name for `c` on `exe`'s shortcuts: another name for each
+/// look, as Windows caches icons by file.
+fn icon_name(exe: &Path, c: &Colors) -> String {
+    format!("{}-{:016x}.ico", copy_id(exe), hash(&format!("{ICON_ART} {c:?}")))
 }
 
 fn give_shortcuts(c: &Colors) -> Result<(), String> {
-    let Some(target) = installed_me() else { return Ok(()) };
+    let target = match installed_me() {
+        Some(t) => t,
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
     let dir = icons_dir();
     // Luma's own colours are in luma.exe.
     let own = *c == Colors::new(crate::ui::theme::BG, crate::ui::theme::ACCENT);
-    let name = icon_name(c);
+    let name = icon_name(&target, c);
     let icon = if own { target.clone() } else { dir.join(&name) };
     let note = format!("{ICON_ART} {}", icon.display());
-    let noted = dir.join("shown");
+    let noted = icon_note(&target);
     if std::fs::read_to_string(&noted).is_ok_and(|n| n == note) && icon.exists() {
         return Ok(());
     }
@@ -298,9 +327,11 @@ fn give_shortcuts(c: &Colors) -> Result<(), String> {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
     let _ = Command::new("ie4uinit.exe").arg("-show").creation_flags(NO_WINDOW).status();
     std::fs::write(&noted, note).map_err(|e| e.to_string())?;
-    // The icons of themes before this one.
+    // This copy's icons of themes before this one.
+    let mine = format!("{}-", copy_id(&target));
     for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        if f.path().extension().is_some_and(|x| x == "ico") && f.file_name().to_string_lossy() != name {
+        let n = f.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&mine) && n != name {
             let _ = std::fs::remove_file(f.path());
         }
     }

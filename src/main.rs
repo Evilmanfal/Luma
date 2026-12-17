@@ -580,6 +580,7 @@ fn main() {
         return;
     }
     installer::refresh_version();
+    installer::set_app_id();
     // (Not left to the window: starting minimized, there may be none for hours.)
     let app = settings::load().app;
     ui::theme::set_custom(&app.custom_theme);
