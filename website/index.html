@@ -77,13 +77,17 @@ nav .links a:hover{color:var(--text)}
 .ring-wrap svg{width:100%;height:100%;overflow:visible}
 .core{transform-origin:150px 150px;animation:pulse 2.4s ease-in-out infinite}
 @keyframes pulse{50%{transform:scale(1.08);filter:brightness(1.25)}}
-.arc{stroke-dasharray:640;stroke-dashoffset:640;animation:draw 2.2s .3s cubic-bezier(.65,0,.35,1) forwards}
-@keyframes draw{to{stroke-dashoffset:150}}
+/* The star flies round the ring and the line follows right behind it: the same
+   time and easing for both, and the star turns as far as the line is long
+   (the path's pathLength is 100; a little past it, so no dot shows first). */
+.arc{stroke-dasharray:100 200;stroke-dashoffset:101;animation:draw 2.2s .3s cubic-bezier(.65,0,.35,1) forwards}
+@keyframes draw{to{stroke-dashoffset:0}}
 .orbit{transform-origin:150px 150px;animation:spin 14s linear infinite}
 .orbit.rev{animation-duration:22s;animation-direction:reverse}
 @keyframes spin{to{transform:rotate(360deg)}}
-.star{transform-origin:150px 150px;animation:starIn 2.2s .3s cubic-bezier(.65,0,.35,1) both}
-@keyframes starIn{from{transform:rotate(-250deg);opacity:0}30%{opacity:1}to{transform:rotate(0)}}
+.star{transform-origin:150px 150px;animation:starIn 2.2s .3s cubic-bezier(.65,0,.35,1) both,starShow .3s .1s both}
+@keyframes starIn{from{transform:rotate(-244.7deg)}to{transform:rotate(0)}}
+@keyframes starShow{from{opacity:0}to{opacity:1}}
 .rec{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--soft);
   padding:7px 14px;border:1px solid var(--border);border-radius:999px;background:color-mix(in srgb,var(--surface) 70%,transparent)}
 .rec i{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);animation:blink 1.2s infinite}
@@ -238,7 +242,7 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
         <circle cx="150" cy="150" r="150" fill="url(#haloG)"/>
         <g class="orbit"><circle cx="150" cy="150" r="128" fill="none" stroke="#ffffff10" stroke-dasharray="2 10"/></g>
         <g class="orbit rev"><circle cx="150" cy="150" r="96" fill="none" stroke="#ffffff14"/><circle cx="246" cy="150" r="3" fill="var(--accent)"/></g>
-        <path class="arc" d="M 105 55 A 102 102 0 1 0 252 150" fill="none" stroke="url(#arcG)" stroke-width="16" stroke-linecap="round" transform="rotate(-10 150 150)"/>
+        <path class="arc" pathLength="100" d="M 252 150 A 102 102 0 1 1 105 55" fill="none" stroke="url(#arcG)" stroke-width="16" stroke-linecap="round" transform="rotate(-10 150 150)"/>
         <g class="core"><circle cx="150" cy="150" r="46" fill="#ff5a3c" filter="url(#blur)" opacity=".7"/><circle cx="150" cy="150" r="38" fill="url(#coreG)"/></g>
         <g class="star"><path d="M100 18l9 20 22 3-16 15 4 22-19-11-19 11 4-22-16-15 22-3z" fill="#fff6ea" style="filter:drop-shadow(0 0 10px #ffd9a8)"/></g>
       </svg>
