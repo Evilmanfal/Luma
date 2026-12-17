@@ -1898,12 +1898,14 @@ impl AppView {
                 let no_space = request.trigger == "session" && std::mem::take(&mut self.ended_for_space);
                 let what = match request.trigger.as_str() {
                     "bookmark" => "Bookmark saved",
-                    "session" if no_space => "Disk almost full: recording stopped",
+                    "session" if no_space => "Disk almost full",
                     "session" => "Full recording saved",
                     _ => "Clip saved",
                 };
                 let game = if request.game.is_empty() { "Desktop".to_string() } else { request.game.clone() };
-                let detail = if auto {
+                let detail = if no_space {
+                    "Recording stopped and saved".to_string()
+                } else if auto {
                     format!("{} · auto-clip", request.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", "))
                 } else if !request.title.is_empty() {
                     request.title.clone()
