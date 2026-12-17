@@ -14,6 +14,7 @@ mod images;
 pub mod mark;
 pub mod icons;
 mod medal_page;
+mod report_page;
 mod scroller;
 mod settings_page;
 mod shortcuts;
@@ -239,6 +240,8 @@ pub struct AppView {
     pub rebinding: Option<settings_page::HotkeyField>,
     /// The "Get started" step showing.
     welcome: Option<usize>,
+    /// Settings → Bug Reports & Logs.
+    report: report_page::ReportForm,
     pub clips_dir_input: Entity<TextInput>,
     pub custom_game_input: Entity<TextInput>,
     pub file_name_input: Entity<TextInput>,
@@ -538,6 +541,7 @@ impl AppView {
             uploads: Vec::new(),
             trim_choice: None,
             rebinding: None,
+            report: report_page::ReportForm::new(cx),
             clips_dir_input,
             custom_game_input,
             file_name_input,

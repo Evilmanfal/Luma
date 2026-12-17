@@ -53,15 +53,20 @@ pub fn default_clips_dir() -> PathBuf {
     home.join("Videos").join("Luma")
 }
 
+/// Luma's log, and the one before it.
+pub const LOG: &str = "luma.log";
+pub const OLD_LOG: &str = "luma.old.log";
+
 /// Appends a line to `%LOCALAPPDATA%\Luma\luma.log` (release builds have no console).
 pub fn log(msg: impl AsRef<str>) {
     use std::io::Write;
     let msg = msg.as_ref();
     eprintln!("{msg}");
-    let path = data_dir().join("luma.log");
-    // Keep the log small: start over past 1 MB.
+    let path = data_dir().join(LOG);
+    // Keep the log small: start over past 1 MB. The full one is kept until
+    // the next is: a problem is often only noticed days later.
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&path, data_dir().join(OLD_LOG));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}] {msg}", unix_now());

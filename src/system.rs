@@ -108,3 +108,11 @@ pub fn process_memory() -> Option<(usize, usize)> {
         Some((c.PrivateUsage, c.WorkingSetSize))
     }
 }
+
+/// The PC's memory, in whole GB.
+pub fn memory_gb() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
+    Some((m.ullTotalPhys as f64 / (1u64 << 30) as f64).round() as u64)
+}

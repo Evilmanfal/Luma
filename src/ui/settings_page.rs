@@ -157,6 +157,7 @@ fn section_body(this: &mut AppView, sec: Section, wide: bool, window: &mut Windo
             note_found("Troubleshooting", "", true);
             parts(w, vec![(super::whats_new::HISTORY, notes), ("Troubleshooting", advanced(this, cx))])
         }
+        Section::Reports => parts(super::report_page::page(this, cx), vec![]),
     }
 }
 
@@ -499,6 +500,7 @@ pub enum Section {
     Alerts,
     Medal,
     App,
+    Reports,
 }
 
 /// The sidebar: each section, and the small label above the first of each group.
@@ -513,6 +515,7 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Alerts, "Alerts and overlay", "General"),
     (Section::Medal, "Medal", ""),
     (Section::App, "App", ""),
+    (Section::Reports, "Bug Reports & Logs", ""),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -536,7 +539,7 @@ fn subhead(text: &str) -> Div {
     find_mark(div().pt(px(20.)).pb(px(10.)).child(section(text.to_string())), text)
 }
 
-fn group(name: &str) -> Div {
+pub(super) fn group(name: &str) -> Div {
     note_found(name, "", true);
     div().flex().flex_col().mb(px(28.)).when(!name.is_empty(), |d| d.child(find_mark(div().pb(px(12.)).child(section(name.to_string())), name)))
 }
@@ -925,7 +928,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 fn side_for(this: &AppView, sec: Section) -> Option<Div> {
     let s = &this.settings;
     Some(match sec {
-        Section::Recorder => return None,
+        Section::Recorder | Section::Reports => return None,
         Section::Audio => {
             let a = &s.audio;
             let tracks = if a.separate_tracks && a.microphone && a.system_audio { 2 } else if a.system_audio || a.microphone { 1 } else { 0 };
@@ -3039,9 +3042,6 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(setting_row("Get started", "The first steps from when Luma was new").child(button("welcome-again", "Show again").on_click(cx.listener(|this, _, _, cx| {
                     this.welcome = Some(0);
                     cx.notify();
-                }))))
-                .child(setting_row("Logs", "What Luma did, for troubleshooting").child(button("logs", "Open log").on_click(cx.listener(|_, _, _, _| {
-                    crate::win::shell_open(&crate::paths::data_dir().join("luma.log").to_string_lossy());
                 }))))
                 .child(setting_row("App data folder", "Settings, clip list, thumbnails").child(button("datadir", "Open folder").on_click(cx.listener(|_, _, _, _| {
                     crate::win::shell_open(&crate::paths::data_dir().to_string_lossy());

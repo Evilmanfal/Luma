@@ -19,9 +19,11 @@ mod medal;
 mod medal_local;
 mod overlay;
 mod paths;
+mod report;
 mod settings;
 mod sounds;
 mod system;
+mod text_area;
 mod text_input;
 mod tray;
 mod ui;
@@ -590,6 +592,7 @@ fn main() {
     let hidden = args.iter().any(|a| a == "--minimized");
     Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
+        text_area::bind_keys(cx);
         // Inter Tight (SIL Open Font License, assets/fonts/OFL.txt), built into the exe.
         let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
             std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/InterTight-Regular.ttf")),

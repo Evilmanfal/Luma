@@ -1,0 +1,23 @@
+name = "luma-reports"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+
+[vars]
+REPO = "Evilmanfal/Luma-reports"
+
+# Hourly, a few at a time: deletes logs older than 30 days.
+[triggers]
+crons = ["17 * * * *"]
+
+# Reports a minute: from one sender, and from everyone.
+[[ratelimits]]
+name = "PER_SENDER"
+namespace_id = "1001"
+simple = { limit = 3, period = 60 }
+
+[[ratelimits]]
+name = "EVERYONE"
+namespace_id = "1002"
+simple = { limit = 20, period = 60 }
+
+# The key is a secret, never in this file: `wrangler secret put GITHUB_TOKEN`.
