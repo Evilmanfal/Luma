@@ -426,6 +426,24 @@ pub fn field(input: impl IntoElement) -> Div {
 /// A unix time as a local calendar date (year, month 1-12, day), daylight
 /// saving included (Windows does the conversion).
 pub fn local_date(unix: i64) -> (i32, u32, u32) {
+    thread_local! {
+        /// Dates worked out already, by quarter of an hour (no time zone
+        /// changes its date or clock inside one), and since when: forgotten
+        /// after a minute, as the PC's time zone can change. The Clips page
+        /// asks for every clip's on each frame.
+        static KNOWN: std::cell::RefCell<(Option<std::time::Instant>, std::collections::HashMap<i64, (i32, u32, u32)>)> = Default::default();
+    }
+    KNOWN.with(|k| {
+        let (since, known) = &mut *k.borrow_mut();
+        if since.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            *since = Some(std::time::Instant::now());
+            known.clear();
+        }
+        *known.entry(unix.div_euclid(900)).or_insert_with(|| date_from_windows(unix))
+    })
+}
+
+fn date_from_windows(unix: i64) -> (i32, u32, u32) {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;

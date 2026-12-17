@@ -78,23 +78,30 @@ fn small_tag(text: impl Into<SharedString>) -> Div {
 /// The clips the Clips page shows (game filter, favourites, search), in the
 /// order picked in the View dropdown.
 fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
+    shown_places(this, cx).into_iter().map(|i| &this.library.clips[i]).collect()
+}
+
+/// The same, as places in the library's list: the page is drawn many times a
+/// second, and only the clips on screen are worth a copy.
+fn shown_places(this: &AppView, cx: &gpui::App) -> Vec<usize> {
     let query = this.search.read(cx).text().to_lowercase();
-    let mut list: Vec<&Clip> = this
+    let mut list: Vec<(usize, &Clip)> = this
         .library
         .clips
         .iter()
-        .filter(|c| this.filter_games.is_empty() || this.filter_games.contains(&c.game))
-        .filter(|c| !this.favorites_only || c.favorite)
-        .filter(|c| !this.external_only || this.library.is_external(c))
-        .filter(|c| this.filter_group.as_ref().is_none_or(|g| c.groups.contains(g)))
-        .filter(|c| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+        .enumerate()
+        .filter(|(_, c)| this.filter_games.is_empty() || this.filter_games.contains(&c.game))
+        .filter(|(_, c)| !this.favorites_only || c.favorite)
+        .filter(|(_, c)| !this.external_only || this.library.is_external(c))
+        .filter(|(_, c)| this.filter_group.as_ref().is_none_or(|g| c.groups.contains(g)))
+        .filter(|(_, c)| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
     match Sort::of(this) {
-        Sort::Newest => list.sort_by(|a, b| b.created.cmp(&a.created)),
-        Sort::Oldest => list.sort_by_key(|c| c.created),
-        Sort::Largest => list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+        Sort::Newest => list.sort_by_key(|(_, c)| std::cmp::Reverse(c.created)),
+        Sort::Oldest => list.sort_by_key(|(_, c)| c.created),
+        Sort::Largest => list.sort_by_key(|(_, c)| std::cmp::Reverse(c.size_bytes)),
     }
-    list
+    list.into_iter().map(|(i, _)| i).collect()
 }
 
 /// The Clips page's order.
@@ -151,7 +158,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let viewport = window.viewport_size();
     let viewport_h = f32::from(viewport.height);
     show_preview_frame(this, window);
-    let shown: Vec<Clip> = shown_clips(this, cx).into_iter().cloned().collect();
+    let shown = shown_places(this, cx);
 
     // The page's content width, inside its side padding.
     let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
@@ -194,7 +201,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .as_ref()
             .and_then(|p| recent.iter().find(|c| &c.path == p))
             .cloned()
-            .or_else(|| shown.iter().reduce(|a, b| if b.created > a.created { b } else { a }).cloned())
+            .or_else(|| shown.iter().map(|&i| &this.library.clips[i]).reduce(|a, b| if b.created > a.created { b } else { a }).cloned())
     };
     this.hero_path = newest.as_ref().map(|c| c.path.clone());
     let open = this.popout.clone();
@@ -1047,7 +1054,7 @@ fn tile_meta(c: &Clip) -> Div {
         .children(size.map(|s| div().flex_none().flex().child(dot()).child(s)))
 }
 
-fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         if this.library.clips.is_empty() {
             return muted("No clips yet.").into_any_element();
@@ -1083,13 +1090,13 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
     // Sorted by date: a heading each time the month changes, then its rows.
     // Sorted by size: just rows.
     let by_date = Sort::of(this).by_date();
-    let shown_all = shown;
+    let month_of = |this: &AppView, i: usize| -> (i32, u32) { let (y, m, _) = local_date(this.library.clips[shown[i]].created); (y, m) };
     let mut items: Vec<Item> = Vec::new();
     let mut i = 0;
     while i < shown.len() {
-        let (y, m, _) = local_date(shown[i].created);
+        let (y, m) = month_of(this, i);
         let mut j = i;
-        while j < shown.len() && (!by_date || { let (y2, m2, _) = local_date(shown[j].created); (y2, m2) == (y, m) }) {
+        while j < shown.len() && (!by_date || month_of(this, j) == (y, m)) {
             j += 1;
         }
         if by_date {
@@ -1107,7 +1114,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
     this.clips_ui.rows = items.iter().filter_map(|it| if let Item::Row(r) = it { Some(r.clone()) } else { None }).collect();
     // The keys moved the ring: scroll just enough to show its clip.
     if std::mem::take(&mut this.clips_ui.reveal) {
-        let at = this.clips_ui.focus.as_ref().and_then(|f| shown.iter().position(|c| &c.path == f));
+        let at = this.clips_ui.focus.as_ref().and_then(|f| shown.iter().position(|&i| &this.library.clips[i].path == f));
         let item = at.and_then(|i| items.iter().position(|it| matches!(it, Item::Row(r) if r.contains(&i))));
         if let (Some(item), Some(top)) = (item, this.scroll.grid_top.get()) {
             let y: f32 = heights[..item].iter().sum::<f32>() + item as f32 * GAP;
@@ -1143,8 +1150,8 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
             let mut y = top;
             for (it, h) in items.iter().zip(&heights) {
                 if let Item::Row(r) = it {
-                    for (k, c) in shown[r.clone()].iter().enumerate() {
-                        cells.push((c.path.clone(), [gx + k as f32 * (tile_w + GAP), y, tile_w, row_h]));
+                    for (k, &i) in shown[r.clone()].iter().enumerate() {
+                        cells.push((this.library.clips[i].path.clone(), [gx + k as f32 * (tile_w + GAP), y, tile_w, row_h]));
                     }
                 }
                 y += h + GAP;
@@ -1188,7 +1195,7 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
                         .h(px(HEAD_H))
                         .flex()
                         .items_end()
-                        .children(month_select(this, month, *n, shown_all, cx))
+                        .children(month_select(this, month, *n, shown, cx))
                         .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
                         .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1202,10 +1209,10 @@ fn strip(this: &mut AppView, shown: &[Clip], shape: GridShape, hero: Option<&std
             }
             Item::Row(r) => r.clone(),
         };
-        let row = &shown[range];
+        let row: Vec<Clip> = shown[range].iter().map(|&i| this.library.clips[i].clone()).collect();
         let mut r = div().flex().gap(px(14.));
         let selecting = this.select_mode;
-        for c in row {
+        for c in &row {
             let ringed = this.clips_ui.ring && this.clips_ui.focus.as_ref() == Some(&c.path);
             let mark = upload_mark(this, c);
             let picked = selecting && this.picked.contains(&c.path);
@@ -1610,7 +1617,7 @@ const MONTH_PICK_ROOM: f32 = 32.;
 /// while the mouse is on that month (or while picking clips), pushing the
 /// name to the right, and picks the whole month. It shrinks away the same
 /// way, the name sliding back.
-fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx: &mut Context<AppView>) -> Option<AnyElement> {
+fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[usize], cx: &mut Context<AppView>) -> Option<AnyElement> {
     use gpui::{Animation, AnimationExt};
     let visible = this.select_mode || this.clips_ui.hover_month == Some(month);
     let time = std::time::Duration::from_millis(if super::perf_mode() { 1 } else if visible { 280 } else { 200 });
@@ -1632,7 +1639,7 @@ fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[Clip], cx:
     if !visible && since.elapsed() >= time {
         return None;
     }
-    let all = n > 0 && shown.iter().filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).all(|c| this.picked.contains(&c.path));
+    let all = n > 0 && shown.iter().map(|&i| &this.library.clips[i]).filter(|c| { let (y, m, _) = local_date(c.created); (y, m) == month }).all(|c| this.picked.contains(&c.path));
     let circle = div()
         .id(SharedString::from(format!("month-sel-{}-{}", month.0, month.1)))
         .size_full()

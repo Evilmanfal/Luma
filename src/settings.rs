@@ -620,8 +620,9 @@ pub fn save(s: &Settings) {
     let p = path();
     if let Ok(json) = serde_json::to_vec_pretty(s) {
         let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, p);
+        // A failed save (the file locked, the disk full) is logged, not silent.
+        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &p)) {
+            crate::paths::log(format!("settings: couldn't save {}: {e}", p.display()));
         }
     }
 }
