@@ -169,7 +169,7 @@ h2 em{font-style:normal;color:var(--muted)}
 .stat > span{color:var(--muted);font-size:15px}
 
 /* themes horizontal scroll */
-.themes{height:400vh}
+.themes{height:260vh}
 .themes .stick{position:sticky;top:0;height:100svh;display:grid;grid-template-columns:minmax(0,1fr);align-content:center;gap:48px;overflow:hidden}
 .rail{display:flex;gap:24px;padding-left:24px;will-change:transform}
 .tcard{flex:0 0 340px;height:min(420px,52vh);border-radius:28px;padding:26px;display:flex;flex-direction:column;justify-content:space-between;
@@ -183,6 +183,11 @@ h2 em{font-style:normal;color:var(--muted)}
 .tcard .sw{display:flex;gap:6px}
 .tcard .sw i{width:22px;height:22px;border-radius:50%;border:2px solid #0004}
 .tcard .tag{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;opacity:.6}
+.tcard.more{background:#121214;border:1px dashed #ffffff30}
+.tcard.more .dots{display:flex;flex-wrap:wrap;gap:10px}
+.tcard.more .dots i{width:38px;height:38px;border-radius:50%}
+.tcard.more h4{line-height:1.1}
+.tcard.more p{margin-top:12px;color:var(--soft);font-size:15px}
 
 /* final */
 .final{min-height:100svh;display:grid;place-items:center;text-align:center;padding:120px 24px;overflow:hidden}
@@ -382,21 +387,26 @@ const fr = [...frames.children];
 const swaps = [...$('#swap').children];
 
 /* themes */
+// A few well-known ones; the last card stands for the rest (their accents).
 const themes = [
   ['Luma','#0a0a0b','#ff5a3c','#f4f1ec','#f2c14e','Default'],['Cyberpunk','#0a0a10','#f5e60f','#f2f0e6','#19e3f0','Pack'],
-  ['Samurai','#0f0c0b','#e8443a','#f3ece0','#e0b04a','Pack'],['Anime','#150f19','#ff8fbd','#fbf1f6','#8fd0ff','Pack'],
-  ['Noir','#0a0a0a','#e63946','#f2f2f2','#a8a8a8','Pack'],['Tokyo Night','#16161e','#7aa2f7','#c0caf5','#e0af68','Editor'],
-  ['Dracula','#21222c','#bd93f9','#f8f8f2','#ff5555','Editor'],['Catppuccin Mocha','#181825','#cba6f7','#cdd6f4','#f9e2af','Editor'],
-  ['One Dark Pro','#21252b','#61afef','#d7dae0','#e5c07b','Editor'],['Monokai Pro','#221f22','#ffd866','#fcfcfa','#ff6188','Editor'],
-  ['Night Owl','#011627','#82aaff','#d6deeb','#ecc48d','Editor'],['GitHub Dark','#0d1117','#2f81f7','#e6edf3','#d29922','Editor'],
-  ['Material','#263238','#80cbc4','#eeffff','#ffcb6b','Editor'],
+  ['One Dark Pro','#21252b','#61afef','#d7dae0','#e5c07b','Editor'],['Dracula','#21222c','#bd93f9','#f8f8f2','#ff5555','Editor'],
+  ['GitHub Dark','#0d1117','#2f81f7','#e6edf3','#d29922','Editor'],['Tokyo Night','#16161e','#7aa2f7','#c0caf5','#e0af68','Editor'],
+  ['More in Luma.','#0a0a0b','#ff5a3c','#f4f1ec','#f2c14e','More'],
 ];
-$('#rail').innerHTML = themes.map(([n,bg,ac,tx,g,tag]) => `
+const others = ['#e8443a','#ff8fbd','#e63946','#cba6f7','#ffd866','#82aaff','#80cbc4'];
+const moreCard = `
+  <div class="tcard more" style="--c:#ff5a3c">
+    <div><div class="tag">+${others.length} more</div></div>
+    <div class="dots">${others.map(c => `<i style="background:${c}"></i>`).join('')}</div>
+    <div><h4>Check out more themes in Luma</h4><p>Or make one in your own colors.</p></div>
+  </div>`;
+$('#rail').innerHTML = themes.slice(0, -1).map(([n,bg,ac,tx,g,tag]) => `
   <div class="tcard" style="--c:${ac};background:linear-gradient(160deg,${bg},color-mix(in srgb,${bg} 75%,${ac}));color:${tx}">
     <div><div class="tag">${tag}</div></div>
     <div class="mock"><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <div><h4>${n}</h4><div class="sw" style="margin-top:12px"><i style="background:${bg}"></i><i style="background:${ac}"></i><i style="background:${g}"></i><i style="background:${tx}"></i></div></div>
-  </div>`).join('');
+  </div>`).join('') + moreCard;
 const tcards = [...document.querySelectorAll('.tcard')];
 // Every theme name sits in the same grid cell, so the line never changes height.
 $('#themeName').insertAdjacentHTML('beforeend', themes.map(t => `<span>${t[0]}</span>`).join(''));
