@@ -8,6 +8,7 @@ pub mod inputs;
 mod join;
 pub mod kbm;
 pub mod mf;
+pub mod mic_watch;
 pub mod mp4;
 pub mod mux;
 pub mod ring;
@@ -67,6 +68,9 @@ pub struct StartConfig {
     pub audio: Audio,
     pub source: Source,
     pub game: String,
+    /// This PC's mic was heard before: it's recorded from the moment it's
+    /// there, even when it isn't yet (a headset still to be turned on).
+    pub has_mic: bool,
     /// The game's process (for "game audio only").
     pub game_pid: Option<u32>,
     /// Seconds the replay buffer holds.
@@ -402,7 +406,8 @@ impl Recorder {
         let a = &cfg.audio;
         // Game and mic mixed into one track: the only one, or first before
         // their own (most players only play the first).
-        let mixed = a.system_audio && a.microphone && [AudioSource::System, AudioSource::Mic].into_iter().all(|s| audio::available(s).is_ok());
+        let there = |s| (s == AudioSource::Mic && cfg.has_mic) || audio::available(s).is_ok();
+        let mixed = a.system_audio && a.microphone && there(AudioSource::System) && there(AudioSource::Mic);
         let single = mixed && !a.separate_tracks;
         let mix = mixed.then(Default::default);
         let configs = [
@@ -442,9 +447,13 @@ impl Recorder {
                 continue;
             }
             let src = acfg.source;
+            shared.here.store(false, Ordering::Relaxed);
+            shared.raw_peak.store(0, Ordering::Relaxed);
             if let Err(e) = audio::available(src) {
                 crate::paths::log(format!("no {src:?} audio device: {e:#}"));
-                continue;
+                if !there(src) {
+                    continue;
+                }
             }
             {
                 // (In single-track mode the mic has no track of its own.)

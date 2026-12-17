@@ -380,6 +380,8 @@ pub struct Overlay {
     pub corner: String,
     /// Show a "Recording" notice when the buffer starts.
     pub show_recording_start: bool,
+    /// Say so when your mic isn't being recorded (see `mic_watch`).
+    pub mic_warning: bool,
     /// Medal's keyboard & mouse overlay: the keys and mouse buttons you press, drawn into your clips.
     pub input_overlay: bool,
     /// Where it goes: "top-left", "top-right", "bottom-left", "bottom-right".
@@ -394,6 +396,7 @@ impl Default for Overlay {
             inject_allow: Vec::new(),
             corner: "top-right".into(),
             show_recording_start: true,
+            mic_warning: true,
             input_overlay: true,
             input_corner: "bottom-left".into(),
         }
@@ -513,6 +516,8 @@ pub struct App {
     pub welcomed: bool,
     /// The newest version whose What's new sheet was shown (empty: none yet).
     pub seen_version: String,
+    /// Luma has heard a mic on this PC.
+    pub has_mic: bool,
 }
 
 /// Luma's own colours, the custom theme's starting point.
@@ -551,6 +556,7 @@ impl Default for App {
             custom_theme: default_custom_theme(),
             welcomed: true,
             seen_version: String::new(),
+            has_mic: false,
         }
     }
 }

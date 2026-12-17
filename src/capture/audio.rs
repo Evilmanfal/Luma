@@ -41,6 +41,11 @@ pub struct AudioShared {
     pub volume: AtomicU32,
     /// Push-to-talk key (0 = always on).
     pub ptt_vk: AtomicU32,
+    /// The device is open and being recorded.
+    pub here: AtomicBool,
+    /// The loudest it was (millionths) since someone looked, as it came from
+    /// the device: before the volume, push-to-talk and noise settings.
+    pub raw_peak: AtomicU32,
     pub device_name: Mutex<String>,
 }
 
@@ -50,6 +55,8 @@ impl AudioShared {
             level: AtomicU32::new(0),
             volume: AtomicU32::new((volume * 100.0) as u32),
             ptt_vk: AtomicU32::new(ptt_vk),
+            here: AtomicBool::new(false),
+            raw_peak: AtomicU32::new(0),
             device_name: Mutex::new(String::new()),
         }
     }
@@ -861,6 +868,11 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                     crate::paths::log(format!("{source:?} audio: lost {} ({e:#})", shared.device_name.lock()));
                     lost = true;
                 }
+            }
+            shared.here.store(!lost, Ordering::Relaxed);
+            if source == AudioSource::Mic {
+                let peak = stereo.iter().fold(0f32, |m, s| m.max(s[0].abs()).max(s[1].abs()));
+                shared.raw_peak.fetch_max((peak.min(1.0) * 1e6) as u32, Ordering::Relaxed);
             }
             at48.clear();
             if !stereo.is_empty() {

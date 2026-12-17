@@ -85,6 +85,7 @@ pub struct AppView {
     tray: Option<Tray>,
     /// Luma's icon in the theme's colours, on the window and in the tray.
     themed_icon: crate::tray::ThemedIcon,
+    mic_watch: crate::capture::mic_watch::MicWatch,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -458,6 +459,7 @@ impl AppView {
             overlay,
             tray: None,
             themed_icon: crate::tray::ThemedIcon::new(),
+            mic_watch: Default::default(),
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -997,6 +999,35 @@ impl AppView {
             None => None,
         };
         crate::discord::set(p);
+    }
+
+    /// Says so when the mic that should be in the recording isn't (once a
+    /// second, from `tick`).
+    fn watch_mic(&mut self) {
+        use crate::capture::mic_watch::{is_sound, Trouble};
+        let a = &self.settings.audio;
+        let mic = &self.recorder.mic;
+        let recording = self.recorder.is_recording() && a.microphone && a.mic_volume > 0.0;
+        let peak = mic.raw_peak.swap(0, Ordering::Relaxed) as f32 / 1e6;
+        let trouble = self.mic_watch.second(recording, mic.here.load(Ordering::Relaxed), peak, self.settings.app.has_mic);
+        if recording && is_sound(peak) && !self.settings.app.has_mic {
+            self.settings.app.has_mic = true;
+            settings::save(&self.settings);
+        }
+        let Some(trouble) = trouble else { return };
+        crate::paths::log(format!("the mic isn't being recorded: {trouble:?}"));
+        if !self.settings.overlay.mic_warning {
+            return;
+        }
+        let (title, detail) = match trouble {
+            Trouble::Gone => ("Your mic isn't being recorded", "Is it plugged in and turned on?"),
+            Trouble::Silent => ("Your mic is silent", "Nothing from it so far. Is it muted?"),
+        };
+        if self.settings.overlay.window_overlay {
+            self.overlay.warn(title, detail);
+        } else if let Some(t) = &self.tray {
+            t.notify(title, detail);
+        }
     }
 
     fn apply_system_settings(&self) {
@@ -1601,6 +1632,7 @@ impl AppView {
                 audio: self.settings.audio.clone(),
                 source,
                 game: game_name,
+                has_mic: self.settings.app.has_mic,
                 game_pid: self.game.as_ref().filter(|_| game_allowed).map(|g| g.pid),
                 keep_secs: keep,
             });
@@ -1655,6 +1687,7 @@ impl AppView {
         if self.ticks % 30 == 15 {
             self.push_to_medal(cx);
         }
+        self.watch_mic();
         // Low disk space (checked every minute, warned at most every 10 minutes).
         if self.ticks % 60 == 1 {
             if let Some(free) = crate::system::free_space(self.settings.clips_dir()) {

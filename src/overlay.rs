@@ -106,6 +106,11 @@ impl Overlay {
         self.show(title.into(), detail.into(), Style::Plain, 3000);
     }
 
+    /// Something to do something about: up for longer.
+    pub fn warn(&self, title: impl Into<String>, detail: impl Into<String>) {
+        self.show(title.into(), detail.into(), Style::Plain, 8000);
+    }
+
     /// A saved clip. Returns the notice's id, for `thumb`.
     pub fn clip(&self, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) -> u64 {
         self.show(title.into(), detail.into(), Style::Clip { length: length.into() }, 4000)

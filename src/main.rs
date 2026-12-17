@@ -108,7 +108,7 @@ fn record_test(args: &[String]) {
     };
     let (rec, rx) = capture::Recorder::new(&s.audio);
     rec.video.input_overlay.store(s.overlay.input_overlay_code(), std::sync::atomic::Ordering::Relaxed);
-    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, keep_secs: secs as u32 * 2 + 5 });
+    rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source, game: "Test".into(), game_pid: None, has_mic: false, keep_secs: secs as u32 * 2 + 5 });
     let mut saving = None;
     // `--session`: a full-length recording started right away (as the hotkey
     // does when nothing was recording yet), stopped after `secs`.
@@ -142,7 +142,7 @@ fn record_test(args: &[String]) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             state("back");
-            rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::Window(h), game: "Test".into(), game_pid: None, keep_secs: secs as u32 + 5 });
+            rec.start(&capture::StartConfig { rec: s.recording.clone(), audio: s.audio.clone(), source: capture::d3d::Source::Window(h), game: "Test".into(), game_pid: None, has_mic: false, keep_secs: secs as u32 + 5 });
             println!("after: {:.1} s in the buffer", rec.buffered_secs());
             std::thread::sleep(std::time::Duration::from_secs(secs));
             secs * 2

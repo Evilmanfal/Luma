@@ -2568,6 +2568,9 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             t.settings.overlay.window_overlay = !t.settings.overlay.window_overlay
         }))
         .child(switch("ov-start", "Show when recording starts", "", ov.show_recording_start, cx, |t| t.settings.overlay.show_recording_start = !t.settings.overlay.show_recording_start))
+        .child(switch("ov-mic", "Warn when your mic isn't recorded", "When it's unplugged or turned off while recording, or silent since the start, like when it's muted", ov.mic_warning, cx, |t| {
+            t.settings.overlay.mic_warning = !t.settings.overlay.mic_warning
+        }))
         .child(setting_row("Position", "").child(choices(
             "corner",
             crate::overlay::corner_index(&ov.corner),
