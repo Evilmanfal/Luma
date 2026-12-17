@@ -571,11 +571,14 @@ pub struct ClipsView {
     pub hide_recent: bool,
     /// The big clip and "Recent" are both hidden: the page starts with the grid.
     pub hide_top: bool,
+    /// Clips start again when they reach their end (the loop button in the
+    /// popout and the editor).
+    pub loop_play: bool,
 }
 
 impl Default for ClipsView {
     fn default() -> Self {
-        ClipsView { autoplay_big: true, autoplay_hover: true, sort: "newest".into(), large_grid: false, hide_recent: false, hide_top: false }
+        ClipsView { autoplay_big: true, autoplay_hover: true, sort: "newest".into(), large_grid: false, hide_recent: false, hide_top: false, loop_play: false }
     }
 }
 

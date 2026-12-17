@@ -213,16 +213,25 @@ impl Editor {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             let alive = this
                 .update(cx, |this, cx| {
+                    // (Not the Medal feed's posts: they have no loop button.)
+                    let again = this.settings.clips.loop_play && (this.page == Page::Editor || (this.page == Page::Clips && this.popout.is_some()));
                     let Some(ed) = this.editor.as_mut().filter(|e| e.uid == uid) else { return false };
                     let mut redraw = ed.seq.load(Ordering::Relaxed) != ed.shown_seq || ed.export.is_some();
                     if ed.playing {
                         ed.picture_arrived();
                         if let Some((at, from)) = ed.play_from {
                             ed.position = from + at.elapsed().as_secs_f64() * ed.speed;
-                            if ed.position >= ed.end {
-                                ed.pause();
-                                ed.position = ed.end;
-                            } else if let Some(&(_, b)) = ed.cuts.iter().find(|(a, b)| ed.position >= *a && ed.position < *b) {
+                            let cut = ed.cuts.iter().find(|(a, b)| ed.position >= *a && ed.position < *b).map(|c| c.1);
+                            // The end, or a cut that runs up to it.
+                            if ed.position >= ed.end || cut.is_some_and(|b| b >= ed.end) {
+                                match loop_start(&ed.keep()).filter(|_| again) {
+                                    Some(t) => ed.seek_play(t),
+                                    None => {
+                                        ed.pause();
+                                        ed.position = ed.end;
+                                    }
+                                }
+                            } else if let Some(b) = cut {
                                 ed.seek_play(b);
                             }
                         }
@@ -562,6 +571,37 @@ impl Drop for Editor {
     }
 }
 
+/// Where a looping clip starts again: its first part that isn't cut. None
+/// when there's next to nothing left to play (it would restart non-stop).
+fn loop_start(keep: &[(f64, f64)]) -> Option<f64> {
+    let length: f64 = keep.iter().map(|(a, b)| b - a).sum();
+    keep.first().filter(|_| length >= 0.2).map(|p| p.0)
+}
+
+/// The button that makes clips play over and over, lit while it's on. One
+/// setting for the popout and the editor, kept for next time.
+pub fn loop_button(id: &'static str, size: f32, on: bool, cx: &mut Context<AppView>) -> gpui::Stateful<gpui::Div> {
+    let tip = if on { "Loop is on: the clip starts again at its end" } else { "Loop: play the clip over and over" };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded(px(10.))
+        .bg(if on { rgba(ACCENT << 8 | 0x38) } else { rgba(0xf4f1ec24) })
+        .cursor_pointer()
+        .hover(move |s| s.bg(if on { rgba(ACCENT << 8 | 0x55) } else { rgba(0xf4f1ec3a) }))
+        .child(icon("repeat", (size * 0.41).round(), rgb(if on { ACCENT_HOVER } else { TEXT })))
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings.clips.loop_play = !this.settings.clips.loop_play;
+            crate::settings::save(&this.settings);
+            cx.notify();
+        }))
+}
+
 fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>, fps: f64) {
     let Ok(mut reader) = FrameReader::open_scaled(&path, PLAYER_WIDTH) else { return };
     // When playback (re)started, from where, and at what speed.
@@ -704,6 +744,8 @@ unsafe impl Send for Output {}
 /// every Play made the sound start that long after the picture. It's opened
 /// once (when Luma starts) and handed from one play to the next.
 static SPARE_OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+/// How many plays have the speakers now.
+static OUTPUTS_IN_USE: AtomicU64 = AtomicU64::new(0);
 
 /// The default sound device's id.
 unsafe fn default_output_id() -> anyhow::Result<(windows::Win32::Media::Audio::IMMDevice, String)> {
@@ -748,13 +790,22 @@ unsafe fn open_output(dev: &windows::Win32::Media::Audio::IMMDevice, device: Str
 /// still the same, else freshly opened (slow on some PCs).
 unsafe fn take_output() -> anyhow::Result<Output> {
     let (dev, id) = default_output_id()?;
-    let spare = SPARE_OUTPUT.lock().take();
-    if let Some(o) = spare {
-        if o.device == id {
-            return Ok(o);
+    // A clip that jumps or starts again: the play before was told to stop only
+    // just now, and hands its speakers over within a few milliseconds.
+    let until = Instant::now() + Duration::from_millis(80);
+    let spare = loop {
+        let spare = SPARE_OUTPUT.lock().take();
+        if spare.is_some() || OUTPUTS_IN_USE.load(Ordering::Relaxed) == 0 || Instant::now() >= until {
+            break spare;
         }
-    }
-    open_output(&dev, id)
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let out = match spare {
+        Some(o) if o.device == id => o,
+        _ => open_output(&dev, id)?,
+    };
+    OUTPUTS_IN_USE.fetch_add(1, Ordering::Relaxed);
+    Ok(out)
 }
 
 /// A play is done with the speakers: keep them open for the next one.
@@ -766,6 +817,8 @@ unsafe fn give_back(out: Output) {
             *spare = Some(out);
         }
     }
+    // (After it's back, so a play waiting for it doesn't give up early.)
+    OUTPUTS_IN_USE.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// How often a play checks whether Windows' sound output was switched.
@@ -1605,6 +1658,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         }));
 
     let pos = ed.position;
+    let looping = this.settings.clips.loop_play;
     let controls = div()
         .flex()
         .items_center()
@@ -1631,7 +1685,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         })))
         .child(speed_control(ed, "speed", true, cx))
         .child(div().text_size(px(13.)).child(format!("{} / {}", clock(pos), clock(dur))))
-        .child(div().flex_1());
+        .child(div().flex_1())
+        .child(loop_button("loop", 36., looping, cx));
     // Trimming and cutting: only for your own clips, not ones you're watching.
     let controls = if ed.watch.is_some() {
         controls
@@ -2853,6 +2908,14 @@ pub fn popout_controls(this: &mut AppView, path: &std::path::Path, cx: &mut Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loops_from_the_first_part_kept() {
+        assert_eq!(loop_start(&[(0.0, 10.0)]), Some(0.0));
+        assert_eq!(loop_start(&[(3.0, 5.0), (7.0, 9.0)]), Some(3.0));
+        assert_eq!(loop_start(&[]), None, "everything is cut");
+        assert_eq!(loop_start(&[(3.0, 3.05)]), None);
+    }
 
     #[test]
     fn stretch_keeps_normal_speed_intact_and_moves_faster_at_2x() {

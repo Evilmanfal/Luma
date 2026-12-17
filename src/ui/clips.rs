@@ -907,6 +907,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         .gap(px(8.))
         .flex_none()
         .children(save_trim)
+        .when(in_popout && !c.screenshot, |d| d.child(super::editor::loop_button("f-loop", 44., this.settings.clips.loop_play, cx)))
         .child(
             div()
                 .id("f-edit")
