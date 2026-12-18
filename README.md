@@ -1,6 +1,8 @@
-# Luma
+# [Luma](https://evilmanfal.github.io/Luma/)
+<p align="center">
+  <img src="assets/luma.png" width="96" alt="Luma's icon: the replay ring">
+</p>
 
-<img src="assets/luma.png" width="96" alt="Luma's icon: the replay ring">
 
 A game clipping app for Windows, written in Rust.
 
