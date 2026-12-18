@@ -127,8 +127,7 @@ h2 em{font-style:normal;color:var(--muted)}
 .reveal.in{opacity:1;translate:0 0;filter:none}
 
 /* pinned buffer section: a match plays, a clip happens, F8 saves it */
-.buffer{height:480vh}
-.buffer .stick{position:sticky;top:0;height:100svh;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);align-items:center;gap:56px;overflow:hidden}
+.buffer .stick{min-height:100svh;padding-block:96px;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);align-items:center;gap:56px;overflow:hidden}
 .copy{display:grid;gap:24px}
 .copy h2{font-size:clamp(40px,4.8vw,68px)}
 .buffer h2 .swap{display:inline-grid;overflow:hidden;vertical-align:bottom;padding-bottom:.12em;margin-bottom:-.12em}
@@ -524,19 +523,8 @@ document.querySelectorAll('.tilt').forEach(c => {
 /* waveforms */
 ['#wave1','#wave2'].forEach(id => $(id).innerHTML = Array.from({length: 48}, (_, i) => `<i style="--i:${(i*7)%23}"></i>`).join(''));
 
-/* the clip: scroll seeks it. One seek at a time; while one runs, the newest
-   wanted time waits and goes next, so fast scrolling never queues up. */
+/* the clip plays by itself once you reach it */
 const vid = $('#game');
-let want = 0, seeking = false;
-function seek(){
-  if (seeking || vid.readyState < 1 || Math.abs(vid.currentTime - want) < 1 / 60) return;
-  seeking = true; vid.currentTime = want;
-}
-vid.addEventListener('seeked', () => { seeking = false; seek(); });
-vid.addEventListener('loadedmetadata', seek);
-// Some phones only fetch frames once a video has played: play and stop at once.
-vid.play().then(() => { vid.pause(); seek(); }).catch(() => {});
-const play = t => { want = t; seek(); };
 
 /* buffer timeline */
 const N = 64, frames = $('#frames');
@@ -591,12 +579,11 @@ function resetTheme(){ if (curTheme === -1) return; curTheme = -1;
 
 /* layout, read once per resize so the scroll loop never forces a reflow */
 const nav = $('#nav'), prog = $('#progress'), ring = $('#ring'), rail = $('#rail'), f8 = $('#f8');
-const bufEl = $('#buffer'), thEl = $('#themes'), finEl = $('.final'), app = $('#app');
+const thEl = $('#themes'), finEl = $('.final'), app = $('#app');
 let L = {};
 function measure(){
   L = {
     max: Math.max(1, root.scrollHeight - innerHeight), vh: innerHeight,
-    bTop: bufEl.offsetTop, bLen: bufEl.offsetHeight - innerHeight,
     tTop: thEl.offsetTop, tLen: thEl.offsetHeight - innerHeight, tH: thEl.offsetHeight,
     step: tcards[0].offsetWidth + 24, boxW: screen.offsetWidth, boxH: screen.offsetHeight,
     fTop: finEl.offsetTop, fH: finEl.offsetHeight,
@@ -606,59 +593,92 @@ function measure(){
   rail.style.paddingLeft = thEl.querySelector('h2').getBoundingClientRect().left + 'px';
 }
 
-/* the story, by how far through the section you are:
-   0–.58 the round (set up, then the ace), .58 F8,
-   .6–.77 Luma's notice, .78–1 the screen becomes a clip in the library
-   and plays the fight back. */
-// Seconds in ace.mp4: the push starts at 9.8, the fifth kill lands at 14.2,
-// the ACE banner is up from 14.3, the clip ends at 18.7.
-const clipAt = p => p < .2 ? 9.8 * p / .2
-  : p < .5 ? 9.8 + 4.6 * (p - .2) / .3
-  : p < .78 ? 14.4 + 4.2 * (p - .5) / .28
-  : 9.8 + 4.6 * span(p, .8, 1);
-let lastStage = -1, lastP = 0, f8On = false;
-function story(p){
-  play(clipAt(p));
-
-  const stage = p < .58 ? 0 : p < .78 ? 1 : 2;
-  if (stage !== lastStage){
-    lastStage = stage;
-    swaps.forEach((s, i) => { s.style.opacity = i === stage ? 1 : 0; s.style.translate = `0 ${i === stage ? 0 : (i < stage ? -110 : 110)}%`; });
-    subEls.forEach((el, i) => el.classList.toggle('on', i === stage));
-  }
-  // F8 goes down the moment the round's moment is over, and stays lit while
-  // the notice is up. The press plays only going forward.
-  const on = p > .575 && p < .78;
-  if (on !== f8On){
-    f8On = on; f8.classList.toggle('lit', on);
-    if (on && lastP <= .575){ f8.classList.remove('tap'); void f8.offsetWidth; f8.classList.add('tap'); }
-  }
-  lastP = p;
-
-  // buffer fills while you play; F8 marks the last 30 seconds
-  const fill = Math.min(1, p / .58), lit = Math.round(fill * N), cut = p > .58;
-  fr.forEach((f, i) => { f.classList.toggle('on', i < lit); f.classList.toggle('cut', cut && i >= N * .7); });
+/* the story, in time, once the section is in view:
+   the round plays and fills the buffer; F8 when the ace is in; Luma's notice;
+   then the screen becomes a clip in the library and plays the ace again.
+   Seconds in ace.mp4: the fifth kill lands at 6.2, the ACE banner is up
+   from 6.3, and the clip ends at 10.7. */
+const PRESS = 7.4, LOOP = [1.8, 6.6];
+let phase = 'idle', pressedAt = 0, lastStage = -1, storyRaf = 0;
+function setStage(stage){
+  if (stage === lastStage) return;
+  lastStage = stage;
+  swaps.forEach((s, i) => { s.style.opacity = i === stage ? 1 : 0; s.style.translate = `0 ${i === stage ? 0 : (i < stage ? -110 : 110)}%`; });
+  subEls.forEach((el, i) => el.classList.toggle('on', i === stage));
+}
+// One picture of the section: `fill` of the buffer, and `d` seconds since F8 (or -1).
+function show(fill, d){
+  const saved = d >= 0, lib = d >= 3.6;
+  setStage(lib ? 2 : saved ? 1 : 0);
+  f8.classList.toggle('lit', saved && !lib);
+  const lit = Math.round(fill * N);
+  fr.forEach((f, i) => { f.classList.toggle('on', i < lit); f.classList.toggle('cut', saved && i >= N * .7); });
   $('#playhead').style.transform = `translateX(${10 + (L.boxW - 20) * fill}px)`;
-  $('#clipsel').style.opacity = cut ? 1 : 0;
-  $('#timeline').style.opacity = p > .8 ? .35 : 1;
-
+  $('#clipsel').style.opacity = saved ? 1 : 0;
+  $('#timeline').style.opacity = lib ? .35 : 1;
   // the notice slides in, its bar runs down, it slides away
-  const nin = ss(span(p, .585, .615)), nout = ss(span(p, .75, .78));
+  const nin = ss(span(d, .15, .5)), nout = ss(span(d, 3.2, 3.55));
   notice.style.translate = `calc(${(1 - nin + nout)} * (100% + 4cqw)) 0`;
-  noticeBar.style.transform = `scaleX(${1 - span(p, .615, .75)})`;
-
+  noticeBar.style.transform = `scaleX(${1 - span(d, .5, 3.2)})`;
   // the screen shrinks into the first library tile, the other clips join it
-  const k = ss(span(p, .78, .86));
+  const k = ss(span(d, 3.6, 4.4));
   const tx = (L.boxW / 2 - 6) / L.boxW, ty = (L.boxH / 2 - 6) / L.boxH;
   screen.style.transform = k ? `scale(${1 + (tx - 1) * k},${1 + (ty - 1) * k})` : '';
   screen.style.borderRadius = `${14 / (1 + (tx - 1) * k)}px / ${14 / (1 + (ty - 1) * k)}px`;
   tiles.forEach((el, i) => {
-    const a = ss(span(p, .82 + i * .025, .88 + i * .025));
+    const a = ss(span(d, 3.9 + i * .15, 4.5 + i * .15));
     el.style.opacity = a; el.style.transform = a < 1 ? `translateY(${(1 - a) * 24}px) scale(${.96 + a * .04})` : '';
   });
-  $('#fresh').style.opacity = ss(span(p, .86, .9));
-  tileVids.forEach(v => run(v, p > .8 && p < 1));
+  $('#fresh').style.opacity = ss(span(d, 4.4, 4.8));
 }
+function storyTick(now){
+  storyRaf = 0;
+  if (phase === 'idle') return;
+  if (phase === 'play'){
+    show(clamp01(vid.currentTime / PRESS), -1);
+    if (vid.currentTime >= PRESS || vid.ended){
+      phase = 'saved'; pressedAt = now;
+      f8.classList.remove('tap'); void f8.offsetWidth; f8.classList.add('tap');
+    }
+  }
+  if (phase === 'saved'){
+    const d = (now - pressedAt) / 1000;
+    show(1, d);
+    if (d >= 3.6){
+      phase = 'library';
+      vid.currentTime = LOOP[0]; vid.play().catch(() => {});
+      tileVids.forEach(v => run(v, true));
+    }
+  }
+  if (phase === 'library'){
+    show(1, (now - pressedAt) / 1000);
+    if (vid.currentTime >= LOOP[1] || vid.ended){ vid.currentTime = LOOP[0]; vid.play().catch(() => {}); }
+    if (now - pressedAt > 5000) return;   // settled: only the loop is left to watch
+  }
+  storyRaf = requestAnimationFrame(storyTick);
+}
+// The library after the clip is saved, still: for reduced motion, or a phone that won't autoplay.
+function settle(){ phase = 'done'; vid.pause(); vid.currentTime = LOOP[0]; show(1, 9); }
+function begin(){
+  if (phase !== 'idle') return;
+  if (reduce) return settle();
+  phase = 'play'; vid.currentTime = 0;
+  vid.play().then(() => { if (!storyRaf) storyRaf = requestAnimationFrame(storyTick); }).catch(settle);
+}
+// Out of sight: stop, and start again from the top next time.
+function reset(){
+  if (phase === 'idle') return;
+  phase = 'idle'; cancelAnimationFrame(storyRaf); storyRaf = 0;
+  vid.pause(); tileVids.forEach(v => run(v, false));
+  f8.classList.remove('tap');
+  show(0, -1);
+}
+// The loop for the library keeps running after the story settles.
+setInterval(() => { if (phase === 'library' && !vid.paused && vid.currentTime >= LOOP[1]) vid.currentTime = LOOP[0]; }, 200);
+new IntersectionObserver(es => es.forEach(e => {
+  if (e.intersectionRatio >= .55) begin();
+  else if (!e.isIntersecting) reset();
+}), {threshold: [0, .55]}).observe($('#box'));
 
 function frame(){
   const y = sy, vh = L.vh;
@@ -670,10 +690,6 @@ function frame(){
     ring.style.transform = `translateY(${hp*-80}px) scale(${1 + hp*.6}) rotate(${hp*90}deg)`;
     ring.style.opacity = 1 - hp*1.1;
   }
-
-  // the match, while its section is on screen
-  if (y > L.bTop - vh && y < L.bTop + L.bLen + vh) story(clamp01((y - L.bTop) / L.bLen));
-  else if (lastStage !== -1 && (y < L.bTop - vh || y > L.bTop + L.bLen + vh)) tileVids.forEach(v => run(v, false));
 
   // the Clips page rises and settles as the last section comes in
   if (y > L.fTop - vh * 1.5){
@@ -710,7 +726,7 @@ addEventListener('scroll', () => {
   kick();
 }, {passive: true});
 addEventListener('resize', () => { measure(); frame(); });
-measure(); frame();
+measure(); frame(); show(0, -1);
 document.fonts.ready.then(() => { measure(); frame(); });
 </script>
 </body>
