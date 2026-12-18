@@ -15,18 +15,15 @@ from anywhere) from the latest release.
   and mic on separate tracks.
 - Has a library and an editor: trim, cut, set track volumes, and export at
   1080p or 720p.
-- Sorts clips into your own groups. Press `?` to see every shortcut.
-- Comes in 13 themes. Cyberpunk, Samurai, Anime and Noir also put their own
-  symbol in Luma's logo, in the app and on the taskbar.
+- Sorts clips into your own groups for extra organization over your library . Press `?` to see every shortcut.
+- Comes in 13 themes and a theme creator to customize the app to your heart’s content.
 - Works with Medal: sign in, browse, like, comment and upload. Clips from the
   Medal app show up in Luma, and Luma's clips show up in Medal.
 
 Luma is not made by or affiliated with Medal. Its Medal features use Medal's
 private API with your own account, so they can break when Medal changes it.
 
-## Roadmap
-- ~~Fledged out social features such as tagging friends in clips,~~ clips you're in, etc. - ETA: Soon
-- ~~Auto-clipping~~ - Working on this, but a lot of work required per game, might not ship.
+
 ## Building
 
 ```powershell
