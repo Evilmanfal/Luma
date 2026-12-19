@@ -507,20 +507,26 @@ impl Shared {
 
     fn write(&self, pic: Option<&Picture>, corner: u32) {
         unsafe {
-            let hdr = &mut *(self.view as *mut SharedHeader);
-            hdr.magic = MAGIC;
-            hdr.corner = corner;
+            let hdr = self.view as *mut SharedHeader;
+            // Seqlock: odd while writing, even once complete, so the game's
+            // Present hook never uploads a half-written notice.
+            let seq = std::sync::atomic::AtomicU32::from_ptr(std::ptr::addr_of_mut!((*hdr).seq));
+            let next = seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
+            seq.store(next, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            std::ptr::addr_of_mut!((*hdr).magic).write_volatile(MAGIC);
+            std::ptr::addr_of_mut!((*hdr).corner).write_volatile(corner);
             match pic {
                 Some(p) if p.w <= MAX_W && p.h <= MAX_H => {
                     let dst = self.view.add(std::mem::size_of::<SharedHeader>());
                     std::ptr::copy_nonoverlapping(p.px.as_ptr(), dst, p.px.len());
-                    hdr.width = p.w;
-                    hdr.height = p.h;
-                    hdr.visible = 1;
+                    std::ptr::addr_of_mut!((*hdr).width).write_volatile(p.w);
+                    std::ptr::addr_of_mut!((*hdr).height).write_volatile(p.h);
+                    std::ptr::addr_of_mut!((*hdr).visible).write_volatile(1);
                 }
-                _ => hdr.visible = 0,
+                _ => std::ptr::addr_of_mut!((*hdr).visible).write_volatile(0),
             }
-            hdr.seq = hdr.seq.wrapping_add(1);
+            seq.store(next.wrapping_add(1), Ordering::Release);
         }
     }
 }
@@ -768,22 +774,36 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
             CloseHandle(proc_);
             anyhow::bail!("VirtualAllocEx failed");
         }
-        WriteProcessMemory(proc_, mem, path.as_ptr() as *const _, bytes, std::ptr::null_mut());
+        let mut written = 0usize;
+        if WriteProcessMemory(proc_, mem, path.as_ptr() as *const _, bytes, &mut written) == 0 || written != bytes {
+            VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
+            CloseHandle(proc_);
+            anyhow::bail!("WriteProcessMemory failed");
+        }
         let k32 = GetModuleHandleW(wide("kernel32.dll").as_ptr());
         let load = GetProcAddress(k32, c"LoadLibraryW".as_ptr() as *const u8);
         let Some(load) = load else {
+            VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
             CloseHandle(proc_);
             anyhow::bail!("LoadLibraryW not found");
         };
         let start: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(load));
         let th = CreateRemoteThread(proc_, std::ptr::null(), 0, start, mem, 0, std::ptr::null_mut());
         if th.is_null() {
+            VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
             CloseHandle(proc_);
             anyhow::bail!("CreateRemoteThread failed");
         }
-        WaitForSingleObject(th, 5000);
+        let wait = WaitForSingleObject(th, 5000);
         CloseHandle(th);
-        VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
+        // Only free the path buffer once LoadLibraryW has actually returned.
+        // If the game didn't respond in time, freeing it while the remote
+        // thread may still read it could crash the game.
+        if wait == WAIT_OBJECT_0 {
+            VirtualFreeEx(proc_, mem, 0, MEM_RELEASE);
+        } else {
+            crate::paths::log(format!("in-game overlay: waited over 5 s for pid {pid} (wait={wait:#x}); leaving the path buffer in place so the game can't crash"));
+        }
         CloseHandle(proc_);
     }
     let mut injected = INJECTED.lock();

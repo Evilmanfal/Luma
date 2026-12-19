@@ -10,12 +10,12 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HINSTANCE, HMODULE, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HMODULE, TRUE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -45,6 +45,7 @@ type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
 static ORIGINAL_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static RENDERER: Mutex<Option<Renderer>> = Mutex::new(None);
 static SHARED: AtomicUsize = AtomicUsize::new(0);
+static HAS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _: *mut c_void) -> BOOL {
@@ -67,6 +68,7 @@ fn shared() -> Option<*const u8> {
         let map = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())).ok()?;
         let size = std::mem::size_of::<SharedHeader>() + (MAX_W * MAX_H * 4) as usize;
         let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, size);
+        let _ = CloseHandle(map);
         if view.Value.is_null() {
             return None;
         }
@@ -144,6 +146,9 @@ struct Renderer {
     cb: ID3D11Buffer,
     seq: u32,
     size: (u32, u32),
+    corner: u32,
+    visible: bool,
+    buf: Vec<u8>,
 }
 
 unsafe impl Send for Renderer {}
@@ -251,13 +256,53 @@ unsafe fn make_renderer(device: &ID3D11Device) -> windows::core::Result<Renderer
         cb: cb.unwrap(),
         seq: u32::MAX,
         size: (0, 0),
+        corner: 1,
+        visible: false,
+        buf: vec![0u8; (MAX_W * MAX_H * 4) as usize],
     })
+}
+
+unsafe fn seq_of(hdr: *const SharedHeader) -> u32 {
+    // Shared memory is mapped read-only; AtomicU32::load only reads.
+    (&*(std::ptr::addr_of!((*hdr).seq) as *const AtomicU32)).load(Ordering::Acquire)
 }
 
 unsafe fn draw(swap: &IDXGISwapChain) {
     let Some(base) = shared() else { return };
-    let hdr = &*(base as *const SharedHeader);
-    if hdr.magic != MAGIC || hdr.visible == 0 || hdr.width == 0 || hdr.width > MAX_W || hdr.height > MAX_H {
+    let hdr = base as *const SharedHeader;
+    // Seqlock: if Luma is mid-write (odd) or changed anything while we read,
+    // keep showing the last good cached frame rather than blinking out.
+    let seq1 = seq_of(hdr);
+    let fresh = if seq1 & 1 != 0 {
+        None
+    } else {
+        let magic = std::ptr::addr_of!((*hdr).magic).read_volatile();
+        let visible = std::ptr::addr_of!((*hdr).visible).read_volatile();
+        let width = std::ptr::addr_of!((*hdr).width).read_volatile();
+        let height = std::ptr::addr_of!((*hdr).height).read_volatile();
+        let corner = std::ptr::addr_of!((*hdr).corner).read_volatile();
+        fence(Ordering::Acquire);
+        if seq_of(hdr) != seq1 {
+            None
+        } else if magic != MAGIC {
+            return;
+        } else if visible == 0 {
+            if HAS_VISIBLE.swap(false, Ordering::Relaxed) {
+                if let Ok(mut guard) = RENDERER.lock() {
+                    if let Some(r) = guard.as_mut() {
+                        r.visible = false;
+                        r.seq = seq1;
+                    }
+                }
+            }
+            return;
+        } else if width == 0 || width > MAX_W || height == 0 || height > MAX_H {
+            return;
+        } else {
+            Some((seq1, width, height, corner))
+        }
+    };
+    if fresh.is_none() && !HAS_VISIBLE.load(Ordering::Relaxed) {
         return;
     }
     // Only DirectX 11 games: DX12 swap chains don't have an ID3D11Device.
@@ -273,17 +318,34 @@ unsafe fn draw(swap: &IDXGISwapChain) {
     let Ok(ctx) = device.GetImmediateContext() else { return };
     let Ok(ctx1) = ctx.cast::<ID3D11DeviceContext1>() else { return };
 
-    if r.seq != hdr.seq {
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        if ctx.Map(&r.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
+    if let Some((seq1, width, height, corner)) = fresh {
+        if r.seq != seq1 {
+            let len = width as usize * height as usize * 4;
             let src = base.add(std::mem::size_of::<SharedHeader>());
-            for row in 0..hdr.height as usize {
-                std::ptr::copy_nonoverlapping(src.add(row * hdr.width as usize * 4), (map.pData as *mut u8).add(row * map.RowPitch as usize), hdr.width as usize * 4);
+            std::ptr::copy_nonoverlapping(src, r.buf.as_mut_ptr(), len);
+            fence(Ordering::Acquire);
+            if seq_of(hdr) == seq1 {
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx.Map(&r.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
+                    for row in 0..height as usize {
+                        std::ptr::copy_nonoverlapping(
+                            r.buf.as_ptr().add(row * width as usize * 4),
+                            (map.pData as *mut u8).add(row * map.RowPitch as usize),
+                            width as usize * 4,
+                        );
+                    }
+                    ctx.Unmap(&r.tex, 0);
+                    r.seq = seq1;
+                    r.size = (width, height);
+                    r.corner = corner;
+                    r.visible = true;
+                    HAS_VISIBLE.store(true, Ordering::Relaxed);
+                }
             }
-            ctx.Unmap(&r.tex, 0);
-            r.seq = hdr.seq;
-            r.size = (hdr.width, hdr.height);
         }
+    }
+    if !r.visible || r.size.0 == 0 || r.size.1 == 0 {
+        return;
     }
 
     let Ok(back) = swap.GetBuffer::<ID3D11Texture2D>(0) else { return };
@@ -296,8 +358,8 @@ unsafe fn draw(swap: &IDXGISwapChain) {
     let (bw, bh) = (bd.Width as f32, bd.Height as f32);
     let (w, h) = (r.size.0 as f32, r.size.1 as f32);
     let margin = 24.0;
-    let x0 = if hdr.corner % 2 == 1 { bw - w - margin } else { margin };
-    let y0 = if hdr.corner >= 2 { bh - h - margin - 40.0 } else { margin };
+    let x0 = if r.corner % 2 == 1 { bw - w - margin } else { margin };
+    let y0 = if r.corner >= 2 { bh - h - margin - 40.0 } else { margin };
     let ndc = |x: f32, y: f32| (x / bw * 2.0 - 1.0, 1.0 - y / bh * 2.0);
     let (l, t) = ndc(x0, y0);
     let (rr, b) = ndc(x0 + w, y0 + h);
