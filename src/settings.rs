@@ -502,6 +502,9 @@ pub struct App {
     pub performance_mode: bool,
     /// Buttons, switches and menus move when they're used.
     pub animations: bool,
+    /// Falling snow that accumulates along the bottom edge (Winter Wonderland theme).
+    #[serde(default = "default_true")]
+    pub winter_snow: bool,
     /// Discord Rich Presence: your Discord status shows the game being clipped.
     pub discord_presence: bool,
     /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own,
@@ -511,6 +514,14 @@ pub struct App {
     /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
     #[serde(default = "default_custom_theme")]
     pub custom_theme: [u32; 15],
+    /// Previous theme saved before the one-time Winter Wonderland seasonal
+    /// override on a What's new launch, so the user can restore it in one click
+    /// (including custom palettes and hidden kits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winter_prev_theme: Option<SavedTheme>,
+    /// Whether the one-time Winter Wonderland seasonal override has already run.
+    #[serde(default)]
+    pub winter_promo_applied: bool,
     /// Seen (or skipped) the "Get started" steps. Only a first start sets it
     /// to false (see ui::welcome).
     pub welcomed: bool,
@@ -520,6 +531,15 @@ pub struct App {
     pub has_mic: bool,
 }
 
+/// Snapshot of a user's theme before a seasonal override (supports presets,
+/// custom themes with their full 15-colour palette, and hidden kits).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTheme {
+    pub key: String,
+    #[serde(default = "default_custom_theme")]
+    pub custom_theme: [u32; 15],
+}
+
 /// Luma's own colours, the custom theme's starting point.
 pub fn default_custom_theme() -> [u32; 15] {
     [0x0a0a0b, 0x141416, 0x121214, 0x1a1a1d, 0x1d1d20, 0x242428, 0x2a2a2e, 0xf4f1ec, 0xcfcac3, 0x8d8a86, 0xff5a3c, 0xff7a60, 0xff5a5a, 0xf2c14e, 0x7cc4ff]
@@ -527,6 +547,10 @@ pub fn default_custom_theme() -> [u32; 15] {
 
 fn default_theme() -> String {
     "luma".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl App {
@@ -551,9 +575,12 @@ impl Default for App {
             smooth_scrolling: true,
             performance_mode: false,
             animations: true,
+            winter_snow: true,
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
+            winter_prev_theme: None,
+            winter_promo_applied: false,
             welcomed: true,
             seen_version: String::new(),
             has_mic: false,

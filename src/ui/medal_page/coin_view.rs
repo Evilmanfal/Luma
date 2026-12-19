@@ -16,12 +16,15 @@ pub(super) fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &
     // the CPU when it changes, no spinning or enlarging; a click flips it
     // straight to the other face.
     let perf = crate::ui::perf_mode();
+    let focused = window.is_window_active();
     let live = big == (this.medal.coin_big && !perf);
     let sp = &mut this.medal.spin;
     if perf && sp.moving() {
         sp.angle = sp.target.unwrap_or_else(|| settle_face(sp.angle, sp.vel)).rem_euclid(360.);
         sp.vel = 0.;
         sp.target = None;
+        sp.last = None;
+    } else if !focused {
         sp.last = None;
     } else if live && sp.moving() {
         sp.step();
@@ -81,7 +84,7 @@ pub(super) fn coin(this: &mut AppView, u: &User, size: f32, big: bool, window: &
     // tenth of a degree aren't drawn again.
     let px_n = (size * window.scale_factor()).round().max(1.) as u32;
     let want = (angle * 10.).round() / 10.;
-    if let (Some(faces), false, true) = (this.medal.coin_faces.clone(), this.medal.coin_busy, live) {
+    if let (Some(faces), false, true, true) = (this.medal.coin_faces.clone(), this.medal.coin_busy, live, focused) {
         let stale = this.medal.coin_img.as_ref().map(|(a, p, _)| *a != want || *p != px_n).unwrap_or(true);
         // At most about 60 a second while it turns: a faster screen would
         // otherwise have it traced every refresh. Too soon: look again

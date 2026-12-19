@@ -18,6 +18,7 @@ mod report_page;
 mod scroller;
 mod settings_page;
 mod shortcuts;
+mod snow;
 mod whats_new;
 pub mod theme;
 mod tray_menu;
@@ -114,6 +115,8 @@ pub struct AppView {
     pub shortcuts: shortcuts::Sheet,
     /// The What's new sheet, shown once after an update.
     pub whats_new: whats_new::Sheet,
+    /// Isolated Winter Wonderland snow + interactive shovel overlay.
+    pub snow_view: Entity<snow::SnowView>,
     /// The release open in Settings → App → What's new.
     pub whats_new_history: Option<&'static str>,
     /// The group the Clips page shows (None: every clip).
@@ -396,8 +399,15 @@ impl AppView {
         let welcome = (!settings.app.welcomed).then_some(0);
         // Not over Get started (a first start, or one left unfinished).
         let show_whats_new = welcome.is_none() && whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, !first);
+        let mut settings_dirty = false;
+        if show_whats_new && snow::apply_whats_new_override(&mut settings.app) {
+            settings_dirty = true;
+        }
         if first || settings.app.seen_version != whats_new::VERSION {
             settings.app.seen_version = whats_new::VERSION.to_string();
+            settings_dirty = true;
+        }
+        if settings_dirty {
             settings::save(&settings);
         }
         // The overlay can show before the window first draws (Luma starting in the tray).
@@ -481,6 +491,7 @@ impl AppView {
             filter_group: None,
             shortcuts: Default::default(),
             whats_new: Default::default(),
+            snow_view: cx.new(|_| snow::SnowView::new()),
             whats_new_history: Some(whats_new::VERSION),
             groups_ui: Default::default(),
             group_name,
@@ -577,6 +588,9 @@ impl AppView {
         if show_whats_new {
             this.whats_new.set(true);
         }
+        // Re-render on focus loss/gain so animations, video previews, coin
+        // rendering and live sound meters pause immediately when clicking off.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         this.setup_tray(cx);
         // Sleep and shutdown: stop recording first. A full-length recording is
         // saved, and the replay buffer doesn't carry the sleep into a clip.
@@ -1393,8 +1407,8 @@ impl AppView {
     /// The sound level meters (the status menu and the Audio settings) read the
     /// audio devices only while one of them is on screen, and redraw about 20
     /// times a second meanwhile. Everything stops once they're closed.
-    fn update_level_meters(&mut self, cx: &mut Context<Self>) {
-        let showing = !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
+    fn update_level_meters(&mut self, focused: bool, cx: &mut Context<Self>) {
+        let showing = focused && !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
         self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
         if showing && !self.level_tick {
             self.level_tick = true;
@@ -2842,11 +2856,12 @@ impl Render for AppView {
             })
             .detach();
         }
-        if theme::begin_frame() {
+        let focused = window.is_window_active();
+        if theme::begin_frame() && focused {
             window.request_animation_frame();
         }
         clips::release_popout_player(self, window);
-        self.update_level_meters(cx);
+        self.update_level_meters(focused, cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
         let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);
@@ -2958,6 +2973,10 @@ impl Render for AppView {
                     )
                 })
         });
+        let snow_active = theme::is_winter() && self.settings.app.winter_snow && self.settings.app.animate();
+        let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none();
+        self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, cx));
+        let winter_promo = snow::promo_popup(self, window, cx);
         div()
             .size_full()
             .relative()
@@ -2995,6 +3014,11 @@ impl Render for AppView {
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                 let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
+                // Pixelated snow shovel: Esc throws it back into the bottom snowbank.
+                if e.keystroke.key == "escape" && this.snow_view.read(cx).is_shovel_held() {
+                    this.snow_view.update(cx, |sv, cx| sv.throw_back(cx));
+                    return;
+                }
                 // What's new: Esc closes it, and other keys wait.
                 if this.whats_new.is_open() {
                     if e.keystroke.key == "escape" {
@@ -3140,6 +3164,8 @@ impl Render for AppView {
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))
+            .when(snow_active, |d| d.child(self.snow_view.clone()))
+            .children(winter_promo)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
