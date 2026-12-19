@@ -732,6 +732,8 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    // LUMA PATCH: preserve window control areas (Drag/Min/Max/Close) across cached views.
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -2314,6 +2316,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -2324,6 +2327,12 @@ impl Window {
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes
+                [range.start.window_control_hitboxes_index..range.end.window_control_hitboxes_index]
                 .iter()
                 .cloned(),
         );
@@ -3164,16 +3173,31 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_in_clip(bounds, None, corner_radii, data, frame_index, grayscale)
+    }
+
+    /// LUMA PATCH: Like `paint_image`, but crops `tile.bounds` proportionally to
+    /// `clip_bounds` when `bounds` overflows it (e.g. `ObjectFit::Cover`), so
+    /// `corner_radii` curves cleanly at the visible box corners instead of
+    /// outside the clip rect.
+    pub(crate) fn paint_image_in_clip(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        clip_bounds: Option<Bounds<Pixels>>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let bounds = bounds.scale(scale_factor);
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
         };
 
-        let tile = self
+        let mut tile = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
                 Ok(Some((
@@ -3185,6 +3209,37 @@ impl Window {
                 )))
             })?
             .expect("Callback above only returns Some");
+
+        let mut draw_bounds = bounds;
+        if let Some(clip) = clip_bounds {
+            let visible = bounds.intersect(&clip);
+            if visible.size.width > px(0.)
+                && visible.size.height > px(0.)
+                && bounds.size.width > px(0.)
+                && bounds.size.height > px(0.)
+                && visible != bounds
+            {
+                let fx0 = f32::from(visible.origin.x - bounds.origin.x) / f32::from(bounds.size.width);
+                let fy0 = f32::from(visible.origin.y - bounds.origin.y) / f32::from(bounds.size.height);
+                let fx1 = f32::from(visible.origin.x + visible.size.width - bounds.origin.x)
+                    / f32::from(bounds.size.width);
+                let fy1 = f32::from(visible.origin.y + visible.size.height - bounds.origin.y)
+                    / f32::from(bounds.size.height);
+                let tw = tile.bounds.size.width.0 as f32;
+                let th = tile.bounds.size.height.0 as f32;
+                let tx0 = (fx0 * tw).round() as i32;
+                let ty0 = (fy0 * th).round() as i32;
+                let tx1 = (fx1 * tw).round() as i32;
+                let ty1 = (fy1 * th).round() as i32;
+                tile.bounds.origin.x = DevicePixels(tile.bounds.origin.x.0 + tx0);
+                tile.bounds.origin.y = DevicePixels(tile.bounds.origin.y.0 + ty0);
+                tile.bounds.size.width = DevicePixels((tx1 - tx0).max(1));
+                tile.bounds.size.height = DevicePixels((ty1 - ty0).max(1));
+                draw_bounds = visible;
+            }
+        }
+
+        let draw_bounds = draw_bounds.scale(scale_factor);
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
@@ -3193,7 +3248,7 @@ impl Window {
             order: 0,
             pad: 0,
             grayscale,
-            bounds: bounds
+            bounds: draw_bounds
                 .map_origin(|origin| origin.floor())
                 .map_size(|size| size.ceil()),
             content_mask,

@@ -551,6 +551,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .min_h(px(0.))
         .flex()
         .px(px(28.))
+        .when(is_winter(), |d| d.bg(rgba((BG << 8) | 0xb8)))
         .child(nav)
         .child(
             // An id per section, so each one opens at its top.

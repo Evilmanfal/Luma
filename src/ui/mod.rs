@@ -19,6 +19,7 @@ mod scroller;
 mod settings_page;
 mod shortcuts;
 mod snow;
+mod winter_bg;
 mod whats_new;
 pub mod theme;
 mod tray_menu;
@@ -117,6 +118,8 @@ pub struct AppView {
     pub whats_new: whats_new::Sheet,
     /// Isolated Winter Wonderland snow + interactive shovel overlay.
     pub snow_view: Entity<snow::SnowView>,
+    /// Isolated Winter Wonderland background (Aurora Borealis + randomized village).
+    pub winter_bg: Entity<winter_bg::WinterBgView>,
     /// The release open in Settings → App → What's new.
     pub whats_new_history: Option<&'static str>,
     /// The group the Clips page shows (None: every clip).
@@ -314,6 +317,28 @@ pub fn in_tray(cx: &gpui::App) -> bool {
     cx.try_global::<MainView>().map(|m| m.0.read(cx).in_tray).unwrap_or(false)
 }
 
+/// Thin window root that keeps `AppView` cached (`AnyView::cached`) while
+/// `WinterBgView` (Aurora + Village) and `SnowView` (snow + shovel) animate as
+/// siblings, so animation ticks never re-render or re-layout `AppView`.
+struct RootView {
+    app: Entity<AppView>,
+    winter_bg: Entity<winter_bg::WinterBgView>,
+    snow_view: Entity<snow::SnowView>,
+}
+
+impl Render for RootView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let style = gpui::StyleRefinement::default().size_full();
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(BG))
+            .child(div().absolute().top_0().left_0().size_full().child(self.winter_bg.clone()))
+            .child(gpui::AnyView::from(self.app.clone()).cached(style))
+            .child(div().absolute().top_0().left_0().size_full().child(self.snow_view.clone()))
+    }
+}
+
 /// Opens Luma's window: the first time with a new view, after that (shown
 /// from the tray) with the view that kept running.
 pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
@@ -349,9 +374,12 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
             window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.on_close(window, cx)));
             // Keys work straight away (Space, Esc, a test build's Ctrl+R),
             // without clicking into the window first.
-            let focus = view.read(cx).focus.clone();
+            let (focus, winter_bg, snow_view) = {
+                let r = view.read(cx);
+                (r.focus.clone(), r.winter_bg.clone(), r.snow_view.clone())
+            };
             focus.focus(window);
-            view
+            cx.new(|_| RootView { app: view, winter_bg, snow_view })
         },
     );
     match r {
@@ -492,6 +520,7 @@ impl AppView {
             shortcuts: Default::default(),
             whats_new: Default::default(),
             snow_view: cx.new(|_| snow::SnowView::new()),
+            winter_bg: cx.new(|_| winter_bg::WinterBgView::new()),
             whats_new_history: Some(whats_new::VERSION),
             groups_ui: Default::default(),
             group_name,
@@ -2624,8 +2653,8 @@ impl AppView {
             .relative()
             .gap(px(20.))
             .pl(px(28.))
-            // Room for the window buttons.
-            .pr(px(3. * WINDOW_BUTTON_W + 12.))
+            // Room for the compact window buttons.
+            .pr(px(3. * WINDOW_BUTTON_W + 20.))
             .border_b_1()
             .border_color(rgb(LINE))
             // Empty parts of the bar drag the window (and double-click maximizes).
@@ -2973,16 +3002,18 @@ impl Render for AppView {
                     )
                 })
         });
-        let snow_active = theme::is_winter() && self.settings.app.winter_snow && self.settings.app.animate();
+        let header_visible = !(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false));
+        let winter_active = theme::is_winter();
+        self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, window, cx));
+        let snow_active = winter_active && self.settings.app.winter_snow && self.settings.app.animate();
         let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none();
-        self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, cx));
+        self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, header_visible, cx));
         let winter_promo = snow::promo_popup(self, window, cx);
         div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .track_focus(&self.focus)
@@ -3154,7 +3185,7 @@ impl Render for AppView {
                 }
             }))
             .children(decor_layer(window, self.hwnd))
-            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
+            .when(header_visible, |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
@@ -3164,15 +3195,14 @@ impl Render for AppView {
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))
-            .when(snow_active, |d| d.child(self.snow_view.clone()))
             .children(winter_promo)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
 }
 
-/// A window button's width; they are as tall as the top bar.
-const WINDOW_BUTTON_W: f32 = 56.;
+/// Compact window control button width.
+const WINDOW_BUTTON_W: f32 = 32.;
 
 /// Minimize, maximize / restore and close, in the window's top right corner.
 /// Windows itself acts on the clicks (so Snap layouts work on maximize), and
@@ -3182,22 +3212,25 @@ fn window_buttons(window: &Window) -> gpui::Div {
         div()
             .id(id)
             .w(px(WINDOW_BUTTON_W))
-            // The bar, less its bottom line.
-            .h(px(HEADER_H - 1.))
+            .h(px(28.))
+            .rounded(px(7.))
             .flex()
             .items_center()
             .justify_center()
             .occlude()
             .window_control_area(area)
             .hover(move |s| s.bg(rgb(hover)))
-            .child(icons::icon(glyph, 16., rgb(TEXT)))
+            .child(icons::icon(glyph, 14., rgb(TEXT)))
     };
     let max = if window.is_maximized() { "window-restore" } else { "window-max" };
     div()
         .absolute()
         .top_0()
-        .right_0()
+        .right(px(10.))
+        .h(px(HEADER_H - 1.))
         .flex()
+        .items_center()
+        .gap(px(1.))
         .child(button("window-min", "window-min", WindowControlArea::Min, PANEL_2))
         .child(button("window-max", max, WindowControlArea::Max, PANEL_2))
         .child(button("window-close", "window-close", WindowControlArea::Close, 0xc42b1c))

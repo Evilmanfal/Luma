@@ -50,7 +50,7 @@ pub const THEMES: [Theme; 14] = [
     Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
     Theme { key: "anime", name: "Anime", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
     Theme { key: "noir", name: "Noir", bg: 0x0a0a0a, surface: 0x151515, panel: 0x121212, panel_2: 0x1f1f1f, line: 0x1b1b1b, border: 0x2a2a2a, border_2: 0x383838, text: 0xf2f2f2, soft: 0xc4c4c4, muted: 0x858585, accent: 0xe63946, accent_hover: 0xee5d68, red: 0xff5a5f, gold: 0xd9d9d9, blue: 0xa8a8a8 },
-    Theme { key: "winter-wonderland", name: "Winter Wonderland", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x1a2b3d, border: 0x22384e, border_2: 0x2e4a66, text: 0xf2f7fc, soft: 0xc2d5e8, muted: 0x7b96b2, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
+    Theme { key: "winter-wonderland", name: "Winter Wonderland", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x243a50, border: 0x2d4863, border_2: 0x3b5c7d, text: 0xf2f7fc, soft: 0xd8e6f4, muted: 0xa8c0d8, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
 ];
 
 /// Kits: themes that aren't in the list. Each opens with a code typed as the

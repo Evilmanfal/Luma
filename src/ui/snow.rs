@@ -586,7 +586,8 @@ impl SnowState {
             }
             let r = 1.1 + 2.1 * f.z;
             let shimmer = 0.87 + 0.13 * (self.elapsed * 2.0 + f.phase).sin();
-            let a = (0.28 + 0.56 * f.z) * shimmer * alpha_scale;
+            let top_fade = ((f.y + 4.0) / 18.0).clamp(0.0, 1.0);
+            let a = (0.28 + 0.56 * f.z) * shimmer * top_fade * alpha_scale;
 
             if f.z > 0.82 {
                 let halo_r = r * 1.8;
@@ -901,6 +902,7 @@ pub struct SnowView {
     active: bool,
     focused: bool,
     controls_allowed: bool,
+    header_visible: bool,
     timer_running: bool,
 }
 
@@ -911,17 +913,19 @@ impl SnowView {
             active: false,
             focused: false,
             controls_allowed: false,
+            header_visible: true,
             timer_running: false,
         }
     }
 
     /// Updates visibility / focus flags from `AppView::render` and starts or
     /// stops the self-paced animation timer accordingly.
-    pub fn sync(&mut self, active: bool, focused: bool, controls_allowed: bool, cx: &mut Context<Self>) {
-        let changed = self.active != active || self.focused != focused || self.controls_allowed != controls_allowed;
+    pub fn sync(&mut self, active: bool, focused: bool, controls_allowed: bool, header_visible: bool, cx: &mut Context<Self>) {
+        let changed = self.active != active || self.focused != focused || self.controls_allowed != controls_allowed || self.header_visible != header_visible;
         self.active = active;
         self.focused = focused;
         self.controls_allowed = controls_allowed;
+        self.header_visible = header_visible;
 
         if !active {
             let mut st = self.state.borrow_mut();
@@ -1060,6 +1064,7 @@ impl Render for SnowView {
             return div().into_any_element();
         }
 
+        let top_offset = if self.header_visible { super::HEADER_H } else { 0.0 };
         let state_paint = self.state.clone();
         let focused = self.focused;
         let canvas_el = div().absolute().top_0().left_0().size_full().overflow_hidden().child(
@@ -1101,9 +1106,9 @@ impl Render for SnowView {
                     this.state.borrow_mut().shovel.dock_hovered = *hovered;
                     cx.notify();
                 }))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+                    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y) - top_offset);
                     this.state.borrow_mut().pull_shovel(x, y);
                     this.ensure_timer(cx);
                     cx.notify();
@@ -1142,9 +1147,9 @@ impl Render for SnowView {
                 .size_full()
                 .occlude()
                 .cursor(CursorStyle::ClosedHand)
-                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, _| {
                     let x = f32::from(e.position.x);
-                    let y = f32::from(e.position.y);
+                    let y = f32::from(e.position.y) - top_offset;
                     let pressing = e.pressed_button == Some(MouseButton::Left);
                     let now = Instant::now();
                     let mut st = this.state.borrow_mut();
@@ -1183,9 +1188,9 @@ impl Render for SnowView {
                         st.fling_blade(svx, svy);
                     }
                 }))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+                    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y) - top_offset);
                     let mut st = this.state.borrow_mut();
                     st.shovel.cursor_x = x;
                     st.shovel.cursor_y = y;
@@ -1225,7 +1230,7 @@ impl Render for SnowView {
             None
         };
 
-        div().absolute().top_0().left_0().size_full().children(interaction).child(canvas_el).into_any_element()
+        div().absolute().top(px(top_offset)).left_0().right_0().bottom_0().children(interaction).child(canvas_el).into_any_element()
     }
 }
 

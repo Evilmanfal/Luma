@@ -66,8 +66,28 @@ fn cover(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
         None => images::clip_thumb(&c.path, c.screenshot, cx),
     };
     match pic {
-        Some(p) => div().size_full().rounded(px(radius)).bg(rgb(0x000000)).child(img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Contain)).into_any_element(),
+        Some(p) => div().size_full().flex().rounded(px(radius)).bg(rgb(0x000000)).child(img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Contain)).into_any_element(),
         None => div().size_full().rounded(px(radius)).bg(rgb(PANEL_2)).into_any_element(),
+    }
+}
+
+/// Same as `cover`, rounding only the top two corners so the picture sits flush
+/// inside the top of a unified clip card.
+fn cover_top(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
+    let pic = match &c.thumb {
+        Some(t) => images::small_copy(t, cx),
+        None => images::clip_thumb(&c.path, c.screenshot, cx),
+    };
+    match pic {
+        Some(p) => div()
+            .size_full()
+            .flex()
+            .rounded_tl(px(radius))
+            .rounded_tr(px(radius))
+            .bg(rgb(0x000000))
+            .child(img(p).size_full().rounded_tl(px(radius)).rounded_tr(px(radius)).object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        None => div().size_full().rounded_tl(px(radius)).rounded_tr(px(radius)).bg(rgb(PANEL_2)).into_any_element(),
     }
 }
 
@@ -167,8 +187,11 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // The big clip leaves room for the filters, a month heading and two rows
     // of the grid below it, between 300 px (small windows) and 470 px. It
     // fills the row beside "Recent", cropped to fit.
-    let below = 20. + 36. + 20. + 34. + 2. * grid.row_h + GRID_GAP + 28.;
-    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 470.);
+    // Leave room for the filters, month heading and a full row of the grid
+    // below, while keeping the top area tall enough to show more of the hero
+    // clip and four full Recent clips cleanly inside the bordered panel.
+    let below = 20. + 36. + 20. + 34. + grid.row_h + 28.;
+    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(404., 500.);
     this.hero_h = hero_h;
 
     // "Recent" (the last three days) includes the big clip. The big clip is
@@ -298,7 +321,7 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
 
 /// The big clip view: the newest clip at the top of the page.
 fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
-    let base = div().flex_1().min_w(px(0.)).h_full().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
+    let base = div().flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
     let Some(c) = clip else {
         let hint = format!(
             "Press {} in a game to save the last {} seconds. Clips go to {}.",
@@ -337,43 +360,25 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         None => images::clip_hero(&c.path, c.screenshot, cx),
     };
     let hero = match hero_pic {
-        // Rounded like the box: overflow_hidden clips square, so square
-        // corners would show past the orange ring.
         Some(p) => img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover).into_any_element(),
-        None => cover(c, 14., cx),
+        None => match images::clip_thumb(&c.path, c.screenshot, cx) {
+            Some(p) => img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover).into_any_element(),
+            None => div().size_full().rounded(px(14.)).bg(rgb(PANEL_2)).into_any_element(),
+        },
     };
     // Playing by itself (muted) over the still picture, once its first frame is in.
     let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
     base.id(SharedString::from(format!("featured-{key}")))
         .child(hero)
-        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
+        .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         // Darken the bottom so the text reads on any picture.
         .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
         .child(open_it)
         .child(bottom)
-        .child(corner_mask(14.))
         // The same ring marks this clip in the Tonight list and the grid.
         .child(accent_ring(14.))
         .children(more_menu)
         .into_any_element()
-}
-
-/// Paints the page colour over a box's four corners, outside a curve of
-/// `radius`. GPUI clips to square boxes only, and a picture cropped to fill
-/// its box (ObjectFit::Cover) is rounded at its full size, outside the box,
-/// so its square corners would show past the rounded ring. A border of the
-/// page colour sitting just outside the box: its inner edge is the curve.
-fn corner_mask(radius: f32) -> Div {
-    let w = radius;
-    div()
-        .absolute()
-        .top(px(-w))
-        .left(px(-w))
-        .right(px(-w))
-        .bottom(px(-w))
-        .rounded(px(radius + w))
-        .border(px(w))
-        .border_color(rgb(BG))
 }
 
 /// The orange ring around the clip shown big at the top, and around the
@@ -877,8 +882,10 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 /// "Recent": the newest clips from today, yesterday and the day before, as
 /// many as fit beside the big clip.
 fn recent_clips(this: &AppView) -> Vec<Clip> {
-    // Each row is 80 px (67.5 px picture, 12 px gap) under a ~30 px heading.
-    let fits = (((this.hero_h - 30.) / 80.).floor() as usize).clamp(1, 4);
+    // Inside the bordered Recent card (28 px vertical padding + 40 px header),
+    // each row takes ~84 px (64 px picture + 12 px padding + 8 px gap),
+    // showing at least 4 clips cleanly (and more on taller windows).
+    let fits = (((this.hero_h - 60.) / 84.).floor() as usize).clamp(4, 6);
     let now = crate::paths::unix_now();
     let days = [local_date(now), local_date(now - 86_400), local_date(now - 2 * 86_400)];
     this.library.clips.iter().filter(|c| days.contains(&local_date(c.created))).take(fits).cloned().collect()
@@ -900,9 +907,9 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
         .tooltip(|_, cx| cx.new(|_| Tip("Hide recent clips".into())).into())
         .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx)));
     let head = div().flex().items_center().justify_between().child(section("Recent")).child(hide);
-    let mut col = div().w(px(RECENT_W)).flex_none().flex().flex_col().gap(px(12.)).child(head);
+    let mut rows = div().id("recent-list").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(8.));
     if list.is_empty() {
-        col = col.child(muted("Clips from today, yesterday and the day before show up here."));
+        rows = rows.child(muted("Clips from today, yesterday and the day before show up here."));
     }
     for c in list {
         let is_sel = open == Some(c.path.as_path());
@@ -911,7 +918,7 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
         let path_r = c.path.clone();
         let (tag, _) = tag_of(&c);
         let key = c.path.display().to_string();
-        col = col.child(
+        rows = rows.child(
             div()
                 .id(SharedString::from(format!("tn-{key}")))
                 .relative()
@@ -919,16 +926,16 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                 .items_center()
                 .gap(px(12.))
                 .p(px(6.))
-                .mx(px(-6.))
                 .rounded(px(10.))
                 .cursor_pointer()
                 .when(is_sel, |d| d.bg(rgb(PANEL_2)))
-                .when(!is_sel, |d| d.hover(|s| s.bg(rgb(SURFACE))))
+                .when(!is_sel, |d| d.bg(rgba((PANEL_2 << 8) | 0x66)).hover(|s| s.bg(rgb(PANEL_2))))
                 .child(
                     div()
                         .relative()
-                        .w(px(120.))
-                        .h(px(67.5))
+                        .flex()
+                        .w(px(114.))
+                        .h(px(64.))
                         .flex_none()
                         .rounded(px(8.))
                         .overflow_hidden()
@@ -959,7 +966,22 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
     }
-    col.into_any_element()
+    div()
+        .w(px(RECENT_W))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(14.))
+        .rounded(px(14.))
+        .bg(rgba((PANEL << 8) | 0xd6))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .overflow_hidden()
+        .child(head)
+        .child(rows)
+        .into_any_element()
 }
 
 /// Side padding of the Clips page.
@@ -983,10 +1005,10 @@ struct GridShape {
     row_h: f32,
 }
 
-/// The title and details under a grid tile's picture.
+/// The title and details section at the bottom of a unified clip card.
 /// Set heights (not the font's line height), so nothing is cut off and
-/// the rename box (26 px) fits in the title's row.
-const TILE_TEXT_H: f32 = 52.;
+/// the rename box (26 px) fits cleanly inside the padded card footer.
+const TILE_TEXT_H: f32 = 60.;
 
 impl GridShape {
     fn fit(width: f32, large: bool) -> Self {
@@ -1197,7 +1219,7 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
                         .items_end()
                         .children(month_select(this, month, *n, shown, cx))
                         .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
-                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(MUTED)).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
+                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(if is_winter() { SOFT } else { MUTED })).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && this.clips_ui.hover_month != Some(month) {
                                 this.clips_ui.hover_month = Some(month);
@@ -1225,45 +1247,40 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
             let path_c = c.path.clone();
             let thumb = div()
                 .relative()
+                .flex()
                 // Pressed here and moved: the clip is carried (to a group chip).
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, _| carry_down(this, path_c.clone(), e)))
-                // Carried away: only a faint copy stays behind.
-                .when(lifted, |d| d.opacity(0.35))
                 .w_full()
                 .h(px(thumb_h))
                 .flex_none()
-                .rounded(px(12.))
+                .rounded_tl(px(13.))
+                .rounded_tr(px(13.))
                 .overflow_hidden()
-                .child(cover(c, 12., cx))
+                .bg(rgb(SURFACE))
+                .child(cover_top(c, 13., cx))
                 // Hovered for a moment: the clip plays here, muted.
                 .children(this.hover_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone()).map(|i| {
-                    div().absolute().top_0().left_0().right_0().bottom_0().child(img(i).size_full().rounded(px(12.)).object_fit(ObjectFit::Contain))
+                    div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded_tl(px(13.)).rounded_tr(px(13.)).object_fit(ObjectFit::Contain))
                 }))
                 // Picked: dimmed a little, so the tick and the outline stand out.
-                .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(12.)).bg(rgba(0xff5a3c22))))
+                .when(picked, |d| d.child(div().absolute().top_0().left_0().right_0().bottom_0().rounded_tl(px(13.)).rounded_tr(px(13.)).bg(rgba(0xff5a3c22))))
                 // Bottom left: the length. Bottom right: on Medal (or uploading).
                 .when(!c.screenshot && c.duration > 0.0, |d| d.child(tile_badge(duration(c.play_length())).absolute().left(px(8.)).bottom(px(8.))))
                 .children(mark.map(|m| m.absolute().right(px(8.)).bottom(px(8.))))
                 .when(selecting, |d| d.child(pick_mark(picked)))
-                .children(fav_star)
-                // The outline: picked or open, the keys' ring, else on hover.
-                .child(if is_sel {
-                    accent_ring(12.)
-                } else if ringed {
-                    div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(12.)).border_2().border_color(rgb(TEXT))
-                } else {
-                    accent_ring(12.).invisible().group_hover("tile", |s| s.visible())
-                });
+                .children(fav_star);
             let details = div()
                 .w_full()
                 .h(px(TILE_TEXT_H))
                 .flex_none()
-                .pt(px(6.))
-                .px(px(2.))
+                .pt(px(8.))
+                .pb(px(8.))
+                .px(px(12.))
                 .flex()
                 .flex_col()
+                .gap(px(2.))
                 .child(div().h(px(26.)).flex_none().flex().items_center().min_w(px(0.)).line_height(px(18.)).child(rename_label(this, c, RenameSpot::Tile, 13., cx)).children(super::groups::dots(this, c)))
-                .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).child(tile_meta(c)));
+                .child(div().h(px(16.)).flex_none().line_height(px(16.)).text_size(px(11.)).text_color(rgb(MUTED)).truncate().child(tile_meta(c)));
             r = r.child(
                 div()
                     .id(id)
@@ -1272,11 +1289,27 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(row_h))
+                    .rounded(px(14.))
+                    .overflow_hidden()
+                    .bg(rgba((PANEL << 8) | 0xdc))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .hover(|s| s.bg(rgba((PANEL_2 << 8) | 0xe6)))
+                    // Carried away: only a faint copy stays behind.
+                    .when(lifted, |d| d.opacity(0.35))
                     .flex()
                     .flex_col()
                     .cursor_pointer()
                     .child(thumb)
                     .child(details)
+                    // The outline wraps the whole unified card: picked/open/hero, keyboard ring, or hover.
+                    .child(if is_sel {
+                        accent_ring(14.)
+                    } else if ringed {
+                        div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).border_2().border_color(rgb(TEXT))
+                    } else {
+                        accent_ring(14.).invisible().group_hover("tile", |s| s.visible())
+                    })
                     .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                         // The click that ends a drawn box isn't also a click on this clip.
                         if std::mem::take(&mut this.clips_ui.swallow_click) {
