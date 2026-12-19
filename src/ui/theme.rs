@@ -218,10 +218,26 @@ pub fn picked(c: u32) -> u32 {
     resolve_in(CURRENT.load(Ordering::Relaxed), c)
 }
 
+/// How far apart two colours are, over red, green and blue.
+fn apart(a: u32, b: u32) -> u32 {
+    (0..3).map(|i| ((a >> (8 * i)) & 0xff).abs_diff((b >> (8 * i)) & 0xff)).sum()
+}
+
+/// Closer than this, a marked row can't be told from what's under it.
+const SHOWS: u32 = 15;
+
+/// A custom theme's `border`, which also marks a menu's row. Too close to the
+/// menu's own colour (a copy of a theme from before 1.0.3 can be), it's one
+/// that shows.
+fn menu_mark(menu: u32, border: u32, text: u32) -> u32 {
+    if apart(menu, border) >= SHOWS { border } else { blend(menu, text, 0.08) }
+}
+
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
     if i == CUSTOM {
-        CUSTOM_COLORS[k].load(Ordering::Relaxed)
+        let c = |k: usize| CUSTOM_COLORS[k].load(Ordering::Relaxed);
+        if k == 5 { menu_mark(c(3), c(5), c(7)) } else { c(k) }
     } else if i >= KIT_FIRST {
         KITS[i - KIT_FIRST].colors()[k]
     } else {
@@ -555,12 +571,20 @@ mod tests {
     /// with PANEL_2: the same colour twice, and the mark can't be seen.
     #[test]
     fn marked_rows_show() {
-        let apart = |a: u32, b: u32| (0..3).map(|i| ((a >> (8 * i)) & 0xff).abs_diff((b >> (8 * i)) & 0xff)).sum::<u32>();
         for t in THEMES.iter().chain(&KITS) {
             for (what, a, b) in [("menu", t.panel_2, t.border), ("menu's edge", t.border, t.border_2), ("surface", t.surface, t.panel_2), ("panel", t.panel, t.panel_2)] {
-                assert!(apart(a, b) >= 15, "{}: {what} {a:06x} and {b:06x} look the same", t.name);
+                assert!(apart(a, b) >= SHOWS, "{}: {what} {a:06x} and {b:06x} look the same", t.name);
             }
         }
+    }
+
+    /// Copies of the themes whose menus had no mark, as custom themes.
+    #[test]
+    fn custom_menus_show_their_mark() {
+        for (menu, text) in [(0x403e41, 0xfcfcfa), (0x292e42, 0xc0caf5), (0x313244, 0xcdd6f4)] {
+            assert!(apart(menu, menu_mark(menu, menu, text)) >= SHOWS);
+        }
+        assert_eq!(menu_mark(0x1a1a1d, 0x242428, 0xf4f1ec), 0x242428);
     }
 
     /// Each pack's glyph names a theme in the list.
