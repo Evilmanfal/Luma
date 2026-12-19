@@ -29,6 +29,8 @@ resvg = "0.45"
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 tiny_http = "0.12"
+# Speech to words for captions (whisper.cpp, on the processor).
+whisper = { path = "vendor/whisper" }
 nnnoiseless = { version = "0.5", default-features = false }
 # Checks the signatures on Luma's updates (Ed25519). Same version reqwest's TLS already uses.
 ring = "0.17"

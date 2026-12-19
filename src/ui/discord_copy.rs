@@ -89,7 +89,7 @@ fn source_kbps(bytes: u64, seconds: f64) -> u32 {
     ((bytes as f64 * 8.0 / 1000.0 / seconds.max(0.5)) - AUDIO_KBPS).max(MIN_VIDEO_KBPS as f64) as u32
 }
 
-fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u32, kind: CopyKind, progress: &AtomicU32, cancel: &AtomicBool) -> anyhow::Result<(u64, u32)> {
+fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u32, kind: CopyKind, captions: Option<crate::captions::Captions>, progress: &AtomicU32, cancel: &AtomicBool) -> anyhow::Result<(u64, u32)> {
     // Above the clip's own bitrate a copy only gets bigger and slower: the
     // detail isn't there to keep (a 23 Mbps clip came out 75% bigger at 80).
     let src_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
@@ -103,7 +103,7 @@ fn make(input: &Path, out: &Path, keep: Vec<(f64, f64)>, seconds: f64, src_h: u3
         kbps = kbps.min(ceiling.max(MIN_VIDEO_KBPS));
         for _ in 0..2 {
             progress.store(0, Ordering::Relaxed);
-            let job = crate::media::ExportJob { input: input.to_path_buf(), output: out.to_path_buf(), keep: keep.clone(), volumes: Vec::new(), height, bitrate_kbps: kbps };
+            let job = crate::media::ExportJob { input: input.to_path_buf(), output: out.to_path_buf(), keep: keep.clone(), volumes: Vec::new(), height, bitrate_kbps: kbps, captions: captions.clone() };
             crate::media::export(&job, progress, cancel)?;
             let size = std::fs::metadata(out)?.len();
             if size < kind.limit() {
@@ -137,6 +137,9 @@ fn copy_path(clip: &crate::library::Clip, keep: &[(f64, f64)], kind: CopyKind) -
     for (a, b) in keep {
         a.to_bits().hash(&mut h);
         b.to_bits().hash(&mut h);
+    }
+    if let Some(c) = clip.captions_on() {
+        serde_json::to_string(c).unwrap_or_default().hash(&mut h);
     }
     let name = clip.path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "clip.mp4".into());
     crate::paths::data_dir().join("discord").join(format!("{:016x}", h.finish())).join(name)
@@ -203,13 +206,15 @@ impl AppView {
         let Some(clip) = self.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(clip.size_bytes);
         let trimmed = if kind == CopyKind::Original { None } else { clip.trimmed_parts() };
+        // Captions are drawn into the copy (the original stays as it is).
+        let captions = clip.captions_on().cloned();
         // Clips from before 1.0.1 can have the mic only in a second track,
         // which Discord doesn't play: those are always mixed into a copy.
         let mic_unheard = || {
             let names = crate::media::audio_track_names(&path);
             names.len() > 1 && !names.iter().any(|n| n.eq_ignore_ascii_case("all audio"))
         };
-        if clip.screenshot || kind == CopyKind::Original || (trimmed.is_none() && size < kind.limit() && !mic_unheard()) {
+        if clip.screenshot || kind == CopyKind::Original || (trimmed.is_none() && size < kind.limit() && captions.is_none() && !mic_unheard()) {
             let msg = match kind {
                 CopyKind::Original => format!("Copied the original ({}). Paste it anywhere", mb(size)),
                 _ => format!("Copied ({}, already under {}). Paste it into Discord", mb(size), kind.label()),
@@ -254,7 +259,7 @@ impl AppView {
                     std::fs::create_dir_all(dir)?;
                 }
                 tidy();
-                let made = make(&path, &out, keep, seconds, src_h, kind, &progress, &cancel);
+                let made = make(&path, &out, keep, seconds, src_h, kind, captions, &progress, &cancel);
                 if cancel.load(Ordering::Relaxed) {
                     let _ = std::fs::remove_file(&out);
                     anyhow::bail!("cancelled");
@@ -522,7 +527,7 @@ pub fn self_test(input: &Path, nitro: bool) {
     let progress = AtomicU32::new(0);
     let t = std::time::Instant::now();
     println!("source {}x{} {:.1} fps {:.1}s {} bytes ({kind:?})", src.width, src.height, src.fps, src.duration, std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
-    match make(input, &out, vec![(0.0, src.duration)], src.duration, src.height, kind, &progress, &AtomicBool::new(false)).and_then(|(size, _)| Ok((size, crate::media::info(&out)?))) {
+    match make(input, &out, vec![(0.0, src.duration)], src.duration, src.height, kind, None, &progress, &AtomicBool::new(false)).and_then(|(size, _)| Ok((size, crate::media::info(&out)?))) {
         Ok((size, made)) => println!("copy   {}x{} {:.1} fps {:.1}s {} bytes in {:.1}s", made.width, made.height, made.fps, made.duration, size, t.elapsed().as_secs_f64()),
         Err(e) => println!("failed after {:.1}s: {e:#}", t.elapsed().as_secs_f64()),
     }

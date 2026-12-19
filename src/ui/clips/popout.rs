@@ -187,6 +187,7 @@ pub fn release_popout_player(this: &mut AppView, window: &mut Window) {
     }
     if let Some(mut ed) = this.editor.take() {
         ed.pause();
+        crate::ui::editor::captions::forget(&mut ed, window);
         if let Some(img) = ed.take_image() {
             let _ = window.drop_image(img);
         }

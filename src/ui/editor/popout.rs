@@ -17,6 +17,7 @@ pub fn play_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx
         }
         if let Some(mut old) = this.editor.take() {
             old.pause();
+            captions::forget(&mut old, window);
             if let Some(img) = old.image.take() {
                 let _ = window.drop_image(img);
             }

@@ -269,7 +269,7 @@ impl Picture {
 /// Inter Tight (built into the exe) for GDI; Segoe UI if it couldn't be loaded.
 static INTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-fn load_fonts() -> bool {
+pub(crate) fn load_fonts() -> bool {
     *INTER.get_or_init(|| {
         let fonts: [&[u8]; 3] = [
             include_bytes!("../assets/fonts/InterTight-Regular.ttf"),

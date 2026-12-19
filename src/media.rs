@@ -691,6 +691,8 @@ pub struct ExportJob {
     pub height: u32,
     /// Video bitrate, kilobits per second.
     pub bitrate_kbps: u32,
+    /// Captions to draw into the picture.
+    pub captions: Option<crate::captions::Captions>,
 }
 
 /// Sets `r` to hand out the video as NV12 frames of exactly `w`x`h`.
@@ -713,6 +715,20 @@ unsafe fn export_reader(r: IMFSourceReader, w: u32, h: u32, fps: u32) -> Result<
 
 /// Re-encodes the kept parts into a new MP4. `progress` goes 0..=1000.
 pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
+    // LUMA_EXPORT_CPU: the CPU path, for comparing.
+    let cpu = std::env::var_os("LUMA_EXPORT_CPU").is_some();
+    match export_on(job, cpu, progress, cancel) {
+        // A card that can't draw captions onto its frames: do without it.
+        Err(e) if !cpu && job.captions.is_some() && !cancel.load(Ordering::Relaxed) => {
+            crate::paths::log(format!("export with captions: {e:#}; again on the CPU"));
+            progress.store(0, Ordering::Relaxed);
+            export_on(job, true, progress, cancel)
+        }
+        r => r,
+    }
+}
+
+fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
     mf::init_thread();
     let src = info(&job.input)?;
     let (w, h) = crate::capture::d3d::output_size((src.width, src.height), job.height, "original");
@@ -720,8 +736,7 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
     let frame_dur = SEC / fps as i64;
     // Decoded (and resized) on the graphics card when it can: on the CPU,
     // resizing 1080p to 720p made decoding 6x slower than encoding.
-    // LUMA_EXPORT_CPU: the CPU path, for comparing.
-    let gpu = if std::env::var_os("LUMA_EXPORT_CPU").is_some() { Err(anyhow!("turned off")) } else { unsafe { gpu_reader(&job.input) } };
+    let gpu = if cpu { Err(anyhow!("turned off")) } else { unsafe { gpu_reader(&job.input) } };
     let (r, _gpu) = match unsafe { gpu.and_then(|(r, gpu, mgr)| export_reader(r, w, h, fps).map(|r| (r, Some((gpu, mgr))))) } {
         Ok(v) => v,
         Err(e) => {
@@ -739,6 +754,8 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
         }
         let cur_v = r.GetCurrentMediaType(FIRST_VIDEO)?;
         let (rw, rh) = unpack(cur_v.GetUINT64(&MF_MT_FRAME_SIZE)?);
+
+        let mut burn = job.captions.as_ref().map(|c| crate::captions::burn::Burn::new(c, rw, rh, _gpu.as_ref().map(|g| &g.0))).transpose().context("captions")?;
 
         let tmp = job.output.with_extension("part.mp4");
         let mut a = None;
@@ -870,7 +887,12 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
                     sample.SetSampleTime(t)?;
                     sample.SetSampleDuration(frame_dur)?;
                     let t_copy = std::time::Instant::now();
-                    let sample = if _gpu.is_some() { sample } else { packed_nv12(&sample, rw, rh, t, frame_dur).context("copy video frame")? };
+                    let at = ts.max(s0) as f64 / SEC as f64;
+                    let sample = match &mut burn {
+                        Some(b) if _gpu.is_some() => b.on_gpu(at, sample).context("draw caption")?,
+                        _ if _gpu.is_some() => sample,
+                        b => packed_nv12(&sample, rw, rh, t, frame_dur, b.as_mut().map(|b| (b, at))).context("copy video frame")?,
+                    };
                     perf.1 += t_copy.elapsed().as_secs_f64();
                     let t_write = std::time::Instant::now();
                     writer.WriteSample(vs, &sample).context("write video")?;
@@ -1018,7 +1040,7 @@ impl EncoderGate {
 /// `w`×`h`. Some decoders (the AV1 one with Luma's own recordings) hand over
 /// 2D buffers whose current length is 0, or rows with padding: the H.264
 /// encoder refuses both with "The parameter is incorrect".
-unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64) -> Result<IMFSample> {
+unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64, burn: Option<(&mut crate::captions::burn::Burn, f64)>) -> Result<IMFSample> {
     let size = (w * h * 3 / 2) as usize;
     // Straight into the sample the encoder gets: one copy per frame.
     let out = MFCreateMemoryBuffer(size as u32)?;
@@ -1045,6 +1067,7 @@ unsafe fn packed_nv12(sample: &IMFSample, w: u32, h: u32, time: i64, dur: i64) -
             Err(e) => Err(e),
         }
     };
+    let r = r.and_then(|_| burn.map_or(Ok(()), |(b, t)| b.in_memory(t, dst)));
     out.Unlock()?;
     r?;
     out.SetCurrentLength(size as u32)?;

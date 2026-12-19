@@ -119,6 +119,8 @@ pub struct AppView {
     pub favorites_only: bool,
     /// The keyboard shortcut sheet (press ?).
     pub shortcuts: shortcuts::Sheet,
+    /// Captions being made (one clip at a time).
+    pub captions_job: Option<editor::captions::CaptionsJob>,
     /// The What's new sheet, shown once after an update.
     pub whats_new: whats_new::Sheet,
     /// Isolated Winter Wonderland snow + interactive shovel overlay.
@@ -525,6 +527,7 @@ impl AppView {
             favorites_only: false,
             filter_group: None,
             shortcuts: Default::default(),
+            captions_job: None,
             whats_new: Default::default(),
             snow_view: cx.new(|_| snow::SnowView::new()),
             winter_bg: cx.new(|_| winter_bg::WinterBgView::new()),
@@ -2109,7 +2112,7 @@ impl AppView {
         self.uploads.push(Upload { path: path.clone(), progress: progress.clone(), error: None, done: false, trimming: true });
         // Ends in ".part.mp4" so the clips-folder scan leaves it alone.
         let out = path.with_extension("trim.part.mp4");
-        let job = crate::media::ExportJob { input: path.clone(), output: out.clone(), keep: keep.clone(), volumes: Vec::new(), height: 0, bitrate_kbps: self.settings.recording.bitrate_mbps * 1000 };
+        let job = crate::media::ExportJob { input: path.clone(), output: out.clone(), keep: keep.clone(), volumes: Vec::new(), height: 0, bitrate_kbps: self.settings.recording.bitrate_mbps * 1000, captions: None };
         let created = clip.created;
         spawn_job(
             cx,
@@ -2144,6 +2147,7 @@ impl AppView {
                             c.trim = None;
                             c.cuts.clear();
                             c.events = c.events.iter().filter_map(|(t, n)| crate::library::remap_time(*t, &keep).map(|t| (t, n.clone()))).collect();
+                            c.captions = c.captions.as_ref().map(|x| x.trimmed(&keep));
                             // Medal's picture was of the full clip.
                             c.thumb = None;
                         }
@@ -3191,6 +3195,7 @@ impl Render for AppView {
                 // Typing in a text box (the search, the rename box): keys are text.
                 let typing = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                 match e.keystroke.key.as_str() {
+                    "escape" if editor::captions::commit(this, window, cx) => {}
                     "escape" if renaming => editor::cancel_rename(this, window, cx),
                     "escape" if fullscreen => {
                         editor::set_fullscreen(this, false, window);

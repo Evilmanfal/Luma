@@ -680,11 +680,14 @@ pub struct ClipsView {
     /// Clips start again when they reach their end (the loop button in the
     /// popout and the editor).
     pub loop_play: bool,
+    /// Captions: the language listened for ("en", "auto"…) and how new ones look.
+    pub captions_language: String,
+    pub captions_style: crate::captions::Style,
 }
 
 impl Default for ClipsView {
     fn default() -> Self {
-        ClipsView { autoplay_big: true, autoplay_hover: true, sort: "newest".into(), large_grid: false, hide_recent: false, hide_top: false, loop_play: false }
+        ClipsView { autoplay_big: true, autoplay_hover: true, sort: "newest".into(), large_grid: false, hide_recent: false, hide_top: false, loop_play: false, captions_language: "en".into(), captions_style: Default::default() }
     }
 }
 

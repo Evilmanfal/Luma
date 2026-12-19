@@ -52,6 +52,9 @@ pub struct Clip {
     pub tagged: Vec<Tagged>,
     /// The groups it's in (their ids, see `Group`).
     pub groups: Vec<String>,
+    /// What's said in it, made and edited in the editor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captions: Option<crate::captions::Captions>,
 }
 
 /// A group of clips made by the user, like "Aces" or "Funny". A clip can
@@ -133,6 +136,11 @@ impl Clip {
         let keep = keep_parts(a, b, &self.cuts);
         let whole = matches!(keep.as_slice(), [(x, y)] if *x <= 0.05 && (self.duration <= 0.0 || *y >= self.duration - 0.05));
         (!whole && !keep.is_empty()).then_some(keep)
+    }
+
+    /// Its captions, when there are some and they're turned on.
+    pub fn captions_on(&self) -> Option<&crate::captions::Captions> {
+        self.captions.as_ref().filter(|c| c.on && !c.lines.is_empty())
     }
 
     /// How long it plays: the saved trim, less the cut sections.
