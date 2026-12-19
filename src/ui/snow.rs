@@ -32,8 +32,8 @@ const MAX_FLAKES: usize = 54;
 const MAX_CHUNKS: usize = 72;
 /// Horizontal resolution of the bottom window snowbank heightfield (smooth via quadratic Béziers).
 const DRIFT_BINS: usize = 64;
-/// Maximum height (logical px) of the bottom snowbank so it stays sleek and never hides controls.
-const MAX_DRIFT_H: f32 = 14.0;
+/// Maximum height (logical px) of the bottom snowbank (edges bank taller than the middle).
+const MAX_DRIFT_H: f32 = 22.0;
 /// Duration of the gentle fade-in when Winter Wonderland / Snowfall turns on.
 const FADE_IN_SECS: f32 = 0.6;
 /// Idle snowfall cadence (~30 FPS) vs interactive shoveling/throwing cadence (~60 FPS).
@@ -264,11 +264,13 @@ impl SnowState {
             let f = self.spawn_flake(true, h);
             self.flakes.push(f);
         }
-        // Start with a sleek, gently undulating snowbank along the bottom edge.
+        // Start with a concave snowbank: banked along the left/right edges and nearly bare in the middle.
         for i in 0..DRIFT_BINS {
             let t = i as f32 / (DRIFT_BINS - 1) as f32;
+            let d = (t * 2.0 - 1.0).abs();
+            let concave = d * d;
             let wave = (t * std::f32::consts::TAU * 2.5 + 0.4).sin() * 0.9 + (t * std::f32::consts::TAU * 6.0 + 1.1).cos() * 0.45 + (t * std::f32::consts::TAU * 11.0).sin() * 0.2;
-            self.drift[i] = (4.2 + wave).max(1.8);
+            self.drift[i] = (0.4 + 5.2 * concave + wave * (0.35 + 0.65 * concave)).max(0.2);
         }
         self.mesh.dirty = true;
         self.mesh.urgent = true;
@@ -333,6 +335,7 @@ impl SnowState {
         let breeze = (self.elapsed * 0.23).sin() * 14.0 + (self.elapsed * 0.09).cos() * 6.0;
 
         let mut deposited = false;
+        let mut edge_fill = edge_fill_ratio(&self.drift, MAX_DRIFT_H, 0.2);
         for idx in 0..self.flakes.len() {
             let mut f = self.flakes[idx];
             let vy = (20.0 + 44.0 * f.z) * f.speed;
@@ -347,13 +350,27 @@ impl SnowState {
             }
             f.y += vy * dt;
 
-            // Land on the bottom snowbank heightfield.
+            // Land on the bottom snowbank heightfield (sweeping toward the edges first until they bank up).
             let x_clamped = f.x.clamp(0.0, 1.0);
             let bin = ((x_clamped * (DRIFT_BINS as f32 - 1.0)).round() as usize).min(DRIFT_BINS - 1);
             let surface_y = h - self.drift[bin];
             if f.y >= surface_y {
-                if deposit(&mut self.drift, bin, 0.38 * (0.55 + 0.65 * f.z), MAX_DRIFT_H, 0.2) {
+                let amount = 0.38 * (0.55 + 0.65 * f.z);
+                if deposit(&mut self.drift, bin, amount, MAX_DRIFT_H, 0.2, edge_fill) {
                     deposited = true;
+                }
+                let t = bin as f32 / (DRIFT_BINS - 1).max(1) as f32;
+                let d = (t * 2.0 - 1.0).abs();
+                if d < 0.72 && edge_fill < 0.85 {
+                    let edge_span = ((DRIFT_BINS as f32 * 0.18).round() as usize).max(1);
+                    let offset = (self.rng.next_u32() as usize) % edge_span;
+                    let edge_bin = if t < 0.5 { offset } else { DRIFT_BINS - 1 - offset };
+                    if deposit(&mut self.drift, edge_bin, amount * 0.55 * (1.0 - edge_fill), MAX_DRIFT_H, 0.2, edge_fill) {
+                        deposited = true;
+                    }
+                }
+                if deposited {
+                    edge_fill = edge_fill_ratio(&self.drift, MAX_DRIFT_H, 0.2);
                 }
                 self.flakes[idx] = self.spawn_flake(false, h);
             } else {
@@ -369,7 +386,7 @@ impl SnowState {
         // Only run slope diffusion while snow is actively settling.
         if self.settle_timer > 0.0 {
             self.settle_timer = (self.settle_timer - dt).max(0.0);
-            diffuse(&mut self.drift, (dt * 6.5).min(0.3));
+            diffuse(&mut self.drift, (dt * 4.0).min(0.2));
             self.mesh.dirty = true;
         }
 
@@ -414,7 +431,7 @@ impl SnowState {
                 // Stab cleanly into the snowbank!
                 self.shovel.mode = ShovelMode::Planted { x: x.clamp(32.0, (w - 32.0).max(32.0)) };
                 // Ensure a small pillow of snow right around the planted blade and kick up an impact puff.
-                deposit(&mut self.drift, bin, 0.8, MAX_DRIFT_H, 0.2);
+                deposit(&mut self.drift, bin, 0.8, MAX_DRIFT_H, 0.2, 1.0);
                 self.settle_timer = self.settle_timer.max(1.0);
                 self.mesh.dirty = true;
                 self.mesh.urgent = true;
@@ -561,7 +578,7 @@ impl SnowState {
                 }
             }
         }
-        let (fill_path, rim_path) = build_drift_paths(&self.drift, origin_x, base_y, width, 0.022, 1.1);
+        let (fill_path, rim_path) = build_drift_paths(&self.drift, origin_x, base_y, width, 0.0, 1.1);
         self.mesh.fill = fill_path;
         self.mesh.rim = rim_path;
         self.mesh.origin_x = origin_x;
@@ -799,13 +816,13 @@ fn build_drift_paths<const N: usize>(bins: &[f32; N], origin_x: f32, base_y: f32
     }
 
     let step_x = width / (N - 1) as f32;
-    let taper_w = (taper_frac * width).clamp(14.0, 48.0);
+    let taper_w = if taper_frac <= 0.0 { 0.0 } else { (taper_frac * width).clamp(14.0, 48.0) };
     let mut peak_h = 0.0f32;
 
     let sample = |i: usize| -> (f32, f32) {
         let lx = i as f32 * step_x;
         let edge_dist = lx.min(width - lx);
-        let env = if edge_dist < taper_w { (edge_dist / taper_w).clamp(0.0, 1.0).powf(0.45) } else { 1.0 };
+        let env = if taper_w > 0.0 && edge_dist < taper_w { (edge_dist / taper_w).clamp(0.0, 1.0).powf(0.45) } else { 1.0 };
         let h = bins[i].max(0.0) * env;
         (origin_x + lx, base_y - h)
     };
@@ -845,28 +862,55 @@ fn build_drift_paths<const N: usize>(bins: &[f32; N], origin_x: f32, base_y: f32
     (fill_pb.build().ok(), rim_pb.build().ok())
 }
 
-/// Slightly varied ceiling per column so a full snowbank retains soft rolling hills.
+/// Concave ceiling per column: taller banks along the left/right edges, dipping
+/// lower in the middle, with subtle organic rolling hills.
 fn ridge_cap<const N: usize>(bin: usize, max_h: f32, phase: f32) -> f32 {
     let t = bin as f32 / (N - 1).max(1) as f32;
+    let d = (t * 2.0 - 1.0).abs();
+    let concave = d * d;
+    let base = 0.38 + 0.48 * concave;
     let hill = 0.5
         + 0.28 * (t * std::f32::consts::TAU * 3.0 + phase).sin()
         + 0.14 * (t * std::f32::consts::TAU * 7.0 + phase * 2.1).cos()
         + 0.08 * (t * std::f32::consts::TAU * 13.0 + phase * 0.7).sin();
-    max_h * (0.64 + 0.36 * hill.clamp(0.0, 1.0))
+    max_h * (base + 0.14 * hill.clamp(0.0, 1.0))
+}
+
+/// Fraction [0.0, 1.0] of how full the outer ~20% edge banks are relative to their concave cap.
+fn edge_fill_ratio<const N: usize>(bins: &[f32; N], max_h: f32, phase: f32) -> f32 {
+    let edge_bins = (N / 5).max(1);
+    let mut sum = 0.0f32;
+    let mut cap_sum = 0.0f32;
+    for i in 0..N {
+        if i < edge_bins || i >= N - edge_bins {
+            sum += bins[i].max(0.0);
+            cap_sum += ridge_cap::<N>(i, max_h, phase).max(0.001);
+        }
+    }
+    if cap_sum <= 0.0 { 1.0 } else { (sum / cap_sum).clamp(0.0, 1.0) }
 }
 
 /// Deposits a broad, soft mound of snow centered at `bin`, capped organically at `max_h`.
+/// Using `edge_fill`, snow builds up the outer edges first before filling in the middle.
 /// Returns `true` if any bin actually increased.
-fn deposit<const N: usize>(bins: &mut [f32; N], bin: usize, amount: f32, max_h: f32, phase: f32) -> bool {
+fn deposit<const N: usize>(bins: &mut [f32; N], bin: usize, amount: f32, max_h: f32, phase: f32, edge_fill: f32) -> bool {
     const KERNEL: [(isize, f32); 5] = [(-2, 0.22), (-1, 0.62), (0, 1.0), (1, 0.62), (2, 0.22)];
     let mut changed = false;
     for (offset, weight) in KERNEL {
         let idx = bin as isize + offset;
         if idx >= 0 && idx < N as isize {
             let u = idx as usize;
+            let t = u as f32 / (N - 1).max(1) as f32;
+            let d = (t * 2.0 - 1.0).abs();
+            let gain = if d >= 0.72 {
+                1.35
+            } else {
+                let progress = ((edge_fill - (1.0 - d) * 0.65) / 0.30).clamp(0.0, 1.0);
+                0.08 + 0.92 * progress
+            };
             let cap = ridge_cap::<N>(u, max_h, phase);
             let slot = &mut bins[u];
-            let next = (*slot + amount * weight).min(cap.max(*slot));
+            let next = (*slot + amount * weight * gain).min(cap.max(*slot));
             if next > *slot + 0.001 {
                 *slot = next;
                 changed = true;
@@ -1467,6 +1511,39 @@ mod tests {
         let max_c = (0..DRIFT_BINS).map(|i| ridge_cap::<DRIFT_BINS>(i, MAX_DRIFT_H, 0.2)).fold(f32::MIN, f32::max);
         assert!(max_c <= MAX_DRIFT_H + 0.001);
         assert!(max_c - min_c > 1.0, "ridge cap should produce gentle rolling hills");
+        let left_cap = ridge_cap::<DRIFT_BINS>(0, MAX_DRIFT_H, 0.2);
+        let right_cap = ridge_cap::<DRIFT_BINS>(DRIFT_BINS - 1, MAX_DRIFT_H, 0.2);
+        let mid_cap = ridge_cap::<DRIFT_BINS>(DRIFT_BINS / 2, MAX_DRIFT_H, 0.2);
+        assert!(left_cap > mid_cap && right_cap > mid_cap, "concave cap should be taller at edges ({left_cap}, {right_cap}) than center ({mid_cap})");
+    }
+
+    #[test]
+    fn concave_snow_fills_edges_before_middle() {
+        let mut st = SnowState::new();
+        st.ensure_seeded(720.0);
+        st.drift.fill(0.0);
+
+        for _ in 0..80 {
+            st.step(0.05, 1280.0, 720.0);
+        }
+        let edge_avg = (st.drift[0..8].iter().sum::<f32>() + st.drift[DRIFT_BINS - 8..DRIFT_BINS].iter().sum::<f32>()) / 16.0;
+        let mid_avg = st.drift[DRIFT_BINS / 2 - 4..DRIFT_BINS / 2 + 4].iter().sum::<f32>() / 8.0;
+        assert!(edge_avg > mid_avg * 2.0, "edges should fill up well ahead of the middle (edge={edge_avg}, mid={mid_avg})");
+
+        // Once the edges are banked, snow continues filling in the middle.
+        for i in 0..DRIFT_BINS {
+            let t = i as f32 / (DRIFT_BINS - 1) as f32;
+            let d = (t * 2.0 - 1.0).abs();
+            if d >= 0.6 {
+                st.drift[i] = ridge_cap::<DRIFT_BINS>(i, MAX_DRIFT_H, 0.2);
+            }
+        }
+        let mid_before = st.drift[DRIFT_BINS / 2 - 4..DRIFT_BINS / 2 + 4].iter().sum::<f32>() / 8.0;
+        for _ in 0..500 {
+            st.step(0.05, 1280.0, 720.0);
+        }
+        let mid_after = st.drift[DRIFT_BINS / 2 - 4..DRIFT_BINS / 2 + 4].iter().sum::<f32>() / 8.0;
+        assert!(mid_after > mid_before + 1.0, "middle should fill in once edges are banked ({mid_before} -> {mid_after})");
     }
 
     #[test]

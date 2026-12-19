@@ -121,6 +121,7 @@ pub struct WinterBgView {
     animate: bool,
     focused: bool,
     header_visible: bool,
+    show_village: bool,
     timer_running: bool,
     elapsed: f32,
     last_tick: Option<Instant>,
@@ -140,6 +141,7 @@ impl WinterBgView {
             animate: true,
             focused: false,
             header_visible: true,
+            show_village: true,
             timer_running: false,
             elapsed: 0.0,
             last_tick: None,
@@ -155,7 +157,9 @@ impl WinterBgView {
         for i in 0..AURORA_LAYERS {
             self.aurora_layers[i] = render_aurora_layer(self.seed, i, AURORA_TEX_W, AURORA_TEX_H);
         }
-        self.village = render_village_image(self.seed, VILLAGE_SVG_W, VILLAGE_SVG_H);
+        if self.show_village {
+            self.village = render_village_image(self.seed, VILLAGE_SVG_W, VILLAGE_SVG_H);
+        }
     }
 
     fn drop_textures(&mut self, window: &mut Window) {
@@ -172,15 +176,16 @@ impl WinterBgView {
     /// Updates visibility, focus, and animation flags from `AppView::render`.
     /// Generates fresh randomized aurora & village textures when entering Winter
     /// Wonderland, and frees them when leaving.
-    pub fn sync(&mut self, active: bool, animate: bool, focused: bool, header_visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn sync(&mut self, active: bool, animate: bool, focused: bool, header_visible: bool, show_village: bool, window: &mut Window, cx: &mut Context<Self>) {
         let entering = active && !self.active;
         let leaving = !active && self.active;
-        let changed = self.active != active || self.animate != animate || self.focused != focused || self.header_visible != header_visible;
+        let changed = self.active != active || self.animate != animate || self.focused != focused || self.header_visible != header_visible || self.show_village != show_village;
 
         self.active = active;
         self.animate = animate;
         self.focused = focused;
         self.header_visible = header_visible;
+        self.show_village = show_village;
 
         if leaving {
             self.drop_textures(window);
@@ -190,14 +195,21 @@ impl WinterBgView {
         if !active {
             return;
         }
+        if !show_village {
+            if let Some(old) = self.village.take() {
+                let _ = window.drop_image(old);
+            }
+        }
         if entering {
             let mut rng = Rng::from_entropy();
             self.seed = rng.next_u64();
             self.aurora = Arc::new(AuroraScene::new(&mut rng));
             self.rebuild_textures(window);
             self.last_tick = Some(Instant::now());
-        } else if self.village.is_none() || self.aurora_layers[0].is_none() {
+        } else if self.aurora_layers[0].is_none() {
             self.rebuild_textures(window);
+        } else if show_village && self.village.is_none() {
+            self.village = render_village_image(self.seed, VILLAGE_SVG_W, VILLAGE_SVG_H);
         }
 
         if !focused || !animate {
@@ -300,16 +312,20 @@ impl Render for WinterBgView {
 
         // Bottom side: cached, randomized storybook Winter Village whose twilight sky
         // rises softly upward and merges seamlessly into the aurora glow above.
-        let village_el = self.village.clone().map(|img| {
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(px(VILLAGE_H))
-                .opacity(0.68)
-                .child(gpui::img(img).size_full().object_fit(gpui::ObjectFit::Cover))
-        });
+        let village_el = if self.show_village {
+            self.village.clone().map(|img| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(VILLAGE_H))
+                    .opacity(0.68)
+                    .child(gpui::img(img).size_full().object_fit(gpui::ObjectFit::Cover))
+            })
+        } else {
+            None
+        };
 
         div()
             .absolute()

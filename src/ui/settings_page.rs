@@ -1987,6 +1987,16 @@ fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppVie
                             }
                         },
                     ))
+                    .child(switch(
+                        "winter-village",
+                        "Winter village",
+                        "Show the illustrated alpine village along the bottom edge",
+                        a.winter_village,
+                        cx,
+                        |t| {
+                            t.settings.app.winter_village = !t.settings.app.winter_village;
+                        },
+                    ))
                 })
                 .child(custom_theme(this, cx))
                 .child(app_icon_row(window, cx))

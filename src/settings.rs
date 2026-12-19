@@ -505,6 +505,9 @@ pub struct App {
     /// Falling snow that accumulates along the bottom edge (Winter Wonderland theme).
     #[serde(default = "default_true")]
     pub winter_snow: bool,
+    /// Illustrated alpine village along the bottom edge (Winter Wonderland theme).
+    #[serde(default = "default_true")]
+    pub winter_village: bool,
     /// Discord Rich Presence: your Discord status shows the game being clipped.
     pub discord_presence: bool,
     /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own,
@@ -576,6 +579,7 @@ impl Default for App {
             performance_mode: false,
             animations: true,
             winter_snow: true,
+            winter_village: true,
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),

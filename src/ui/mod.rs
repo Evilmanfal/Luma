@@ -3008,7 +3008,7 @@ impl Render for AppView {
         });
         let header_visible = !(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false));
         let winter_active = theme::is_winter();
-        self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, window, cx));
+        self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, self.settings.app.winter_village, window, cx));
         let snow_active = winter_active && self.settings.app.winter_snow && self.settings.app.animate();
         let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none();
         self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, header_visible, cx));
