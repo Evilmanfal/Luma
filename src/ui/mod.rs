@@ -96,6 +96,11 @@ pub struct AppView {
     game_clips: u32,
     /// Recording turned on by hand (Manual mode or the toggle hotkey).
     manual: bool,
+    /// `manual` only for a full recording: once that ends, so does this, and
+    /// `paused` is put back to what's kept here.
+    for_session: Option<bool>,
+    /// `manual` with no game open: the desktop was asked for, until a game opens.
+    desktop_by_hand: bool,
     /// The user stopped recording; don't restart it until they turn it on again.
     paused: bool,
     toast: Option<(String, bool, Instant)>,
@@ -469,6 +474,8 @@ impl AppView {
             game_since: 0,
             game_clips: 0,
             manual: false,
+            for_session: None,
+            desktop_by_hand: false,
             paused: false,
             toast: None,
             undo_toast: false,
@@ -1427,6 +1434,7 @@ impl AppView {
     /// Stops clipping (the replay buffer too) until resumed or a game opens.
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.paused = paused;
+        self.for_session = None;
         if paused {
             self.manual = false;
             self.recorder.stop();
@@ -1519,6 +1527,9 @@ impl AppView {
                 // A game opened: record it, like Medal, even if recording was
                 // paused earlier with the hotkey.
                 self.paused = false;
+                if let Some(was_paused) = self.for_session.as_mut() {
+                    *was_paused = false;
+                }
                 let stop = Arc::new(AtomicBool::new(false));
                 if self.settings.autoclip.screen_detection || g.events != games::EventSource::Screen {
                     crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
@@ -1557,7 +1568,17 @@ impl AppView {
         }
         let r = &self.settings.recording;
         let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
-        let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
+        // The full recording that recording was turned on for is over.
+        if self.for_session.is_some() && self.recorder.session_running().is_none() && !self.recorder.session_starting() {
+            self.paused = self.for_session.take().unwrap_or(false);
+            self.manual = false;
+        }
+        if game_allowed || !self.manual {
+            self.desktop_by_hand = false;
+        }
+        let desktop = r.record_desktop || self.desktop_by_hand;
+        let by_hand = self.manual || self.recorder.session_running().is_some();
+        let want = !self.paused && wants_recording(r.enabled, by_hand, game_allowed, desktop);
         // What to record. With "Just the game" it's the game's own window and
         // nothing else: no fallback to the whole screen while its window
         // isn't up yet (Luma waits for it instead).
@@ -1591,6 +1612,7 @@ impl AppView {
                     _ => Some(Source::PrimaryMonitor),
                 }
             }
+            _ if !desktop => None,
             _ => Some(
                 crate::capture::d3d::monitors()
                     .into_iter()
@@ -1789,6 +1811,14 @@ impl AppView {
         self.inject_note = Some(format!("In-game overlay loaded into {}", g.exe));
     }
 
+    /// Recording, turned on with a hotkey: the game, or with none open the desktop.
+    fn turn_on_by_hand(&mut self, cx: &mut Context<Self>) {
+        self.manual = true;
+        self.paused = false;
+        self.desktop_by_hand = !self.game.as_ref().is_some_and(|g| self.settings.game(&g.name).record);
+        self.tick(cx);
+    }
+
     fn on_action(&mut self, a: Action, cx: &mut Context<Self>) {
         match a {
             Action::SaveClip => self.save_clip("hotkey", self.clip_len(), cx),
@@ -1811,9 +1841,10 @@ impl AppView {
             }
             Action::ToggleSession => {
                 if !self.recorder.is_recording() {
-                    self.manual = true;
-                    self.paused = false;
-                    self.tick(cx);
+                    // Already on by hand, it stays on after.
+                    let was_paused = (!self.manual).then_some(self.paused);
+                    self.turn_on_by_hand(cx);
+                    self.for_session = was_paused;
                 }
                 let req = self.request("session", 0, 0);
                 let was_starting = self.recorder.session_starting();
@@ -1830,15 +1861,14 @@ impl AppView {
                 cx.notify();
             }
             Action::ToggleRecording => {
+                self.for_session = None;
                 if self.recorder.is_recording() {
                     self.paused = true;
                     self.manual = false;
                     self.recorder.stop();
                     self.overlay.toast("Recording paused", "Press the hotkey again to resume");
                 } else {
-                    self.paused = false;
-                    self.manual = true;
-                    self.tick(cx);
+                    self.turn_on_by_hand(cx);
                     self.overlay.toast("Recording", "Replay buffer is running");
                 }
                 cx.notify();
@@ -3419,3 +3449,23 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
+/// Whether to record: by itself (`auto`) or asked for (`by_hand`), and only a
+/// game, or the desktop if that may be recorded.
+fn wants_recording(auto: bool, by_hand: bool, game: bool, desktop: bool) -> bool {
+    (auto || by_hand) && (game || desktop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_recording;
+
+    #[test]
+    fn desktop_only_if_allowed() {
+        for (auto, by_hand) in [(true, false), (false, true), (true, true)] {
+            assert!(wants_recording(auto, by_hand, true, false));
+            assert!(wants_recording(auto, by_hand, false, true));
+            assert!(!wants_recording(auto, by_hand, false, false));
+        }
+        assert!(!wants_recording(false, false, true, true));
+    }
+}
