@@ -8,3 +8,4 @@ target/
 /scratch/
 *.part.mp4
 *.passphrase
+.wrangler/

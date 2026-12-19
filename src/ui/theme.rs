@@ -43,9 +43,9 @@ pub const THEMES: [Theme; 14] = [
     Theme { key: "github-dark", name: "GitHub Dark", bg: 0x0d1117, surface: 0x161b22, panel: 0x161b22, panel_2: 0x21262d, line: 0x21262d, border: 0x30363d, border_2: 0x3d444d, text: 0xe6edf3, soft: 0xc9d1d9, muted: 0x7d8590, accent: 0x2f81f7, accent_hover: 0x4493f8, red: 0xf85149, gold: 0xd29922, blue: 0x58a6ff },
     Theme { key: "material", name: "Material Theme", bg: 0x263238, surface: 0x2c3b41, panel: 0x2a373e, panel_2: 0x34444c, line: 0x2e3c43, border: 0x3b4d55, border_2: 0x455a64, text: 0xeeffff, soft: 0xb0bec5, muted: 0x78909c, accent: 0x80cbc4, accent_hover: 0x9ad8d2, red: 0xf07178, gold: 0xffcb6b, blue: 0x82aaff },
     Theme { key: "night-owl", name: "Night Owl", bg: 0x011627, surface: 0x0b253a, panel: 0x0b2942, panel_2: 0x13344f, line: 0x122d42, border: 0x1d3b53, border_2: 0x234d6b, text: 0xd6deeb, soft: 0xb2c2d4, muted: 0x6e8aa3, accent: 0x82aaff, accent_hover: 0xa3c0ff, red: 0xef5350, gold: 0xecc48d, blue: 0x7fdbca },
-    Theme { key: "monokai-pro", name: "Monokai Pro", bg: 0x221f22, surface: 0x2d2a2e, panel: 0x2d2a2e, panel_2: 0x403e41, line: 0x363437, border: 0x403e41, border_2: 0x5b595c, text: 0xfcfcfa, soft: 0xc1c0c0, muted: 0x939293, accent: 0xffd866, accent_hover: 0xffe28c, red: 0xff6188, gold: 0xfc9867, blue: 0x78dce8 },
-    Theme { key: "tokyo-night", name: "Tokyo Night", bg: 0x16161e, surface: 0x1e2030, panel: 0x1a1b26, panel_2: 0x292e42, line: 0x1f2335, border: 0x292e42, border_2: 0x3b4261, text: 0xc0caf5, soft: 0xa9b1d6, muted: 0x737aa2, accent: 0x7aa2f7, accent_hover: 0x8db0ff, red: 0xf7768e, gold: 0xe0af68, blue: 0x7dcfff },
-    Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x313244, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
+    Theme { key: "monokai-pro", name: "Monokai Pro", bg: 0x221f22, surface: 0x2d2a2e, panel: 0x2d2a2e, panel_2: 0x403e41, line: 0x363437, border: 0x4c4a4d, border_2: 0x5b595c, text: 0xfcfcfa, soft: 0xc1c0c0, muted: 0x939293, accent: 0xffd866, accent_hover: 0xffe28c, red: 0xff6188, gold: 0xfc9867, blue: 0x78dce8 },
+    Theme { key: "tokyo-night", name: "Tokyo Night", bg: 0x16161e, surface: 0x1e2030, panel: 0x1a1b26, panel_2: 0x292e42, line: 0x1f2335, border: 0x333950, border_2: 0x3b4261, text: 0xc0caf5, soft: 0xa9b1d6, muted: 0x737aa2, accent: 0x7aa2f7, accent_hover: 0x8db0ff, red: 0xf7768e, gold: 0xe0af68, blue: 0x7dcfff },
+    Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x3c3d50, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
     Theme { key: "cyberpunk", name: "Cyberpunk", bg: 0x0a0a10, surface: 0x14141e, panel: 0x11111a, panel_2: 0x1e1d2c, line: 0x1a1926, border: 0x2a2840, border_2: 0x3a3656, text: 0xf2f0e6, soft: 0xc8c5d8, muted: 0x8682a3, accent: 0xf5e60f, accent_hover: 0xfff04d, red: 0xff3355, gold: 0xff2a8a, blue: 0x19e3f0 },
     Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
     Theme { key: "anime", name: "Anime", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
@@ -256,10 +256,26 @@ pub fn picked(c: u32) -> u32 {
     resolve_in(CURRENT.load(Ordering::Relaxed), c)
 }
 
+/// How far apart two colours are, over red, green and blue.
+fn apart(a: u32, b: u32) -> u32 {
+    (0..3).map(|i| ((a >> (8 * i)) & 0xff).abs_diff((b >> (8 * i)) & 0xff)).sum()
+}
+
+/// Closer than this, a marked row can't be told from what's under it.
+const SHOWS: u32 = 15;
+
+/// A custom theme's `border`, which also marks a menu's row. Too close to the
+/// menu's own colour (a copy of a theme from before 1.0.3 can be), it's one
+/// that shows.
+fn menu_mark(menu: u32, border: u32, text: u32) -> u32 {
+    if apart(menu, border) >= SHOWS { border } else { blend(menu, text, 0.08) }
+}
+
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
     if i == CUSTOM {
-        CUSTOM_COLORS[k].load(Ordering::Relaxed)
+        let c = |k: usize| CUSTOM_COLORS[k].load(Ordering::Relaxed);
+        if k == 5 { menu_mark(c(3), c(5), c(7)) } else { c(k) }
     } else if i >= KIT_FIRST {
         KITS[i - KIT_FIRST].colors()[k]
     } else {
@@ -588,6 +604,26 @@ pub fn count(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A menu (PANEL_2) marks its row with BORDER, a card (SURFACE, PANEL)
+    /// with PANEL_2: the same colour twice, and the mark can't be seen.
+    #[test]
+    fn marked_rows_show() {
+        for t in THEMES.iter().chain(&KITS) {
+            for (what, a, b) in [("menu", t.panel_2, t.border), ("menu's edge", t.border, t.border_2), ("surface", t.surface, t.panel_2), ("panel", t.panel, t.panel_2)] {
+                assert!(apart(a, b) >= SHOWS, "{}: {what} {a:06x} and {b:06x} look the same", t.name);
+            }
+        }
+    }
+
+    /// Copies of the themes whose menus had no mark, as custom themes.
+    #[test]
+    fn custom_menus_show_their_mark() {
+        for (menu, text) in [(0x403e41, 0xfcfcfa), (0x292e42, 0xc0caf5), (0x313244, 0xcdd6f4)] {
+            assert!(apart(menu, menu_mark(menu, menu, text)) >= SHOWS);
+        }
+        assert_eq!(menu_mark(0x1a1a1d, 0x242428, 0xf4f1ec), 0x242428);
+    }
 
     /// Each pack's glyph names a theme in the list.
     #[test]

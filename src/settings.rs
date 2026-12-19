@@ -226,6 +226,28 @@ impl Hotkey {
     }
 }
 
+/// What's printed on a punctuation key: as the keyboard's layout has it, else
+/// as a US one does.
+fn printed(vk: u32) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_CHAR};
+    // (The top bit marks a dead key, like ^ on a German keyboard.)
+    let here = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0xffff;
+    char::from_u32(here).filter(|c| !c.is_control() && !c.is_whitespace()).or(match vk {
+        0xBA => Some(';'),
+        0xBB => Some('='),
+        0xBC => Some(','),
+        0xBD => Some('-'),
+        0xBE => Some('.'),
+        0xBF => Some('/'),
+        0xC0 => Some('`'),
+        0xDB => Some('['),
+        0xDC | 0xE2 => Some('\\'),
+        0xDD => Some(']'),
+        0xDE => Some('\''),
+        _ => None,
+    })
+}
+
 pub fn vk_name(vk: u32) -> String {
     match vk {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
@@ -243,10 +265,57 @@ pub fn vk_name(vk: u32) -> String {
         0x04 => "Middle mouse".into(),
         0x05 => "Mouse 4".into(),
         0x06 => "Mouse 5".into(),
-        0xC0 => "`".into(),
         0x14 => "Caps Lock".into(),
         0x09 => "Tab".into(),
-        _ => format!("Key {vk:#x}"),
+        0x08 => "Backspace".into(),
+        0x0C => "Clear".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x2C => "Print Screen".into(),
+        0x5D => "Menu".into(),
+        0x6A => "Num *".into(),
+        0x6B => "Num +".into(),
+        0x6C => "Num ,".into(),
+        0x6D => "Num -".into(),
+        0x6E => "Num .".into(),
+        0x6F => "Num /".into(),
+        0x90 => "Num Lock".into(),
+        0x01 => "Left mouse".into(),
+        0x02 => "Right mouse".into(),
+        0x10 => "Shift".into(),
+        0x11 => "Ctrl".into(),
+        0x12 => "Alt".into(),
+        0x5B | 0x5C => "Win".into(),
+        0xA0 => "Left Shift".into(),
+        0xA1 => "Right Shift".into(),
+        0xA2 => "Left Ctrl".into(),
+        0xA3 => "Right Ctrl".into(),
+        0xA4 => "Left Alt".into(),
+        0xA5 => "Right Alt".into(),
+        0xA6 => "Browser Back".into(),
+        0xA7 => "Browser Forward".into(),
+        0xA8 => "Browser Refresh".into(),
+        0xA9 => "Browser Stop".into(),
+        0xAA => "Browser Search".into(),
+        0xAB => "Browser Favorites".into(),
+        0xAC => "Browser Home".into(),
+        0xAD => "Mute".into(),
+        0xAE => "Volume Down".into(),
+        0xAF => "Volume Up".into(),
+        0xB0 => "Next Track".into(),
+        0xB1 => "Previous Track".into(),
+        0xB2 => "Stop".into(),
+        0xB3 => "Play / Pause".into(),
+        0xB4 => "Mail".into(),
+        0xB5 => "Media".into(),
+        0xB6 => "App 1".into(),
+        0xB7 => "App 2".into(),
+        0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 => printed(vk).map(String::from).unwrap_or_else(|| format!("Key {vk}")),
+        _ => format!("Key {vk}"),
     }
 }
 
@@ -660,4 +729,21 @@ pub fn save(s: &Settings) {
 
 pub fn reset() {
     let _ = std::fs::remove_file(path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every key on a full keyboard has a name, not a number.
+    #[test]
+    fn keys_have_names() {
+        let keys = (0x01..=0x02).chain(0x04..=0x06).chain([0x08, 0x09, 0x0C, 0x0D, 0x13, 0x14, 0x1B]).chain(0x20..=0x28).chain(0x2C..=0x2E).chain(0x30..=0x39).chain(0x41..=0x5A).chain(0x60..=0x87).chain(0x90..=0x91).chain(0xA0..=0xB7).chain(0xBA..=0xC0).chain(0xDB..=0xDE).chain([0xE2]);
+        for vk in keys {
+            let name = vk_name(vk);
+            assert!(!name.is_empty() && !name.starts_with("Key "), "{vk:#x} is {name:?}");
+        }
+        assert_eq!(vk_name(0x70), "F1");
+        assert_eq!(Hotkey { mods: 2, vk: 0x6F }.label(), "Ctrl + Num /");
+    }
 }
