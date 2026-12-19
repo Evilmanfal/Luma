@@ -106,7 +106,11 @@ winresource = "0.1"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+# Emit function names, files, and line numbers into luma.pdb (archived by
+# release.ps1) so crash RVAs can be symbolicated. On MSVC, debug symbols live
+# in luma.pdb rather than luma.exe.
+debug = "line-tables-only"
+strip = false
 panic = "abort"
 
 [profile.dev.package."*"]

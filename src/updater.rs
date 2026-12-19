@@ -177,22 +177,55 @@ pub fn apply(dir: &Path, args: &[String]) -> Result<()> {
     if !FILES.iter().all(|f| dir.join(f).exists()) {
         bail!("the update is incomplete");
     }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Copy into `<name>.new` in the destination folder and flush first, so a
+    // power loss during the copy leaves the existing exe untouched.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     for f in FILES {
-        let target = home.join(f);
-        let old = home.join(format!("{f}.old"));
+        let tmp = home.join(format!("{f}.new"));
+        let copy = (|| -> Result<()> {
+            let mut src = std::fs::File::open(dir.join(f))?;
+            let mut dst = std::fs::File::create(&tmp)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = copy {
+            let _ = std::fs::remove_file(&tmp);
+            for (t, _) in &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(e.context(format!("couldn't prepare the new {f}")));
+        }
+        staged.push((tmp, home.join(f)));
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (tmp, target) in &staged {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let old = home.join(format!("{name}.old"));
         let _ = std::fs::remove_file(&old);
         if target.exists() {
-            std::fs::rename(&target, &old).with_context(|| format!("couldn't move the old {f} aside"))?;
-            moved.push((old.clone(), target.clone()));
-        }
-        if let Err(e) = std::fs::copy(dir.join(f), &target) {
-            // Put everything back as it was.
-            for (old, target) in moved.iter().rev() {
-                let _ = std::fs::remove_file(target);
-                let _ = std::fs::rename(old, target);
+            if let Err(e) = std::fs::rename(target, &old) {
+                for (t, _) in &staged {
+                    let _ = std::fs::remove_file(t);
+                }
+                for (o, t) in moved.iter().rev() {
+                    let _ = std::fs::remove_file(t);
+                    let _ = std::fs::rename(o, t);
+                }
+                return Err(anyhow::Error::from(e).context(format!("couldn't move the old {name} aside")));
             }
-            return Err(anyhow::Error::from(e).context(format!("couldn't install the new {f}")));
+            moved.push((old, target.clone()));
+        }
+        if let Err(e) = std::fs::rename(tmp, target) {
+            for (t, _) in &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            // Put everything back as it was.
+            for (o, t) in moved.iter().rev() {
+                let _ = std::fs::remove_file(t);
+                let _ = std::fs::rename(o, t);
+            }
+            return Err(anyhow::Error::from(e).context(format!("couldn't install the new {name}")));
         }
     }
     let _ = std::fs::remove_dir_all(update_root());
@@ -208,6 +241,7 @@ pub fn cleanup() {
     if let Some(home) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         for f in FILES {
             let _ = std::fs::remove_file(home.join(format!("{f}.old")));
+            let _ = std::fs::remove_file(home.join(format!("{f}.new")));
         }
         // Up to 0.2.1 the overlay DLL sat next to luma.exe (and an update left
         // a .old copy). It's inside luma.exe now, so both can go. (If a game

@@ -170,6 +170,12 @@ Step "Pack dist\"
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\luma.exe dist\luma.exe -Force -ErrorAction Stop
 Copy-Item target\release\luma.exe dist\Luma-Setup.exe -Force -ErrorAction Stop
+# Keep the matching symbols locally (not uploaded) so crash logs can be read.
+if (Test-Path target\release\luma.pdb) {
+    $symDir = "symbols\$tag"
+    New-Item -ItemType Directory -Force $symDir | Out-Null
+    Copy-Item target\release\luma.pdb "$symDir\luma.pdb" -Force -ErrorAction Stop
+}
 # Old updaters (0.2.1) want the overlay DLL in a release too.
 $dll = Get-ChildItem target\release\build\*\out\luma_hook.dll | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Copy-Item $dll.FullName dist\luma_hook.dll -Force -ErrorAction Stop

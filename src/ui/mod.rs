@@ -2018,10 +2018,14 @@ impl AppView {
                 }
                 // Capturing the game's window didn't work (some exclusive-full-screen
                 // games): if it fills its screen, record that screen instead (next tick).
-                if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
-                    if self.window_capture_failed != Some(g.pid) {
-                        crate::paths::log(format!("{}: window capture failed ({e}); using its screen if it's full screen", g.name));
-                        self.window_capture_failed = Some(g.pid);
+                // Only actual capture failures count — a failed screenshot, clip save,
+                // or full recording must not disable recording for a windowed game.
+                if e.starts_with("Recording stopped:") {
+                    if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
+                        if self.window_capture_failed != Some(g.pid) {
+                            crate::paths::log(format!("{}: window capture failed ({e}); using its screen if it's full screen", g.name));
+                            self.window_capture_failed = Some(g.pid);
+                        }
                     }
                 }
                 self.overlay.toast("Luma", e.clone());

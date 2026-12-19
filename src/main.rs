@@ -310,10 +310,49 @@ fn probe(args: &[String]) {
     }
 }
 
+/// Captures raw stack return addresses with `RtlCaptureStackBackTrace` so
+/// stripped release crash logs have real offsets (`luma+0x...`) to look up
+/// in `luma.pdb`, instead of only `<unknown>` lines from `std::backtrace`.
+fn capture_stack(base: usize, size: u32) -> String {
+    use std::fmt::Write;
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 64];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let end = base.saturating_add(size as usize);
+    let mut out = String::new();
+    for (i, &p) in frames[..n].iter().enumerate() {
+        let addr = p as usize;
+        if base != 0 && addr >= base && (size == 0 || addr < end) {
+            let _ = writeln!(out, "  {i:2}: {addr:#x} (luma+{:#x})", addr - base);
+        } else {
+            let _ = writeln!(out, "  {i:2}: {addr:#x}");
+        }
+    }
+    out
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("Luma v{} crashed: {info}\n{}", env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
-        paths::log(msg);
+        // Log luma.exe's ASLR load base, image size, and raw stack addresses
+        // so crashes from a stripped release build can be looked up in luma.pdb.
+        let (base, size) = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let mut mi: MODULEINFO = std::mem::zeroed();
+            let size = if !hmod.is_null() && GetModuleInformation(GetCurrentProcess(), hmod, &mut mi, std::mem::size_of::<MODULEINFO>() as u32) != 0 {
+                mi.SizeOfImage
+            } else {
+                0
+            };
+            (hmod as usize, size)
+        };
+        let where_ = if size > 0 { format!("base {base:#x}, size {size:#x}") } else { format!("base {base:#x}") };
+        let frames = capture_stack(base, size);
+        let has_pdb = std::env::current_exe().ok().is_some_and(|e| e.with_extension("pdb").exists());
+        let extra = if has_pdb { format!("{}", std::backtrace::Backtrace::force_capture()) } else { String::new() };
+        paths::log(format!("Luma v{} ({where_}) crashed: {info}\n{frames}{extra}", env!("CARGO_PKG_VERSION")));
     }));
     let args: Vec<String> = std::env::args().collect();
     // Release signing (for publishing updates): `--new-release-key <key file>` once,
