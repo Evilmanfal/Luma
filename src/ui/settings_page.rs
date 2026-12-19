@@ -551,7 +551,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .min_h(px(0.))
         .flex()
         .px(px(28.))
-        .when(is_winter(), |d| d.bg(rgba((BG << 8) | 0xb8)))
+        .when(has_scenic_bg(), |d| d.bg(rgba((BG << 8) | 0xb8)))
         .child(nav)
         .child(
             // An id per section, so each one opens at its top.
@@ -1995,6 +1995,34 @@ fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppVie
                         cx,
                         |t| {
                             t.settings.app.winter_village = !t.settings.app.winter_village;
+                        },
+                    ))
+                })
+                .when(a.theme == super::theme::ANIME_KEY, |d| {
+                    d.child(switch(
+                        "anime-sakura",
+                        "Falling sakura",
+                        if !a.animate() {
+                            "Off while Animations are off or Performance mode is on"
+                        } else {
+                            "Lightweight sakura petals drifting across the window"
+                        },
+                        a.anime_sakura && a.animate(),
+                        cx,
+                        |t| {
+                            if t.settings.app.animate() {
+                                t.settings.app.anime_sakura = !t.settings.app.anime_sakura;
+                            }
+                        },
+                    ))
+                    .child(switch(
+                        "anime-skyline",
+                        "Tokyo skyline",
+                        "Show the illustrated Tokyo skyline, Mt. Fuji, and sakura branches along the bottom edge",
+                        a.anime_skyline,
+                        cx,
+                        |t| {
+                            t.settings.app.anime_skyline = !t.settings.app.anime_skyline;
                         },
                     ))
                 })

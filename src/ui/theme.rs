@@ -48,7 +48,7 @@ pub const THEMES: [Theme; 14] = [
     Theme { key: "catppuccin-mocha", name: "Catppuccin Mocha", bg: 0x181825, surface: 0x1e1e2e, panel: 0x1e1e2e, panel_2: 0x313244, line: 0x262637, border: 0x3c3d50, border_2: 0x45475a, text: 0xcdd6f4, soft: 0xbac2de, muted: 0x7f849c, accent: 0xcba6f7, accent_hover: 0xd7bafa, red: 0xf38ba8, gold: 0xf9e2af, blue: 0x89b4fa },
     Theme { key: "cyberpunk", name: "Cyberpunk", bg: 0x0a0a10, surface: 0x14141e, panel: 0x11111a, panel_2: 0x1e1d2c, line: 0x1a1926, border: 0x2a2840, border_2: 0x3a3656, text: 0xf2f0e6, soft: 0xc8c5d8, muted: 0x8682a3, accent: 0xf5e60f, accent_hover: 0xfff04d, red: 0xff3355, gold: 0xff2a8a, blue: 0x19e3f0 },
     Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
-    Theme { key: "anime", name: "Anime", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
+    Theme { key: "anime", name: "Anime · Tokyo City", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
     Theme { key: "noir", name: "Noir", bg: 0x0a0a0a, surface: 0x151515, panel: 0x121212, panel_2: 0x1f1f1f, line: 0x1b1b1b, border: 0x2a2a2a, border_2: 0x383838, text: 0xf2f2f2, soft: 0xc4c4c4, muted: 0x858585, accent: 0xe63946, accent_hover: 0xee5d68, red: 0xff5a5f, gold: 0xd9d9d9, blue: 0xa8a8a8 },
     Theme { key: "winter-wonderland", name: "Winter Wonderland", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x243a50, border: 0x2d4863, border_2: 0x3b5c7d, text: 0xf2f7fc, soft: 0xd8e6f4, muted: 0xa8c0d8, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
 ];
@@ -113,6 +113,21 @@ pub const WINTER_KEY: &str = "winter-wonderland";
 pub fn is_winter() -> bool {
     let i = CURRENT.load(Ordering::Relaxed);
     i < CUSTOM && THEMES[i].key == WINTER_KEY
+}
+
+/// Saved key for the Anime · Tokyo City theme (with optional skyline & sakura).
+pub const ANIME_KEY: &str = "anime";
+
+/// True when Anime · Tokyo City is the picked theme.
+pub fn is_anime() -> bool {
+    let i = CURRENT.load(Ordering::Relaxed);
+    i < CUSTOM && THEMES[i].key == ANIME_KEY
+}
+
+/// True when a theme with a full scenic background (aurora/village or Tokyo
+/// twilight/skyline) is picked, so quiet controls keep frosted legibility.
+pub fn has_scenic_bg() -> bool {
+    is_winter() || is_anime()
 }
 
 /// Display name and key colours of any saved theme (preset, custom, or hidden kit).

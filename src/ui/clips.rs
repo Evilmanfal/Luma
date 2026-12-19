@@ -1219,7 +1219,7 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
                         .items_end()
                         .children(month_select(this, month, *n, shown, cx))
                         .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(label.clone()))
-                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(if is_winter() { SOFT } else { MUTED })).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
+                        .child(div().ml(px(10.)).pb(px(2.)).text_size(px(13.)).text_color(rgb(if has_scenic_bg() { SOFT } else { MUTED })).child(if *n == 1 { "1 clip".to_string() } else { format!("{n} clips") }))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && this.clips_ui.hover_month != Some(month) {
                                 this.clips_ui.hover_month = Some(month);

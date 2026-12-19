@@ -577,6 +577,12 @@ pub struct App {
     /// Illustrated alpine village along the bottom edge (Winter Wonderland theme).
     #[serde(default = "default_true")]
     pub winter_village: bool,
+    /// Falling sakura petals that drift across the window (Anime · Tokyo City theme).
+    #[serde(default = "default_true")]
+    pub anime_sakura: bool,
+    /// Illustrated Tokyo skyline, Mt. Fuji, and sakura branches (Anime · Tokyo City theme).
+    #[serde(default = "default_true")]
+    pub anime_skyline: bool,
     /// Discord Rich Presence: your Discord status shows the game being clipped.
     pub discord_presence: bool,
     /// The colour theme (a key from ui::theme::THEMES; "luma" is Luma's own,
@@ -649,6 +655,8 @@ impl Default for App {
             animations: true,
             winter_snow: true,
             winter_village: true,
+            anime_sakura: true,
+            anime_skyline: true,
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
