@@ -551,6 +551,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .min_h(px(0.))
         .flex()
         .px(px(28.))
+        .when(is_winter(), |d| d.bg(rgba((BG << 8) | 0xb8)))
         .child(nav)
         .child(
             // An id per section, so each one opens at its top.
@@ -1966,18 +1967,42 @@ fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppVie
                     |t| t.settings.app.discord_presence = !t.settings.app.discord_presence,
                 )),
         )
-        .child(group("Look").child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx))).child(custom_theme(this, cx)).child(app_icon_row(window, cx)).child(switch(
-            "animations",
-            "Animations",
-            if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },
-            a.animate(),
-            cx,
-            |t| {
-                if !t.settings.app.performance_mode {
-                    t.settings.app.animations = !t.settings.app.animations;
-                }
-            },
-        )))
+        .child(
+            group("Look")
+                .child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx)))
+                .when(a.theme == super::theme::WINTER_KEY, |d| {
+                    d.child(switch(
+                        "winter-snow",
+                        "Snowfall",
+                        if !a.animate() {
+                            "Off while Animations are off or Performance mode is on"
+                        } else {
+                            "Lightweight snow particles that settle along the bottom edge"
+                        },
+                        a.winter_snow && a.animate(),
+                        cx,
+                        |t| {
+                            if t.settings.app.animate() {
+                                t.settings.app.winter_snow = !t.settings.app.winter_snow;
+                            }
+                        },
+                    ))
+                })
+                .child(custom_theme(this, cx))
+                .child(app_icon_row(window, cx))
+                .child(switch(
+                    "animations",
+                    "Animations",
+                    if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },
+                    a.animate(),
+                    cx,
+                    |t| {
+                        if !t.settings.app.performance_mode {
+                            t.settings.app.animations = !t.settings.app.animations;
+                        }
+                    },
+                )),
+        )
         .child(
             group("Performance")
                 .child(switch(

@@ -36,7 +36,7 @@ pub struct Theme {
 
 /// Luma's own look first (the default), then the most installed VS Code
 /// themes, then Luma's packs (which bring their own glyph, see `glyph`).
-pub const THEMES: [Theme; 13] = [
+pub const THEMES: [Theme; 14] = [
     Theme { key: "luma", name: "Luma (default)", bg: BG, surface: SURFACE, panel: PANEL, panel_2: PANEL_2, line: LINE, border: BORDER, border_2: BORDER_2, text: TEXT, soft: SOFT, muted: MUTED, accent: ACCENT, accent_hover: ACCENT_HOVER, red: RED, gold: GOLD, blue: BLUE },
     Theme { key: "one-dark-pro", name: "One Dark Pro", bg: 0x21252b, surface: 0x2c313a, panel: 0x282c34, panel_2: 0x323842, line: 0x2c313a, border: 0x3a3f4b, border_2: 0x4b5263, text: 0xd7dae0, soft: 0xabb2bf, muted: 0x7f848e, accent: 0x61afef, accent_hover: 0x7dbdf2, red: 0xe06c75, gold: 0xe5c07b, blue: 0x56b6c2 },
     Theme { key: "dracula", name: "Dracula", bg: 0x21222c, surface: 0x2b2d3a, panel: 0x282a36, panel_2: 0x343746, line: 0x2d2f3d, border: 0x3c3f52, border_2: 0x44475a, text: 0xf8f8f2, soft: 0xdcdcd5, muted: 0x7c87b8, accent: 0xbd93f9, accent_hover: 0xcba9fa, red: 0xff5555, gold: 0xf1fa8c, blue: 0x8be9fd },
@@ -50,6 +50,7 @@ pub const THEMES: [Theme; 13] = [
     Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
     Theme { key: "anime", name: "Anime", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
     Theme { key: "noir", name: "Noir", bg: 0x0a0a0a, surface: 0x151515, panel: 0x121212, panel_2: 0x1f1f1f, line: 0x1b1b1b, border: 0x2a2a2a, border_2: 0x383838, text: 0xf2f2f2, soft: 0xc4c4c4, muted: 0x858585, accent: 0xe63946, accent_hover: 0xee5d68, red: 0xff5a5f, gold: 0xd9d9d9, blue: 0xa8a8a8 },
+    Theme { key: "winter-wonderland", name: "Winter Wonderland", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x243a50, border: 0x2d4863, border_2: 0x3b5c7d, text: 0xf2f7fc, soft: 0xd8e6f4, muted: 0xa8c0d8, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
 ];
 
 /// Kits: themes that aren't in the list. Each opens with a code typed as the
@@ -79,11 +80,12 @@ pub fn find(key: &str) -> Option<&'static Theme> {
 }
 
 /// The glyph each pack puts where the mark's star is (others keep the star).
-const GLYPHS: [(&str, super::mark::Glyph); 4] = [
+const GLYPHS: [(&str, super::mark::Glyph); 5] = [
     ("cyberpunk", super::mark::Glyph::Chip),
     ("samurai", super::mark::Glyph::Maple),
     ("anime", super::mark::Glyph::Blossom),
     ("noir", super::mark::Glyph::Reel),
+    ("winter-wonderland", super::mark::Glyph::Snowflake),
 ];
 
 /// The picked theme's glyph (once it has faded in).
@@ -102,6 +104,42 @@ pub enum Decor {
 
 pub fn decor() -> Decor {
     if CURRENT.load(Ordering::Relaxed) == KIT_FIRST { Decor::Dragons } else { Decor::None }
+}
+
+/// Saved key for the Winter Wonderland theme (with optional falling snow).
+pub const WINTER_KEY: &str = "winter-wonderland";
+
+/// True when Winter Wonderland is the picked theme.
+pub fn is_winter() -> bool {
+    let i = CURRENT.load(Ordering::Relaxed);
+    i < CUSTOM && THEMES[i].key == WINTER_KEY
+}
+
+/// Display name and key colours of any saved theme (preset, custom, or hidden kit).
+pub struct ThemePreview {
+    pub name: &'static str,
+    pub bg: u32,
+    pub panel: u32,
+    pub border: u32,
+    pub text: u32,
+    pub accent: u32,
+}
+
+/// Resolves a saved theme key + custom colour snapshot for previewing/restoring.
+pub fn preview_of(key: &str, custom: &[u32; 15]) -> ThemePreview {
+    if key == CUSTOM_KEY {
+        return ThemePreview {
+            name: "Custom",
+            bg: custom[0],
+            panel: custom[2],
+            border: custom[5],
+            text: custom[7],
+            accent: custom[10],
+        };
+    }
+    let t = find(key).unwrap_or(&THEMES[0]);
+    let name = t.name.trim_end_matches(" (default)");
+    ThemePreview { name, bg: t.bg, panel: t.panel, border: t.border, text: t.text, accent: t.accent }
 }
 
 /// The picked theme (its place in THEMES, CUSTOM, or a kit after it).
