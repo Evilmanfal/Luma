@@ -313,7 +313,9 @@ pub(super) fn panel(ed: &Editor, job: Option<&CaptionsJob>, language: &str, cx: 
             .child(tip(small(chip("cap-on", if on { "Shown" } else { "Hidden" }, on)), "Over the video and in exports").on_click(cx.listener(|this, _, _, cx| change(this, cx, |c| c.on = !c.on))));
     }
     let body = div().flex_1().min_h(px(0.)).flex().flex_col().gap(px(12.));
-    let done = primary("cap-done", "Done").flex_1().on_click(cx.listener(|this, _, window, cx| {
+    // (Quiet while "Make captions" is the thing to press.)
+    let done = if captions.is_some() && job.is_none() { primary("cap-done", "Done") } else { button("cap-done", "Back") };
+    let done = done.flex_1().on_click(cx.listener(|this, _, window, cx| {
         commit(this, window, cx);
         if let Some(ed) = this.editor.as_mut() {
             ed.caps.open = false;
@@ -417,10 +419,10 @@ fn setup(ed: &Editor, language: &str, body: gpui::Div, cx: &mut Context<AppView>
 /// Lines or words, the size, and top or bottom.
 fn looks(c: &Captions, cx: &mut Context<AppView>) -> gpui::Div {
     let s = c.style;
-    let one = |id: &'static str, label: &'static str, on: bool| small(chip(id, label, on)).px(px(10.));
+    let one = |id: &'static str, label: &'static str, on: bool| small(chip(id, label, on)).px(px(9.));
     let words = |w: bool| cx.listener(move |this, _: &gpui::ClickEvent, _, cx| restyle(this, cx, |s| s.words = w));
     let (lines, single) = (words(false), words(true));
-    let mut row = div().flex_none().flex().flex_wrap().gap(px(5.)).child(one("cap-l", "Lines", !s.words).on_click(lines)).child(one("cap-w", "Words", s.words).on_click(single)).child(div().w(px(4.)));
+    let mut row = div().flex_none().flex().flex_wrap().gap(px(4.)).child(one("cap-l", "Lines", !s.words).on_click(lines)).child(one("cap-w", "Words", s.words).on_click(single)).child(div().w(px(2.)));
     for (k, (id, label)) in [("cap-s0", "S"), ("cap-s1", "M"), ("cap-s2", "L")].into_iter().enumerate() {
         row = row.child(one(id, label, s.size as usize == k).on_click(cx.listener(move |this, _, _, cx| restyle(this, cx, |s| s.size = k as u8))));
     }
