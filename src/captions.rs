@@ -174,13 +174,18 @@ fn filler(text: &str) -> bool {
     matches!(t.trim(), "" | "you" | "bye" | "thank you" | "thanks" | "thanks for watching" | "thank you for watching" | "please subscribe" | "subscribe" | "im sorry")
 }
 
-/// The tracks with voices in them: the mic, and Discord when it's apart
-/// (Medal's clips). With neither, everything.
+/// Whether a track (by its name) has nothing but voices on it.
+pub fn only_voices(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "mic" | "microphone" | "discord")
+}
+
+/// The tracks to listen to for everyone talking: the mic, and Discord when
+/// it's apart (Medal's clips); else the game's too, which friends are on.
 pub fn voice_tracks(names: &[String], n: usize) -> Vec<bool> {
-    let voice = |k: usize| names.get(k).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "mic" | "microphone" | "discord"));
-    let any = (0..n).any(voice);
-    let spare = crate::media::spare_mix(names);
-    (0..n).map(|k| if any { voice(k) } else { Some(k) != spare }).collect()
+    let is = |k: usize, what: &str| names.get(k).is_some_and(|s| s.eq_ignore_ascii_case(what));
+    let apart = (0..n).any(|k| is(k, "discord"));
+    let mix = |k: usize| n > 1 && (is(k, "all audio") || is(k, "all"));
+    (0..n).map(|k| if apart { only_voices(&names[k]) } else { !mix(k) }).collect()
 }
 
 /// Text only a stuck model writes: "2-2-2-2-2-2…", or one phrase over and over.
@@ -236,14 +241,17 @@ pub fn lines_from(parts: &[Part]) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for p in parts {
         let said: String = p.words.iter().map(|w| w.text.as_str()).collect();
-        let sure = p.words.iter().map(|w| w.sure).sum::<f32>() / p.words.len() as f32;
         // More words than anyone gets out in that time: made up.
         let too_many = said.split_whitespace().count() as f64 > p.voiced * 8.0 + 2.0;
-        if sure < SURE.0 || too_many || stuck(&said) || (sure < 0.6 && filler(&said)) {
+        if too_many || stuck(&said) {
             continue;
         }
         // Whole words: a piece without a space before it belongs to the last.
         let mut words: Vec<(f64, f64, String)> = Vec::new();
+        let sure_of = |from: f64, to: f64| {
+            let s: Vec<f32> = p.words.iter().filter(|w| w.start >= from && w.start <= to).map(|w| w.sure).collect();
+            s.iter().sum::<f32>() / s.len().max(1) as f32
+        };
         for w in &p.words {
             match words.last_mut() {
                 Some(l) if !w.text.starts_with(' ') && w.text.is_ascii() => {
@@ -274,6 +282,10 @@ pub fn lines_from(parts: &[Part]) -> Vec<Line> {
         for l in sentences.iter().flat_map(|s| split(s)) {
             let (text, starred) = star_out(l.iter().map(|w| w.2.as_str()).collect::<String>().trim());
             let (Some(first), Some(last)) = (l.first(), l.last()) else { continue };
+            let sure = sure_of(first.0, last.0);
+            if sure < SURE.0 || (sure < 0.6 && filler(&text)) {
+                continue;
+            }
             let mut l = Line { start: first.0, end: last.1, text, words: l.iter().map(|w| w.0).collect(), unsure: sure < SURE.1 || starred };
             if l.text.split_whitespace().count() != l.words.len() {
                 l.words.clear();
@@ -320,7 +332,8 @@ pub fn test_clip(clip: &std::path::Path, dir: &std::path::Path, tracks: &str, la
     let t = std::time::Instant::now();
     hear::get_model(&p, &c)?;
     let got = t.elapsed().as_secs_f64();
-    let parts = hear::hear(clip, &tracks, lang, false, &p, &c)?;
+    let game = clip.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parts = hear::hear(&hear::Ask { clip, tracks: &tracks, lang, game: &game, gently: false }, &p, &c)?;
     let heard = t.elapsed().as_secs_f64() - got;
     let captions = Captions { lines: lines_from(&parts), ..Default::default() };
     std::fs::write(dir.join("clip.srt"), captions.srt())?;
@@ -397,7 +410,8 @@ mod tests {
     #[test]
     fn listens_to_voices() {
         let t = |n: &[&str]| voice_tracks(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>(), n.len());
-        assert_eq!(t(&["Mic", "Game", "All Audio"]), [true, false, false]);
+        assert_eq!(t(&["Mic", "Game", "All Audio"]), [true, true, false]);
+        assert_eq!(t(&["Microphone", "RobloxPlayerBeta", "All Audio"]), [true, true, false]);
         assert_eq!(t(&["Microphone", "Discord", "VALORANT-Win64-Shipping", "All Audio"]), [true, true, false, false]);
         assert_eq!(t(&["All Audio"]), [true]);
         assert_eq!(t(&["", "", ""]), [true, true, true]);

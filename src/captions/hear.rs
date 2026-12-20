@@ -1,5 +1,5 @@
 //! Hearing a clip's words. The speech model runs in a helper process
-//! (`luma --hear`) that ends when it's done: its memory (about 170 MB) goes
+//! (`luma --hear`) that ends when it's done: its memory goes
 //! straight back to Windows, it runs below everything else on the PC, and
 //! whatever happens in it can't touch a recording.
 
@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// The model: whisper's "base" for all languages (MIT licence).
-const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin";
-const MODEL_SHA256: &str = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898";
-const MODEL_BYTES: u64 = 59_707_625;
-pub const MODEL_MB: u32 = 57;
+/// The model: whisper's "small" for all languages (MIT licence). The one below
+/// it ("base", 57 MB) got a lot of plain talking wrong; the biggest ("large
+/// turbo", 547 MB) is hardly better on clips and takes four times as long.
+const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin";
+const MODEL_SHA256: &str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb";
+const MODEL_BYTES: u64 = 190_085_487;
+pub const MODEL_MB: u32 = 181;
 
 const RATE: usize = 16_000;
 
@@ -54,7 +56,7 @@ pub fn supported() -> bool {
 }
 
 fn model_path() -> PathBuf {
-    crate::paths::data_dir().join("speech").join("ggml-base-q5_1.bin")
+    crate::paths::data_dir().join("speech").join("ggml-small-q5_1.bin")
 }
 
 /// Whether the speech model has been downloaded.
@@ -76,6 +78,8 @@ pub fn get_model(progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
         return Err(e);
     }
     std::fs::rename(&part, &path)?;
+    // The model test builds used first.
+    let _ = std::fs::remove_file(path.with_file_name("ggml-base-q5_1.bin"));
     Ok(())
 }
 
@@ -130,12 +134,80 @@ fn to_16k(s: &[[i16; 2]]) -> Vec<f32> {
         .collect()
 }
 
-/// The words in some of a clip's audio tracks (each heard by itself, so
-/// people talking at once don't garble each other). `lang`: "en", or "auto".
-/// `gently`: a game is running.
-pub fn hear(clip: &Path, tracks: &[usize], lang: &str, gently: bool, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<Part>> {
-    let audio = crate::media::read_audio(clip)?;
-    let sound: Vec<(usize, Vec<f32>)> = tracks.iter().filter_map(|&k| Some((k, to_16k(audio.get(k)?)))).filter(|(_, s)| !s.is_empty()).collect();
+/// Only the voices of a track with a game on it (friends are often recorded
+/// together with it): noise taken out, and silence where there's no voice.
+fn voices_only(track: &mut [[i16; 2]]) {
+    const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+    /// How far around a voice is kept (10 ms steps), and how sure it has to be one.
+    const AROUND: (usize, usize) = (15, 20);
+    const VOICE: f32 = 0.7;
+    let mut state = nnnoiseless::DenoiseState::new();
+    let (mut sound, mut clean) = ([0f32; N], [0f32; N]);
+    let mut voice = Vec::with_capacity(track.len() / N + 1);
+    for c in track.chunks_mut(N) {
+        sound.fill(0.0);
+        for (s, f) in sound.iter_mut().zip(c.iter()) {
+            *s = (f[0] as f32 + f[1] as f32) / 2.0;
+        }
+        voice.push(state.process_frame(&mut clean, &sound));
+        for (f, v) in c.iter_mut().zip(&clean) {
+            *f = [v.clamp(-32768.0, 32767.0) as i16; 2];
+        }
+    }
+    for (k, c) in track.chunks_mut(N).enumerate() {
+        let near = &voice[k.saturating_sub(AROUND.0)..(k + AROUND.1).min(voice.len())];
+        if near.iter().all(|v| *v < VOICE) {
+            c.fill([0, 0]);
+        }
+    }
+}
+
+/// Words the model may come across, so it writes "Raze" and not "Ryze". Full
+/// sentences: it copies their style. Only for English.
+fn hint(game: &str, lang: &str) -> String {
+    if lang != "en" {
+        return String::new();
+    }
+    let known = match game.to_lowercase() {
+        g if g.contains("valorant") => "Raze is B main, Jett is heaven. I'm flashed! He ulted me. Spike is planted, rotate A. Sova, Omen, Reyna, Sage, Killjoy, Cypher, Viper, Chamber, Clove, Neon, Breach, Skye, Yoru, Iso, Phoenix, Brimstone, Fade, Gekko, Deadlock, Vyse, Tejo, Waylay. Vandal, Phantom, Op, Sheriff, eco, mid, garage, market, hookah.",
+        g if g.contains("league of legends") => "He's top, flash is down. Go Baron! I ulted. Their jungler is bot side, ward the river. Gank mid, dragon is up, Nashor, Ahri, Yasuo, Lee Sin, Jinx, Thresh, turret, inhib, smite, ignite, teleport, recall, minions, ADC.",
+        g if g.contains("counter-strike") || g == "cs2" => "He's B site, one in mid. I'm flashed! Bomb is planted, rotate A. AWP, AK, Deagle, smoke, molly, long, short, banana, connector, palace, ramp, CT, eco, defuse.",
+        g if g.contains("marathon") => "He's one shot, there's a UESC bot. Exfil is open! Loot this, I need shields. Processing is taken, flight control, dorm, orientation. Runner, exfil, implants, contract, keycard.",
+        g if g.contains("fortnite") => "He's one shot, box him! I'm cracked. Storm is closing, shield, mats, pump, med mist, rotate, reboot van, Victory Royale.",
+        g if g.contains("roblox") => "Wait, how did you do that? Bro, I fell off. Roblox, Robux, lag, obby, server, join me.",
+        _ => "Bro, where are you? He's one shot! Okay, I'm coming. Wait, what was that?",
+    };
+    format!("Friends talking while they play {}. {known}", if game.is_empty() { "a game" } else { game })
+}
+
+/// What to listen to in a clip.
+pub struct Ask<'a> {
+    pub clip: &'a Path,
+    /// Audio tracks, as `read_audio` numbers them. Each is heard by itself, so
+    /// people talking at once don't garble each other.
+    pub tracks: &'a [usize],
+    /// "en", or "auto".
+    pub lang: &'a str,
+    pub game: &'a str,
+    /// A game is running.
+    pub gently: bool,
+}
+
+/// The words in a clip.
+pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<Part>> {
+    let (lang, gently) = (ask.lang, ask.gently);
+    let names = crate::media::audio_track_names(ask.clip);
+    let mut audio = crate::media::read_audio(ask.clip)?;
+    let mut sound: Vec<(usize, Vec<f32>)> = Vec::new();
+    for &k in ask.tracks {
+        let Some(mut track) = audio.get_mut(k).map(std::mem::take) else { continue };
+        if !names.get(k).is_some_and(|n| super::only_voices(n)) {
+            voices_only(&mut track);
+        }
+        if !track.is_empty() {
+            sound.push((k, to_16k(&track)));
+        }
+    }
     drop(audio);
     if sound.is_empty() {
         bail!("there's no sound in it");
@@ -150,6 +222,7 @@ pub fn hear(clip: &Path, tracks: &[usize], lang: &str, gently: bool, progress: &
         .arg(model_path())
         .arg(lang)
         .arg(threads.to_string())
+        .arg(hint(ask.game, lang))
         .creation_flags(NO_WINDOW | if gently { IDLE } else { BELOW_NORMAL })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -208,7 +281,7 @@ pub fn hear(clip: &Path, tracks: &[usize], lang: &str, gently: bool, progress: &
     end.map(|_| parts)
 }
 
-/// The helper's side (`luma --hear <model> <language> <threads>`).
+/// The helper's side (`luma --hear <model> <language> <threads> <hint>`).
 pub fn helper(args: &[String]) {
     let say = |s: &Said| {
         let mut o = std::io::stdout().lock();
@@ -225,7 +298,7 @@ pub fn helper(args: &[String]) {
 }
 
 fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
-    let [model, lang, threads] = args else { bail!("usage: --hear <model> <language> <threads>") };
+    let [model, lang, threads, hint] = args else { bail!("usage: --hear <model> <language> <threads> <hint>") };
     let mut input = std::io::stdin().lock();
     let mut tracks: Vec<(usize, Vec<f32>)> = Vec::new();
     let mut number = [0u8; 4];
@@ -257,35 +330,73 @@ fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
     let mut lang = lang.clone();
     if lang == "auto" {
         let longest = todo.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |p| (i, p.0, p.1))).max_by_key(|(_, a, b)| b - a);
-        lang = longest.and_then(|(i, a, b)| listen(&mut m, &tracks[i].1[a..b], "auto", threads)).map_or_else(|| "en".into(), |(_, l)| l);
+        lang = longest.and_then(|(i, a, b)| listen(&mut m, &tracks[i].1, &[(a, b, 0.0)], "auto", threads, "")).map_or_else(|| "en".into(), |(_, l)| l);
     }
     let mut done = 0;
     for ((track, s), stretches) in tracks.iter().zip(todo) {
-        for (a, b, voiced) in stretches {
-            let (at, length) = (a as f64 / RATE as f64, (b - a) as f64 / RATE as f64);
-            if let Some((heard, _)) = listen(&mut m, &s[a..b], &lang, threads) {
-                let words = heard.into_iter().filter(|w| !w.text.trim().is_empty()).map(|w| Word { start: at + w.start.min(length), end: at + w.end.min(length), text: w.text, sure: w.sure }).collect();
-                say(&Said::Part(Part { track: *track, voiced, words }));
+        for pack in packs(&stretches) {
+            let Some((heard, _)) = listen(&mut m, s, pack, &lang, threads, hint) else { continue };
+            for ((a, b, voiced), words) in pack.iter().zip(heard) {
+                say(&Said::Part(Part { track: *track, voiced: *voiced, words }));
+                done += b - a;
             }
-            done += b - a;
             say(&Said::Progress((done * 1000 / total) as u32));
         }
     }
     Ok(())
 }
 
-/// One stretch, brought up to a good volume: its words and language.
-fn listen(m: &mut whisper::Model, s: &[f32], lang: &str, threads: usize) -> Option<(Vec<whisper::Word>, String)> {
-    let peak = s.iter().fold(0f32, |m, v| m.max(v.abs()));
-    let gain = (0.7 / peak.max(0.02)).min(8.0);
-    let mut s: Vec<f32> = s.iter().map(|v| v * gain).collect();
-    let secs = s.len() as f32 / RATE as f32;
+/// The silence put between two stretches, samples.
+const BETWEEN: usize = RATE / 2;
+
+/// Stretches to listen to in one go: as many as fit in the model's 30 s. It
+/// understands far more with what was said before and after, and takes as
+/// long over one word as over half a minute.
+fn packs(stretches: &[(usize, usize, f64)]) -> Vec<&[(usize, usize, f64)]> {
+    const MOST: usize = 28 * RATE;
+    let mut out = Vec::new();
+    let (mut from, mut length) = (0, 0);
+    for (k, (a, b, _)) in stretches.iter().enumerate() {
+        if k > from && length + b - a > MOST {
+            out.push(&stretches[from..k]);
+            (from, length) = (k, 0);
+        }
+        length += b - a + BETWEEN;
+    }
+    if from < stretches.len() {
+        out.push(&stretches[from..]);
+    }
+    out
+}
+
+/// The words of each stretch of a pack, at their times in the clip, and the language.
+fn listen(m: &mut whisper::Model, s: &[f32], pack: &[(usize, usize, f64)], lang: &str, threads: usize, hint: &str) -> Option<(Vec<Vec<Word>>, String)> {
+    // One after the other, each brought up to a good volume.
+    let mut sound: Vec<f32> = Vec::new();
+    let mut starts = Vec::new();
+    for (a, b, _) in pack {
+        let part = &s[*a..*b];
+        let peak = part.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let gain = (0.6 / peak.max(0.02)).min(8.0);
+        starts.push(sound.len() as f64 / RATE as f64);
+        // (Eased in and out over 25 ms: a hard edge sounds like a click.)
+        sound.extend(part.iter().enumerate().map(|(i, v)| v * gain * (i.min(part.len() - i) as f32 / 400.0).min(1.0)));
+        sound.resize(sound.len() + BETWEEN, 0.0);
+    }
     // (It refuses anything under a second.)
-    s.resize(s.len().max(RATE * 11 / 10), 0.0);
-    // The model looks at 30 s at a time, most of it silence here: a shorter
-    // window takes a third of the time. Shorter still and it makes things up.
-    let window = ((secs / 30.0 * 1500.0) as i32 + 200).clamp(512, 1500);
-    m.hear(&s, lang, threads, window)
+    sound.resize(sound.len().max(RATE * 11 / 10), 0.0);
+    // Only as much of its 30 s as there's sound for, but enough to think with.
+    let window = ((sound.len() as f32 / RATE as f32 / 30.0 * 1500.0) as i32 + 100).clamp(768, 1500);
+    let (heard, lang) = m.hear(&sound, lang, threads, window, hint)?;
+    let mut out = vec![Vec::new(); pack.len()];
+    for w in heard.into_iter().filter(|w| !w.text.trim().is_empty()) {
+        // The stretch it's in, or the one right after.
+        let k = starts.iter().rposition(|t| *t <= w.start + 0.15).unwrap_or(0);
+        let (from, to) = (pack[k].0 as f64 / RATE as f64, pack[k].1 as f64 / RATE as f64);
+        let at = |t: f64| (from + t - starts[k]).clamp(from, to);
+        out[k].push(Word { start: at(w.start), end: at(w.end).max(at(w.start) + 0.05), text: w.text, sure: w.sure });
+    }
+    Some((out, lang))
 }
 
 /// Where someone's talking, with a bit of room around it: (from, to) in
@@ -315,12 +426,12 @@ fn voices(s: &[f32]) -> Vec<(usize, usize, f64)> {
     }
     // Shorter than 0.12 s is a click, not a word.
     runs.retain(|r| r.1 - r.0 >= 4);
-    // With 0.25 s around each, joined while they're close and under 12 s.
+    // With 0.25 s around each, joined while they're close and fit the model's window.
     let mut joined: Vec<(usize, usize, usize)> = Vec::new();
     for (a, b, n) in runs {
         let (a, b) = (a.saturating_sub(8), (b + 9).min(loud.len()));
         match joined.last_mut() {
-            Some(j) if a <= j.1 + 25 && b - j.0 < 400 => {
+            Some(j) if a <= j.1 + 25 && b - j.0 < 850 => {
                 j.1 = b;
                 j.2 += n;
             }
@@ -367,6 +478,32 @@ mod tests {
         let v = voices(&tone(100.0, 0.3));
         assert!(v.len() >= 4 && v.iter().all(|(a, b, _)| (b - a) / RATE <= 28), "{v:?}");
         assert_eq!((v[0].0, v.last().unwrap().1), (0, 100 * RATE));
+    }
+
+    #[test]
+    fn packs_fill_the_window() {
+        let s = |a: usize, b: usize| (a * RATE, b * RATE, 1.0);
+        let all = [s(0, 10), s(20, 30), s(40, 46), s(50, 60), s(70, 97), s(100, 101)];
+        let sizes: Vec<usize> = packs(&all).iter().map(|p| p.len()).collect();
+        assert_eq!(sizes, [3, 1, 1, 1]);
+        assert!(packs(&[]).is_empty());
+    }
+
+    #[test]
+    fn steady_noise_is_taken_out() {
+        // (Loud noise all over isn't, always: see SURE for what's left.)
+        let mut seed = 1u32;
+        let mut t: Vec<[i16; 2]> = (0..288_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                [((seed >> 16) as i16) / 40; 2]
+            })
+            .collect();
+        let loud = |t: &[[i16; 2]]| t[192_000..].iter().map(|f| (f[0] as f64).powi(2)).sum::<f64>().sqrt();
+        let before = loud(&t);
+        voices_only(&mut t);
+        assert!(loud(&t) < before * 0.5, "{} of {before}", loud(&t));
+        voices_only(&mut []);
     }
 
     #[test]

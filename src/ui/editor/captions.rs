@@ -140,7 +140,7 @@ fn make(this: &mut AppView, cx: &mut Context<AppView>) {
     if tracks.is_empty() {
         return;
     }
-    let path = ed.clip.path.clone();
+    let (path, game) = (ed.clip.path.clone(), ed.clip.game.clone());
     let job = CaptionsJob { path: path.clone(), downloading: Arc::new(AtomicBool::new(!hear::have_model())), progress: Arc::default(), cancel: Arc::default() };
     let (downloading, progress, cancel) = (job.downloading.clone(), job.progress.clone(), job.cancel.clone());
     this.captions_job = Some(job);
@@ -165,7 +165,7 @@ fn make(this: &mut AppView, cx: &mut Context<AppView>) {
             progress.store(0, Ordering::Relaxed);
             downloading.store(false, Ordering::Relaxed);
             let at = Instant::now();
-            let parts = hear::hear(&clip, &tracks, &lang, gently, &progress, &cancel)?;
+            let parts = hear::hear(&hear::Ask { clip: &clip, tracks: &tracks, lang: &lang, game: &game, gently }, &progress, &cancel)?;
             let lines = lines_from(&parts);
             // (How it went, not what was said.)
             crate::paths::log(format!("captions: {} lines from {} stretches of talking in {:.1} s", lines.len(), parts.len(), at.elapsed().as_secs_f64()));
@@ -375,7 +375,11 @@ fn setup(ed: &Editor, language: &str, body: gpui::Div, cx: &mut Context<AppView>
     let spare = media::spare_mix(&ed.track_names);
     for k in track_order(&ed.track_names, ed.volumes.len()).into_iter().filter(|k| Some(*k) != spare) {
         let on = ed.caps.tracks.get(k).copied().unwrap_or(false);
-        let name = track_name(&ed.track_names, k, ed.volumes.len());
+        // (Luma records friends together with the game.)
+        let name = match track_name(&ed.track_names, k, ed.volumes.len()) {
+            n if n == "Game" => "Game & friends".to_string(),
+            n => n,
+        };
         tracks = tracks.child(small(chip(SharedString::from(format!("cap-t{k}")), name, on)).on_click(cx.listener(move |this, _, _, cx| {
             if let Some(t) = this.editor.as_mut().and_then(|ed| ed.caps.tracks.get_mut(k)) {
                 *t = !*t;
