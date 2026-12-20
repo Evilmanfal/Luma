@@ -198,8 +198,9 @@ pub fn read_mp4(path: &Path) -> Result<ClipData> {
 /// were added), the way Medal's files do: a `udta/name` box in each track.
 /// Windows' MP4 writer can't write these, and without them players (Luma,
 /// Medal) guess which track is which by position, and Windows can hand the
-/// tracks back in another order. Only rewrites the track index (`moov`), and
-/// only when it's at the end of the file, where Windows' writer puts it.
+/// tracks back in another order. Also turns off the tracks other apps
+/// shouldn't play (see `mp4::plays`). Only rewrites the track index (`moov`),
+/// and only when it's at the end of the file, where Windows' writer puts it.
 pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     if names.is_empty() {
@@ -267,11 +268,15 @@ pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
         });
         match name.flatten() {
             Some(n) => {
+                let mut trak = buf[o..o + size].to_vec();
+                if let Some(tkhd) = children(&trak, 8, size).into_iter().find(|c| &c.0 == b"tkhd") {
+                    super::mp4::set_enabled(&mut trak[tkhd.1 + 8..tkhd.1 + tkhd.2], super::mp4::plays(names, n));
+                }
                 let n = n.as_bytes();
                 let name_box = 8 + n.len();
                 let udta = 8 + name_box;
                 out.extend_from_slice(&((size + udta) as u32).to_be_bytes());
-                out.extend_from_slice(&buf[o + 4..o + size]);
+                out.extend_from_slice(&trak[4..]);
                 out.extend_from_slice(&(udta as u32).to_be_bytes());
                 out.extend_from_slice(b"udta");
                 out.extend_from_slice(&(name_box as u32).to_be_bytes());

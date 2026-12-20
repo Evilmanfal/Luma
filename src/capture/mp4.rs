@@ -198,8 +198,28 @@ fn with_duration(b: &[u8], track: bool, duration: i64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// The name of the audio track with the game and mic mixed together.
+pub const MIX: &str = "All Audio";
+
+/// Whether the audio track named `name` plays in other apps, among audio
+/// tracks named `names`. Beside the mix, the game and mic tracks are for
+/// Luma's editor only. With all of them on, each player picks one its own
+/// way, and the Windows player picks the last one: the mic.
+pub fn plays(names: &[&str], name: &str) -> bool {
+    name == MIX || names.len() < 2 || !names.contains(&MIX)
+}
+
+/// Turns a track header's (`tkhd`'s contents) "enabled" flag on or off.
+/// (Players play the enabled tracks. Luma reads every track all the same.)
+pub fn set_enabled(tkhd: &mut [u8], on: bool) {
+    if let Some(flags) = tkhd.get_mut(3) {
+        *flags = if on { *flags | 1 } else { *flags & !1 };
+    }
+}
+
 /// A track's entry in the index. `like`: the same track's in the sample file.
-fn trak(t: &mut Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
+/// `enabled`: whether players play it (see `plays`).
+fn trak(t: &mut Track, like: &[u8], movie_scale: i64, enabled: bool) -> Result<Vec<u8>> {
     t.lasted((t.end - t.last) as u32);
     let to_movie = |v: i64| v * movie_scale / t.scale;
     let mdia = find(like, b"mdia")?;
@@ -242,7 +262,8 @@ fn trak(t: &mut Track, like: &[u8], movie_scale: i64) -> Result<Vec<u8>> {
     };
     let mdia = make(b"mdia", &[&mdhd, &make(b"hdlr", &[find(mdia, b"hdlr")?]), &make(b"minf", &[&inside, &stbl])]);
 
-    let tkhd = with_duration(find(like, b"tkhd")?, true, to_movie(t.end))?;
+    let mut tkhd = with_duration(find(like, b"tkhd")?, true, to_movie(t.end))?;
+    set_enabled(&mut tkhd, enabled);
     // (Players, Luma and Medal's included, go by the name.)
     let udta = t.name.map(|n| make(b"udta", &[&make(b"name", &[n.as_bytes()])])).unwrap_or_default();
     Ok(make(b"trak", &[&make(b"tkhd", &[&tkhd]), &mdia, &udta]))
@@ -339,11 +360,13 @@ impl Writer {
     pub fn finish(mut self) -> Result<()> {
         self.piece()?;
         let (mvhd, likes, movie_scale) = described(&self.sample)?;
+        let names: Vec<&str> = self.tracks.iter().filter(|t| !t.sizes.is_empty()).filter_map(|t| t.name).collect();
         let mut traks = Vec::new();
         let mut duration = 0;
         for (t, like) in self.tracks.iter_mut().zip(likes).filter(|(t, _)| !t.sizes.is_empty()) {
             duration = duration.max(t.end * movie_scale / t.scale);
-            traks.extend(trak(t, like, movie_scale)?);
+            let enabled = t.name.is_none_or(|n| plays(&names, n));
+            traks.extend(trak(t, like, movie_scale, enabled)?);
         }
         self.out.write_all(&make(b"moov", &[&make(b"mvhd", &[&with_duration(mvhd, false, duration)?]), &traks]))?;
         let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
@@ -419,6 +442,19 @@ mod tests {
         let b = with_duration(&[0; 100], false, 86_400 * 60_000).unwrap();
         assert_eq!(b[16..20], [255; 4]);
         assert_eq!(with_duration(&[0; 100], true, 5).unwrap()[20..24], [0, 0, 0, 5]);
+    }
+
+    #[test]
+    fn only_the_mix_plays() {
+        let all = [MIX, "Game", "Mic"];
+        assert!(plays(&all, MIX) && !plays(&all, "Game") && !plays(&all, "Mic"));
+        // Without a mix, every track plays.
+        assert!(plays(&["Game", "Mic"], "Mic") && plays(&[MIX], MIX) && plays(&["Mic"], "Mic"));
+        let mut tkhd = [0, 0, 0, 3, 9];
+        set_enabled(&mut tkhd, false);
+        assert_eq!(tkhd, [0, 0, 0, 2, 9]);
+        set_enabled(&mut tkhd, true);
+        assert_eq!(tkhd, [0, 0, 0, 3, 9]);
     }
 
     #[test]
