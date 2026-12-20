@@ -1928,6 +1928,31 @@ fn pick_folders(cx: &mut Context<AppView>) {
     .detach();
 }
 
+/// Captions on or off, and the speech model they need once it's downloaded.
+fn captions_group(on: bool, cx: &mut Context<AppView>) -> Div {
+    use super::editor::captions;
+    use crate::captions::hear;
+    let have = hear::have_model();
+    let hint = if on && !have {
+        format!("The Captions button in the editor. The first time you use it downloads a speech model ({} MB)", hear::MODEL_MB)
+    } else {
+        "The Captions button in the editor, which writes down what's said in a clip".to_string()
+    };
+    group("Captions")
+        .child(switch("captions-on", "Make captions for clips", &hint, on, cx, |t| {
+            t.settings.clips.captions = !t.settings.clips.captions;
+            if !t.settings.clips.captions {
+                captions::turned_off(t);
+            }
+        }))
+        .when(have, |d| {
+            d.child(
+                setting_row("Speech model", &format!("Uses {} MB on this PC. Uninstalling it turns captions off too. Clips keep the captions they have", hear::MODEL_MB))
+                    .child(danger("captions-uninstall", "Uninstall").on_click(cx.listener(|this, _, _, cx| captions::uninstall(this, cx)))),
+            )
+        })
+}
+
 fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let c = this.settings.clips.clone();
     page("")
@@ -1941,6 +1966,7 @@ fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(switch("autoplay-big", "Play the big clip by itself", "The clip at the top of the Clips page plays, muted, while Luma is in front", c.autoplay_big, cx, |t| t.settings.clips.autoplay_big = !t.settings.clips.autoplay_big))
                 .child(switch("autoplay-hover", "Play clips on hover", "A clip in the grid plays, muted, while the mouse rests on it", c.autoplay_hover, cx, |t| t.settings.clips.autoplay_hover = !t.settings.clips.autoplay_hover)),
         )
+        .child(captions_group(c.captions, cx))
         .into_any_element()
 }
 

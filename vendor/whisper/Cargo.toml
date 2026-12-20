@@ -1,0 +1,10 @@
+[package]
+name = "whisper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "whisper.cpp's speech recognition, only the parts Luma uses (CPU and Vulkan), built with the C++ compiler alone."
+links = "luma-whisper"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

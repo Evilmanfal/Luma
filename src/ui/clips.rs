@@ -1457,6 +1457,7 @@ fn delete_clips(this: &mut AppView, paths: Vec<PathBuf>, window: &mut Window, cx
     if this.editor.as_ref().map(|e| paths.contains(&e.clip.path)).unwrap_or(false) {
         if let Some(mut ed) = this.editor.take() {
             ed.pause();
+            super::editor::captions::forget(&mut ed, window);
             if let Some(img) = ed.take_image() {
                 let _ = window.drop_image(img);
             }

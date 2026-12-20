@@ -20,6 +20,7 @@ use crate::library::Clip;
 use crate::media::{self, ExportJob, ExportTask, Frame, FrameReader, Info};
 use crate::text_input::{Submitted, TextInput};
 
+pub mod captions;
 mod player;
 mod popout;
 pub use player::*;
@@ -127,6 +128,8 @@ pub struct Editor {
     feed: mpsc::Sender<FeedCmd>,
     /// Which of the clip's tracks the feed plays, side by side (see AudioReader).
     feed_tracks: Arc<Mutex<Vec<usize>>>,
+    /// The captions panel, and the caption over the video.
+    caps: captions::CapsUi,
     stop: Arc<AtomicBool>,
 }
 
@@ -342,6 +345,7 @@ impl Editor {
             stream,
             feed,
             feed_tracks,
+            caps: Default::default(),
             stop,
         }
     }
@@ -817,6 +821,7 @@ fn take_new_frame(ed: &mut Editor, window: &mut Window) {
             ed.last_frame = Some(f);
         }
     }
+    captions::refresh(ed, window);
     // Playing: draw in step with the monitor's refresh, so frames come out evenly.
     if ed.playing {
         window.request_animation_frame();
@@ -929,6 +934,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             div().absolute().top_0().bottom_0().left(gpui::relative(pct(*a))).w(gpui::relative(pct(*b) - pct(*a))).bg(rgba(0xe8605e55)).border_1().border_color(rgb(RED)),
         );
     }
+    timeline = timeline.children(captions::marks(ed, dur));
     if let Some(m) = ed.cut_mark {
         timeline = timeline.child(div().absolute().top_0().bottom_0().left(gpui::relative(pct(m))).w(px(2.)).bg(rgb(RED)));
     }
@@ -1116,14 +1122,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         }));
     let spare = media::spare_mix(&ed.track_names);
     for k in track_order(&ed.track_names, ed.volumes.len()).into_iter().filter(|k| Some(*k) != spare) {
-        let named = ed.track_names.get(k).filter(|n| !n.is_empty()).map(|n| friendly_track_name(n));
-        let name = match (k, ed.volumes.len()) {
-            _ if named.is_some() => named.unwrap(),
-            (0, 1) => "Audio".to_string(),
-            (0, _) => "Game & system sound".to_string(),
-            (1, _) => "Microphone".to_string(),
-            (n, _) => format!("Track {}", n + 1),
-        };
+        let name = track_name(&ed.track_names, k, ed.volumes.len());
         let v = ed.volumes[k];
         let frac = (v / MAX_VOLUME).clamp(0.0, 1.0);
         let bounds = ed.vol_bounds[k].clone();
@@ -1259,6 +1258,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     volumes: ed.volumes.clone(),
                     height: ed.export_height,
                     bitrate_kbps: this.settings.recording.bitrate_mbps * 1000,
+                    captions: ed.clip.captions_on().cloned(),
                 };
                 ed.export = Some((media::spawn_export(job), out));
                 cx.notify();
@@ -1273,13 +1273,27 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(sizes)
         .child(actions);
     let panel = div().min_h(px(0.)).flex().p(px(PANEL_PAD)).rounded(px(12.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER));
+    let tracks_head = div().flex_none().h(px(CAPS_H)).flex().items_center().justify_between().child(caps("AUDIO TRACKS")).children((this.settings.clips.captions || ed.clip.captions.is_some()).then(|| {
+        button("captions", "Captions")
+            .h(px(CAPS_H))
+            .px(px(10.))
+            .gap(px(6.))
+            .text_size(px(13.))
+            .child(icon("captions", 16., rgb(if ed.clip.captions_on().is_some() { ACCENT } else { TEXT })))
+            .flex_row_reverse()
+            .on_click(cx.listener(|this, _, _, cx| {
+                captions::open(this);
+                cx.notify();
+            }))
+    }));
     let side_panel = match layout {
+        _ if ed.caps.open => panel.w(px(SIDE_PANEL_W)).flex_none().flex_col().child(captions::panel(ed, this.captions_job.as_ref(), &this.settings.clips, cx)),
         // Under the controls, across the page: audio tracks on the left, export on the right.
         Layout::Below { .. } => panel
             .flex_none()
             .w_full()
             .gap(px(PANEL_GAP))
-            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(14.)).child(caps("AUDIO TRACKS")).child(tracks))
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(14.)).child(tracks_head).child(tracks))
             .child(export_box.w(px(EXPORT_W)).pl(px(PANEL_GAP)).border_l_1().border_color(rgb(BORDER))),
         // Beside the video: audio tracks on top, export at the bottom.
         _ => panel
@@ -1287,7 +1301,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .flex_none()
             .flex_col()
             .gap(px(14.))
-            .child(caps("AUDIO TRACKS"))
+            .child(tracks_head)
             .child(tracks)
             .child(export_box.pt(px(14.)).border_t_1().border_color(rgb(BORDER))),
     };
@@ -1328,6 +1342,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
                 if let Some(mut ed) = this.editor.take() {
                     ed.pause();
+                    captions::forget(&mut ed, window);
                     if let Some(img) = ed.image.take() {
                         let _ = window.drop_image(img);
                     }
@@ -1354,6 +1369,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
             if let Some(mut ed) = this.editor.take() {
                 ed.pause();
+                captions::forget(&mut ed, window);
                 if let Some(img) = ed.image.take() {
                     let _ = window.drop_image(img);
                 }
@@ -1491,7 +1507,7 @@ const CONTROLS_H: f32 = 36.;
 const SIDE_PANEL_W: f32 = 340.;
 const PANEL_PAD: f32 = 18.;
 const PANEL_GAP: f32 = 16.;
-const CAPS_H: f32 = 18.;
+const CAPS_H: f32 = 30.;
 /// One audio track: name over a slider, or (compact) all on one line.
 const TRACK_H: f32 = 59.;
 const TRACK_GAP: f32 = 14.;
@@ -1513,6 +1529,10 @@ const MIN_VIDEO_H: f32 = 140.;
 fn choose_layout(ed: &Editor, window: &Window) -> Layout {
     if ed.watch.is_some() {
         return Layout::Watching;
+    }
+    // Captions are a list: always beside the video.
+    if ed.caps.open {
+        return Layout::Side { compact: false };
     }
     let vp = window.viewport_size();
     let page_w = f32::from(vp.width) - 2. * PAGE_PAD_X;
@@ -1695,6 +1715,17 @@ fn track_order(names: &[String], n: usize) -> Vec<usize> {
     order
 }
 
+/// What track `k` of `n` is called.
+fn track_name(names: &[String], k: usize, n: usize) -> String {
+    match (k, n) {
+        _ if names.get(k).is_some_and(|s| !s.is_empty()) => friendly_track_name(&names[k]),
+        (0, 1) => "Audio".to_string(),
+        (0, _) => "Game & system sound".to_string(),
+        (1, _) => "Microphone".to_string(),
+        _ => format!("Track {}", k + 1),
+    }
+}
+
 /// Medal names per-app tracks after the process ("VALORANT-Win64-Shipping"):
 /// show the game's name instead, and tidy the rest.
 fn friendly_track_name(n: &str) -> String {
@@ -1782,6 +1813,7 @@ pub fn switch_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &
     let fullscreen = this.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false);
     if let Some(mut old) = this.editor.take() {
         old.pause();
+        captions::forget(&mut old, window);
         if let Some(img) = old.image.take() {
             let _ = window.drop_image(img);
         }
@@ -1860,6 +1892,7 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
             .size_full(),
         )
         .children(picture)
+        .children(captions::over_video(ed))
         // A play sign while paused, so it's clear a click will start it.
         .when(!ed.playing && ed.image.is_some(), |d| {
             d.child(

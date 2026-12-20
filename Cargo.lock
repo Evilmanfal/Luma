@@ -3121,6 +3121,7 @@ dependencies = [
  "tiny_http",
  "unicode-segmentation",
  "uuid",
+ "whisper",
  "windows 0.61.3",
  "windows-core 0.61.2",
  "windows-numerics",
@@ -6451,6 +6452,13 @@ dependencies = [
  "home",
  "rustix 0.38.44",
  "winsafe",
+]
+
+[[package]]
+name = "whisper"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

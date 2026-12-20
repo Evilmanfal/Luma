@@ -30,6 +30,7 @@ fn source(name: &str) -> Option<String> {
         "copy" => stroke(r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>"#),
         "upload" => stroke(r#"<path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/>"#),
         "more" => filled(r#"<circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>"#),
+        "captions" => stroke(r#"<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 10.2a2.2 2.2 0 1 0 0 3.6M17.5 10.2a2.2 2.2 0 1 0 0 3.6"/>"#),
         "check" => stroke(r#"<path d="m5 12 5 5 9-10"/>"#),
         "film" => stroke(r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>"#),
         "camera" => stroke(r#"<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>"#),

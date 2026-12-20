@@ -5,6 +5,7 @@
 //! a hotkey or a game event saves them as a clip. Clips can be edited and
 //! shared, and uploaded to a Medal account.
 
+mod captions;
 mod capture;
 mod discord;
 mod events;
@@ -297,7 +298,7 @@ fn probe(args: &[String]) {
     let out = p.with_extension("export.mp4");
     // The editor's three export sizes: original, 1080p, 720p.
     for height in [0u32, 1080, 720] {
-        let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height, bitrate_kbps: 10_000 };
+        let job = media::ExportJob { input: p.clone(), output: out.clone(), keep: vec![(0.5, 1.5), (2.5, 3.5)], volumes: vec![1.0, 1.0], height, bitrate_kbps: 10_000, captions: None };
         let (prog, cancel) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicBool::new(false));
         let label = if height == 0 { "original".to_string() } else { format!("{height}p") };
         match media::export(&job, &prog, &cancel) {
@@ -392,6 +393,19 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("--extract-hook") {
         let r = overlay::hook_dll_path();
         let _ = std::fs::write(args.get(2).cloned().unwrap_or_else(|| "hook.txt".into()), format!("{r:?}"));
+        return;
+    }
+    // The captions' speech helper, started by Luma itself (see captions/hear.rs).
+    if args.get(1).map(|s| s.as_str()) == Some("--hear") {
+        captions::hear::helper(&args[2..]);
+        return;
+    }
+    // `luma --captions-test <clip> <folder> <tracks: voices, or like 0,3> [language]`: a
+    // clip's captions as clip.srt, and drawn into clip.mp4.
+    if args.get(1).map(|s| s.as_str()) == Some("--captions-test") && args.len() > 4 {
+        let dir = std::path::PathBuf::from(&args[3]);
+        let r = captions::test_clip(args[2].as_ref(), &dir, &args[4], args.get(5).map_or("en", |s| s));
+        let _ = std::fs::write(dir.join("result.txt"), r.unwrap_or_else(|e| format!("failed: {e:#}")));
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("--record-test") {
