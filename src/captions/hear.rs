@@ -77,9 +77,24 @@ pub fn get_model(progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&part);
+        bail!("cancelled");
+    }
     std::fs::rename(&part, &path)?;
     // The model test builds used first.
     let _ = std::fs::remove_file(path.with_file_name("ggml-base-q5_1.bin"));
+    Ok(())
+}
+
+/// Deletes the model. Making captions downloads it again.
+pub fn remove_model() -> std::io::Result<()> {
+    match std::fs::remove_file(model_path()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // (Goes only when it's empty.)
+    let _ = model_path().parent().map(std::fs::remove_dir);
     Ok(())
 }
 

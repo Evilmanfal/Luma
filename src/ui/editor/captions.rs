@@ -100,6 +100,30 @@ pub(super) fn open(this: &mut AppView) {
     ed.caps.supported = hear::supported();
 }
 
+/// Captions were turned off in Settings: stops making any, and closes the
+/// panel if the open clip has none.
+pub fn turned_off(this: &mut AppView) {
+    if let Some(j) = &this.captions_job {
+        j.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(ed) = this.editor.as_mut() {
+        ed.caps.again = false;
+        ed.caps.open &= ed.clip.captions.is_some();
+    }
+}
+
+/// Deletes the speech model and turns captions off. Clips keep theirs.
+pub fn uninstall(this: &mut AppView, cx: &mut Context<AppView>) {
+    if let Err(e) = hear::remove_model() {
+        this.notify(format!("Couldn't delete the speech model: {e}"), false, cx);
+        return;
+    }
+    this.settings.clips.captions = false;
+    turned_off(this);
+    this.save_settings(cx);
+    this.notify(format!("Captions uninstalled ({} MB freed)", hear::MODEL_MB), true, cx);
+}
+
 /// Saves the open clip's captions with it.
 fn save(this: &mut AppView) {
     let Some(ed) = this.editor.as_ref() else { return };
@@ -284,7 +308,7 @@ fn tip(b: gpui::Stateful<gpui::Div>, text: &'static str) -> gpui::Stateful<gpui:
 }
 
 /// The panel's content.
-pub(super) fn panel(ed: &Editor, job: Option<&CaptionsJob>, language: &str, cx: &mut Context<AppView>) -> gpui::Div {
+pub(super) fn panel(ed: &Editor, job: Option<&CaptionsJob>, view: &crate::settings::ClipsView, cx: &mut Context<AppView>) -> gpui::Div {
     let captions = ed.clip.captions.as_ref().filter(|_| !ed.caps.again);
     let mut head = div().flex_none().h(px(CAPS_H)).flex().items_center().gap(px(6.)).child(caps("CAPTIONS")).child(div().flex_1());
     if let Some(c) = captions.filter(|_| job.is_none()) {
@@ -303,13 +327,15 @@ pub(super) fn panel(ed: &Editor, job: Option<&CaptionsJob>, language: &str, cx: 
                     cx.notify();
                 })))
             })
-            .child(tip(icon_button("cap-again", "refresh", 30.), "Listen again").on_click(cx.listener(|this, _, window, cx| {
-                commit(this, window, cx);
-                if let Some(ed) = this.editor.as_mut() {
-                    ed.caps.again = true;
-                }
-                cx.notify();
-            })))
+            .when(view.captions, |d| {
+                d.child(tip(icon_button("cap-again", "refresh", 30.), "Listen again").on_click(cx.listener(|this, _, window, cx| {
+                    commit(this, window, cx);
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.caps.again = true;
+                    }
+                    cx.notify();
+                })))
+            })
             .child(tip(small(chip("cap-on", if on { "Shown" } else { "Hidden" }, on)), "Over the video and in exports").on_click(cx.listener(|this, _, _, cx| change(this, cx, |c| c.on = !c.on))));
     }
     let body = div().flex_1().min_h(px(0.)).flex().flex_col().gap(px(12.));
@@ -343,7 +369,7 @@ pub(super) fn panel(ed: &Editor, job: Option<&CaptionsJob>, language: &str, cx: 
                     })))
                     .child(done),
             ),
-        None => panel.child(setup(ed, language, body, cx)).child(div().flex_none().flex().child(done)),
+        None => panel.child(setup(ed, &view.captions_language, body, cx)).child(div().flex_none().flex().child(done)),
     }
 }
 

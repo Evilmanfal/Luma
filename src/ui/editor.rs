@@ -1273,7 +1273,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .child(sizes)
         .child(actions);
     let panel = div().min_h(px(0.)).flex().p(px(PANEL_PAD)).rounded(px(12.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER));
-    let tracks_head = div().flex_none().h(px(CAPS_H)).flex().items_center().justify_between().child(caps("AUDIO TRACKS")).child(
+    let tracks_head = div().flex_none().h(px(CAPS_H)).flex().items_center().justify_between().child(caps("AUDIO TRACKS")).children((this.settings.clips.captions || ed.clip.captions.is_some()).then(|| {
         button("captions", "Captions")
             .h(px(CAPS_H))
             .px(px(10.))
@@ -1284,10 +1284,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .on_click(cx.listener(|this, _, _, cx| {
                 captions::open(this);
                 cx.notify();
-            })),
-    );
+            }))
+    }));
     let side_panel = match layout {
-        _ if ed.caps.open => panel.w(px(SIDE_PANEL_W)).flex_none().flex_col().child(captions::panel(ed, this.captions_job.as_ref(), &this.settings.clips.captions_language, cx)),
+        _ if ed.caps.open => panel.w(px(SIDE_PANEL_W)).flex_none().flex_col().child(captions::panel(ed, this.captions_job.as_ref(), &this.settings.clips, cx)),
         // Under the controls, across the page: audio tracks on the left, export on the right.
         Layout::Below { .. } => panel
             .flex_none()
