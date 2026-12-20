@@ -8,14 +8,20 @@ fn popout_editor<'a>(this: &'a mut AppView, path: &std::path::Path) -> Option<&'
 }
 
 /// Starts playing `path` in the popout. A clip already open in the editor
-/// is kept as it is; another one is closed.
+/// is kept as it is; another one is closed, and its tab opens it again.
 pub fn play_in_popout(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
+    if this.editor_parked.as_ref().is_some_and(|r| r.path == path) {
+        this.unpark_editor(window, cx);
+    }
     if popout_editor(this, &path).is_none() {
         let Some(clip) = this.library.clips.iter().find(|c| c.path == path).cloned() else { return };
         if clip.screenshot {
             return;
         }
         if let Some(mut old) = this.editor.take() {
+            if old.watch.is_none() && this.popout_player.is_none() {
+                this.editor_parked = Some(old.to_resume(Page::Editor, false));
+            }
             old.pause();
             captions::forget(&mut old, window);
             if let Some(img) = old.image.take() {

@@ -373,7 +373,7 @@ pub struct MedalState {
     /// tell which one is in view.
     feed_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
     /// The feed post playing by itself (its content id).
-    autoplay: Option<String>,
+    pub(super) autoplay: Option<String>,
     /// Players for the feed posts either side of the one playing (paused,
     /// muted): opened ahead, or kept when scrolled away from, so scrolling
     /// either way starts at once.

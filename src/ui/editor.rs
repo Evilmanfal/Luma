@@ -568,15 +568,46 @@ impl Editor {
     }
 
     /// Puts back edits from before the editor was closed (Luma went to the tray).
-    pub fn restore(&mut self, start: f64, end: f64, cuts: Vec<(f64, f64)>, volumes: Vec<f32>, position: f64) {
-        self.start = start;
-        self.end = end;
-        self.cuts = cuts;
-        if volumes.len() == self.volumes.len() {
-            self.volumes = volumes;
+    pub(super) fn restore(&mut self, r: super::EditorResume, captions_on: bool) {
+        self.start = r.start;
+        self.end = r.end;
+        self.cuts = r.cuts;
+        self.undo = r.undo;
+        self.export_height = r.export_height;
+        if r.volumes.len() == self.volumes.len() {
+            self.volumes = r.volumes;
             self.sync_volume();
         }
-        self.seek(position);
+        self.set_speed(r.speed);
+        if r.captions_open && (captions_on || self.clip.captions.is_some()) {
+            captions::open_in(self);
+            self.caps.before = r.captions_before;
+        }
+        self.seek(r.position);
+    }
+
+    /// What `restore` needs to open it again as it is now.
+    pub(super) fn to_resume(&self, page: Page, popout: bool) -> super::EditorResume {
+        super::EditorResume {
+            path: self.clip.path.clone(),
+            start: self.start,
+            end: self.end,
+            cuts: self.cuts.clone(),
+            volumes: self.volumes.clone(),
+            position: self.position,
+            undo: self.undo.clone(),
+            speed: self.speed,
+            export_height: self.export_height,
+            captions_open: self.caps.open,
+            captions_before: self.caps.before.clone(),
+            page,
+            popout,
+        }
+    }
+
+    /// Exporting, or something's being typed in it: not to be closed.
+    pub(super) fn busy(&self) -> bool {
+        self.export.is_some() || self.title_input.is_some() || self.caps.typing()
     }
 }
 

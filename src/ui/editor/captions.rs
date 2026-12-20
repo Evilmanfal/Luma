@@ -17,7 +17,7 @@ pub(super) struct CapsUi {
     /// Choosing what to listen to again, with captions there already.
     again: bool,
     /// The captions before a line was deleted or they were made again.
-    before: Option<Captions>,
+    pub(super) before: Option<Captions>,
     have_model: bool,
     supported: bool,
     scroll: gpui::ScrollHandle,
@@ -38,6 +38,20 @@ pub struct CaptionsJob {
     downloading: Arc<AtomicBool>,
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
+}
+
+impl CapsUi {
+    /// A line is being typed in.
+    pub(super) fn typing(&self) -> bool {
+        self.input.is_some()
+    }
+}
+
+impl CaptionsJob {
+    /// Whether it's `clip` they're made for.
+    pub fn is_for(&self, clip: &std::path::Path) -> bool {
+        self.path == clip
+    }
 }
 
 /// Readies the picture of the caption showing now.
@@ -91,7 +105,12 @@ pub(super) fn marks(ed: &Editor, dur: f64) -> Vec<gpui::Div> {
 
 /// Opens the panel.
 pub(super) fn open(this: &mut AppView) {
-    let Some(ed) = this.editor.as_mut() else { return };
+    if let Some(ed) = this.editor.as_mut() {
+        open_in(ed);
+    }
+}
+
+pub(super) fn open_in(ed: &mut Editor) {
     if ed.caps.tracks.len() != ed.volumes.len() {
         ed.caps.tracks = voice_tracks(&ed.track_names, ed.volumes.len());
     }

@@ -300,6 +300,11 @@ pub struct AppView {
     /// The clip open in the editor when Luma went to the tray, and its edits
     /// (it opens again with them when the window comes back).
     editor_resume: Option<EditorResume>,
+    /// The editor's clip and its edits, closed because another page has been
+    /// showing for a while (see `park_editor`). Its tab stays, and opens it again.
+    editor_parked: Option<EditorResume>,
+    /// Since when the editor's clip has been open with nobody looking at it.
+    editor_left: Option<Instant>,
     /// When Luma started (unix seconds): the tray popover lists clips saved since.
     pub session_start: i64,
     /// The tray popover, while it's open, and when it last closed.
@@ -307,7 +312,7 @@ pub struct AppView {
     tray_menu_closed: Option<Instant>,
 }
 
-/// An editor closed to free its player while Luma is in the tray.
+/// An editor closed to free its player (in the tray, or with another page showing).
 struct EditorResume {
     path: PathBuf,
     start: f64,
@@ -315,9 +320,19 @@ struct EditorResume {
     cuts: Vec<(f64, f64)>,
     volumes: Vec<f32>,
     position: f64,
+    undo: Vec<(f64, f64, Vec<(f64, f64)>)>,
+    speed: f64,
+    export_height: u32,
+    /// The captions panel was open, and what Undo in it brings back.
+    captions_open: bool,
+    captions_before: Option<crate::captions::Captions>,
     page: Page,
     popout: bool,
 }
+
+/// How long the editor keeps its clip after you've left it: going straight
+/// back doesn't have to load it again.
+const EDITOR_KEPT: Duration = Duration::from_secs(10);
 
 /// The app's one view. It lives on while its window is closed (Luma in the
 /// tray), and a new window shows it again.
@@ -633,6 +648,8 @@ impl AppView {
             reopening: false,
             last_bounds: None,
             editor_resume: None,
+            editor_parked: None,
+            editor_left: None,
             session_start: crate::paths::unix_now(),
             tray_menu: None,
             tray_menu_closed: None,
@@ -892,18 +909,16 @@ impl AppView {
             if ed.export.is_some() {
                 self.editor = Some(ed);
             } else if ed.watch.is_none() {
-                self.editor_resume = Some(EditorResume {
-                    path: ed.clip.path.clone(),
-                    start: ed.start,
-                    end: ed.end,
-                    cuts: ed.cuts.clone(),
-                    volumes: ed.volumes.clone(),
-                    position: ed.position,
-                    page: self.page,
-                    popout: self.popout.as_ref() == Some(&ed.clip.path),
-                });
-                if self.popout.as_ref() == Some(&ed.clip.path) {
+                let popout = self.popout.as_ref() == Some(&ed.clip.path);
+                let kept = ed.to_resume(self.page, popout);
+                if popout {
                     self.popout = None;
+                }
+                if popout || self.page == Page::Editor {
+                    self.editor_resume = Some(kept);
+                } else {
+                    // Not what was showing: no need to load it with the window.
+                    self.editor_parked = Some(kept);
                 }
             } else if self.page == Page::Editor {
                 // Watching someone's clip from Medal: back to the Medal page.
@@ -966,18 +981,60 @@ impl AppView {
         if let Some(r) = self.editor_resume.take() {
             if let Some(clip) = self.library.clips.iter().find(|c| c.path == r.path).cloned() {
                 let mut ed = editor::Editor::open(clip, cx);
-                ed.restore(r.start, r.end, r.cuts, r.volumes, r.position);
-                self.editor = Some(ed);
                 self.page = r.page;
                 if r.popout {
                     self.popout_player = Some(r.path.clone());
-                    self.popout = Some(r.path);
+                    self.popout = Some(r.path.clone());
                 }
+                ed.restore(r, self.settings.clips.captions);
+                self.editor = Some(ed);
             } else if self.page == Page::Editor {
                 self.page = Page::Clips;
             }
         }
         cx.notify();
+    }
+
+    /// Closes the editor's clip once another page has been showing for a
+    /// while: its picture, decoder and sound are 100 MB and more. Its tab
+    /// stays, and opens it again as it was. `looking`: it's on screen.
+    fn park_editor(&mut self, looking: bool, window: &mut Window) {
+        let Some(ed) = self.editor.as_ref().filter(|e| !looking && e.watch.is_none() && self.popout_player.is_none()) else {
+            self.editor_left = None;
+            return;
+        };
+        let since = *self.editor_left.get_or_insert_with(Instant::now);
+        if since.elapsed() < EDITOR_KEPT || ed.busy() || self.captions_job.as_ref().is_some_and(|j| j.is_for(&ed.clip.path)) {
+            return;
+        }
+        self.editor_parked = Some(ed.to_resume(Page::Editor, false));
+        self.close_player(window);
+        self.editor_left = None;
+    }
+
+    /// Closes whatever the player has open.
+    fn close_player(&mut self, window: &mut Window) {
+        if let Some(mut ed) = self.editor.take() {
+            ed.pause();
+            editor::captions::forget(&mut ed, window);
+            if let Some(img) = ed.take_image() {
+                let _ = window.drop_image(img);
+            }
+        }
+    }
+
+    /// Opens the editor's clip again after `park_editor`, in place of what the
+    /// player has open. False when there was none (or its file is gone).
+    fn unpark_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.editor_parked.take() else { return false };
+        let Some(clip) = self.library.clips.iter().find(|c| c.path == r.path).cloned() else { return false };
+        self.close_player(window);
+        self.medal.autoplay = None;
+        self.popout_player = None;
+        let mut ed = editor::Editor::open(clip, cx);
+        ed.restore(r, self.settings.clips.captions);
+        self.editor = Some(ed);
+        true
     }
 
     /// Brings the window up: shows it, or opens a new one if Luma is in the tray.
@@ -2218,6 +2275,7 @@ impl AppView {
         if self.popout_player.as_deref() == Some(path) {
             self.popout_player = None;
         }
+        self.editor_parked.take_if(|r| r.path == path);
         if self.editor.as_ref().is_some_and(|e| e.clip.path == path && e.watch.is_none() && e.export.is_none()) {
             self.editor = None;
             if self.page == Page::Editor {
@@ -2516,7 +2574,12 @@ impl AppView {
                 crate::win::shell_open(&clip.path.to_string_lossy());
                 return;
             }
-            self.editor = Some(editor::Editor::open(clip, cx));
+            let mut ed = editor::Editor::open(clip, cx);
+            // The one that was open here before, with its edits.
+            if let Some(r) = self.editor_parked.take().filter(|r| r.path == path) {
+                ed.restore(r, self.settings.clips.captions);
+            }
+            self.editor = Some(ed);
             self.popout_player = None;
             self.popout = None;
             self.page = Page::Editor;
@@ -2591,8 +2654,12 @@ impl AppView {
                 .children(badge.map(|b| {
                     div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)).text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).child(b)
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.page = page;
+                    if page == Page::Editor {
+                        this.unpark_editor(window, cx);
+                        this.popout = None;
+                    }
                     if page == Page::Medal {
                         this.medal.on_open(cx);
                     }
@@ -2775,7 +2842,7 @@ impl AppView {
                     .children(highlight)
                     .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
                     // (A Medal clip plays in the Medal page's popout: no tab for it.)
-                    .when(self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
+                    .when(self.editor_parked.is_some() || self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
                     .child(tab("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
                     .child(tab("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None)),
             )
@@ -2961,6 +3028,14 @@ impl Render for AppView {
                 }
             }
         }
+        if self.page == Page::Editor {
+            if self.editor.is_none() {
+                self.unpark_editor(window, cx);
+            } else if self.editor.as_ref().is_some_and(|e| e.watch.is_none()) {
+                self.editor_parked = None; // another clip has its place now
+            }
+        }
+        self.park_editor(self.page == Page::Editor || in_popout, window);
         let body = match self.page {
             Page::Clips => {
                 let t0 = std::time::Instant::now();

@@ -1463,6 +1463,7 @@ fn delete_clips(this: &mut AppView, paths: Vec<PathBuf>, window: &mut Window, cx
             }
         }
     }
+    this.editor_parked.take_if(|r| paths.contains(&r.path));
     if this.popout.as_ref().map(|p| paths.contains(p)).unwrap_or(false) {
         this.popout = None;
     }
