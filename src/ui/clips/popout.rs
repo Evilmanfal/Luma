@@ -22,13 +22,23 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         this.popout = None;
         return None;
     };
-    // The video at 16:9, as big as the window allows with the details under it.
+    // Match the clip's own aspect ratio (prefer the decoded frame once loaded,
+    // else the library dimensions, else 16:9), as big as the window allows.
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
     // The card's 1px border, top and bottom, is part of its height too.
     let details_h = POPOUT_DETAILS.with(|d| d.get()) + 2.;
-    let w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min((vh - 2. * POPOUT_MARGIN - details_h) * 16. / 9.).min(POPOUT_MAX_W).max(320.);
-    let video_h = w * 9. / 16.;
+    let aspect = this
+        .editor
+        .as_ref()
+        .filter(|e| e.clip.path == path)
+        .and_then(|e| e.picture_size())
+        .or_else(|| (clip.width > 0 && clip.height > 0).then_some((clip.width, clip.height)))
+        .map(|(cw, ch)| cw as f32 / ch as f32)
+        .unwrap_or(16. / 9.);
+    let max_w = (vw - 2. * (POPOUT_MARGIN + POPOUT_ARROW_SPACE)).min(POPOUT_MAX_W);
+    let max_h = vh - 2. * POPOUT_MARGIN - details_h;
+    let (w, video_h) = popout_size(aspect, max_w, max_h, 2.);
 
     // The card's top corners, inside its 1px border. GPUI doesn't clip to a
     // rounded parent, so everything in the video's box is rounded to match.
@@ -358,6 +368,24 @@ pub fn show_trimming_in_popout(this: &mut AppView, path: PathBuf, cx: &mut Conte
     cx.notify();
 }
 
+/// Sizes a popout's card width and inner video height to fit a clip of
+/// `aspect` (width / height) inside `(max_w, max_h)`, keeping the card wide
+/// enough for the controls and action buttons underneath.
+pub(crate) fn popout_size(aspect: f32, max_w: f32, max_h: f32, border_x: f32) -> (f32, f32) {
+    let aspect = if aspect.is_finite() && aspect > 0. { aspect.clamp(0.25, 4.0) } else { 16. / 9. };
+    let max_w = max_w.max(320.);
+    let max_h = max_h.max(180.);
+    let max_inner_w = (max_w - border_x).max(1.);
+    let (inner_w, video_h) = if max_inner_w / max_h > aspect {
+        (max_h * aspect, max_h)
+    } else {
+        (max_inner_w, max_inner_w / aspect)
+    };
+    let min_card_w = 520.0_f32.min(max_w);
+    let card_w = (inner_w + border_x).max(min_card_w).min(max_w);
+    (card_w, video_h)
+}
+
 /// Closes the popout and pauses its clip.
 pub fn close_popout(this: &mut AppView) {
     if let Some(p) = this.popout.take() {
@@ -365,4 +393,45 @@ pub fn close_popout(this: &mut AppView) {
     }
     this.rename = None;
     close_menus(this);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popout_size_matches_clip_aspect() {
+        let eps = 0.01;
+        // 16:9 width-constrained
+        let (w, h) = popout_size(16. / 9., 1280., 900., 2.);
+        assert!((w - 1280.).abs() < eps);
+        assert!(((w - 2.) / h - 16. / 9.).abs() < eps);
+
+        // 4:3 height-constrained
+        let (w, h) = popout_size(4. / 3., 1280., 600., 2.);
+        assert!((h - 600.).abs() < eps);
+        assert!(((w - 2.) / h - 4. / 3.).abs() < eps);
+
+        // 21:9 ultrawide width-constrained
+        let (w, h) = popout_size(21. / 9., 1400., 900., 0.);
+        assert!((w - 1400.).abs() < eps);
+        assert!((w / h - 21. / 9.).abs() < eps);
+
+        // 9:16 portrait clamps card width up to 520 while keeping height
+        let (w, h) = popout_size(9. / 16., 1280., 700., 2.);
+        assert!((w - 520.).abs() < eps);
+        assert!((h - 700.).abs() < eps);
+
+        // Small viewport caps min_card_w to max_w
+        let (w, h) = popout_size(9. / 16., 400., 500., 0.);
+        assert!((w - 400.).abs() < eps);
+        assert!((h - 500.).abs() < eps);
+
+        // Invalid or zero aspect falls back to 16:9
+        let expected = popout_size(16. / 9., 1200., 800., 2.);
+        assert_eq!(popout_size(0., 1200., 800., 2.), expected);
+        assert_eq!(popout_size(-1., 1200., 800., 2.), expected);
+        assert_eq!(popout_size(f32::NAN, 1200., 800., 2.), expected);
+        assert_eq!(popout_size(f32::INFINITY, 1200., 800., 2.), expected);
+    }
 }

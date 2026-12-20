@@ -2012,11 +2012,17 @@ fn profile_view(this: &mut AppView, avail: f32, cx: &mut Context<AppView>) -> An
 pub fn popout(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     let c = this.medal.popout.clone()?;
     let path = std::path::PathBuf::from(&c.id);
-    // Same size rules as the Clips page's popout: 16:9 video, details under it.
+    // Match the clip's own aspect ratio once its first frame arrives, else 16:9.
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let w = (vw - 96. - COMMENTS_W).min((vh - 96. - 190.) * 16. / 9.).min(1200.).max(320.);
-    let video_h = w * 9. / 16.;
+    let aspect = this
+        .editor
+        .as_ref()
+        .filter(|e| e.clip.path == path)
+        .and_then(|e| e.picture_size())
+        .map(|(cw, ch)| cw as f32 / ch as f32)
+        .unwrap_or(16. / 9.);
+    let (w, video_h) = super::clips::popout_size(aspect, (vw - 96. - COMMENTS_W).min(1200.), vh - 96. - 190., 0.);
     // The video sits in the card's top-left corner (inside its 1px border).
     let r = 13.;
     let Some(video) = super::editor::popout_video(this, &path, [r, 0., 0., 0.], window, cx) else {

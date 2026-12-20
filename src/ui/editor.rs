@@ -264,6 +264,13 @@ impl Editor {
         self.image.is_some()
     }
 
+    /// The decoded frame's pixel dimensions, once the first picture has arrived.
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        let s = self.image.as_ref()?.size(0);
+        let (w, h) = (i32::from(s.width), i32::from(s.height));
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    }
+
     /// This player's id (see `start_ticker`).
     pub fn uid(&self) -> u64 {
         self.uid
@@ -1841,9 +1848,9 @@ fn video_surface(ed: &Editor, nav: &(Option<PathBuf>, Option<PathBuf>), in_popou
         (Some(i), Some(b)) => {
             let (fw, fh) = fit(i.size(0), b.size);
             let (x, y) = ((f32::from(b.size.width) - fw) / 2., (f32::from(b.size.height) - fh) / 2.);
-            // The picture's corners are rounded only where it reaches the box's
-            // corners (no black bars there).
-            let r = |v: f32| px(if x < 1. && y < 1. { v } else { 0. });
+            // Round any corner that enters the box's rounded corner arc, shrinking
+            // by the letterbox/pillarbox inset so the picture stays inside the frame.
+            let r = |v: f32| px(picture_corner_radius(v, x, y));
             Some(
                 img(i.clone())
                     .absolute()
@@ -2132,9 +2139,27 @@ fn fit(frame: gpui::Size<gpui::DevicePixels>, space: gpui::Size<Pixels>) -> (f32
     (iw * scale, ih * scale)
 }
 
+/// Corner radius for a fitted picture inset by `(x, y)` inside a box with
+/// corner radius `v`. When the picture enters the corner arc (`inset < v`),
+/// shrinking `v` by the inset keeps the picture's corner tangent to and
+/// strictly inside the box's rounded frame; once clear of it, corners stay square.
+fn picture_corner_radius(v: f32, x: f32, y: f32) -> f32 {
+    (v - x.max(y).max(0.)).max(0.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_corner_radius_stays_inside_frame() {
+        assert_eq!(picture_corner_radius(13., 0., 0.), 13.);
+        assert_eq!(picture_corner_radius(13., 3.5, 0.), 9.5);
+        assert_eq!(picture_corner_radius(13., 0., 4.), 9.);
+        assert_eq!(picture_corner_radius(13., 20., 0.), 0.);
+        assert_eq!(picture_corner_radius(0., 0., 0.), 0.);
+        assert_eq!(picture_corner_radius(13., -1e-5, 0.), 13.);
+    }
 
     #[test]
     fn loops_from_the_first_part_kept() {
