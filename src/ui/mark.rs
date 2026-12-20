@@ -31,6 +31,7 @@ pub enum Glyph {
     Maple,
     Blossom,
     Reel,
+    Snowflake,
 }
 
 impl Colors {
@@ -73,9 +74,11 @@ const CHIP: &str = "M-22 -34 L22 -34 L34 -22 L34 22 L22 34 L-22 34 L-34 22 L-34 
 /// A maple leaf on its stem.
 const MAPLE: &str = "M0 -71.2 L7 -48.2 L17.6 -52.4 L12.2 -28 L29.6 -34.6 L54.3 -35.4 L37.9 -17.8 L44.4 -10.2 L24.6 -2.3 L43.6 13.6 L27.9 14.8 L6.7 7.6 L3.9 7.2 L3.9 56.5 L-3.9 56.5 L-3.9 7.2 L-6.7 7.6 L-27.9 14.8 L-43.6 13.6 L-24.6 -2.3 L-44.4 -10.2 L-37.9 -17.8 L-54.3 -35.4 L-29.6 -34.6 L-12.2 -28 L-17.6 -52.4 L-7 -48.2 L0 -71.2Z";
 /// A blossom of five notched petals.
-const BLOSSOM: &str = "M0 -4 C-20 -10 -32 -34 -15 -55 L0 -45 L15 -55 C32 -34 20 -10 0 -4Z M3.8 -1.2 C3.3 -22.1 22.4 -40.9 47.7 -31.3 L42.8 -13.9 L56.9 -2.7 C42.2 19.9 15.7 15.9 3.8 -1.2Z M2.4 3.2 C22.1 -3.7 45.9 8.7 44.5 35.7 L26.5 36.4 L20.2 53.3 C-5.9 46.3 -10.3 19.8 2.4 3.2Z M-2.4 3.2 C10.3 19.8 5.9 46.3 -20.2 53.3 L-26.5 36.4 L-44.5 35.7 C-45.9 8.7 -22.1 -3.7 -2.4 3.2Z M-3.8 -1.2 C-15.7 15.9 -42.2 19.9 -56.9 -2.7 L-42.8 -13.9 L-47.7 -31.3 C-22.4 -40.9 -3.3 -22.1 -3.8 -1.2Z";
+pub(super) const BLOSSOM: &str = "M0 -4 C-20 -10 -32 -34 -15 -55 L0 -45 L15 -55 C32 -34 20 -10 0 -4Z M3.8 -1.2 C3.3 -22.1 22.4 -40.9 47.7 -31.3 L42.8 -13.9 L56.9 -2.7 C42.2 19.9 15.7 15.9 3.8 -1.2Z M2.4 3.2 C22.1 -3.7 45.9 8.7 44.5 35.7 L26.5 36.4 L20.2 53.3 C-5.9 46.3 -10.3 19.8 2.4 3.2Z M-2.4 3.2 C10.3 19.8 5.9 46.3 -20.2 53.3 L-26.5 36.4 L-44.5 35.7 C-45.9 8.7 -22.1 -3.7 -2.4 3.2Z M-3.8 -1.2 C-15.7 15.9 -42.2 19.9 -56.9 -2.7 L-42.8 -13.9 L-47.7 -31.3 C-22.4 -40.9 -3.3 -22.1 -3.8 -1.2Z";
 /// A film reel: a disc with five holes round a hub.
 const REEL: &str = "M-52 0 A52 52 0 1 1 52 0 A52 52 0 1 1 -52 0ZM-13 -29 A13 13 0 1 1 13 -29 A13 13 0 1 1 -13 -29ZM14.6 -9 A13 13 0 1 1 40.6 -9 A13 13 0 1 1 14.6 -9ZM4 23.5 A13 13 0 1 1 30 23.5 A13 13 0 1 1 4 23.5ZM-30 23.5 A13 13 0 1 1 -4 23.5 A13 13 0 1 1 -30 23.5ZM-40.6 -9 A13 13 0 1 1 -14.6 -9 A13 13 0 1 1 -40.6 -9ZM-5.5 0 A5.5 5.5 0 1 1 5.5 0 A5.5 5.5 0 1 1 -5.5 0Z";
+/// A six-pointed crystal snowflake.
+pub(super) const SNOWFLAKE: &str = "M-5 -60 L5 -60 L5 -36 L20 -50 L27 -43 L5 -22 L5 -9 L16 -15 L37 -27 L42 -51 L52 -49 L47 -29 L62 -20 L57 -11 L42 -20 L23 -9 L11 -3 L11 3 L23 9 L42 20 L57 11 L62 20 L47 29 L52 49 L42 51 L37 27 L16 15 L5 9 L5 22 L27 43 L20 50 L5 36 L5 60 L-5 60 L-5 36 L-20 50 L-27 43 L-5 22 L-5 9 L-16 15 L-37 27 L-42 51 L-52 49 L-47 29 L-62 20 L-57 11 L-42 20 L-23 9 L-11 3 L-11 -3 L-23 -9 L-42 -20 L-57 -11 L-62 -20 L-47 -29 L-52 -49 L-42 -51 L-37 -27 L-16 -15 L-5 -9 L-5 -22 L-27 -43 L-20 -50 L-5 -36Z";
 /// The star's middle.
 const GLYPH_AT: (f32, f32) = (206., 117.);
 
@@ -115,6 +118,7 @@ pub fn svg(c: &Colors, tile: bool) -> String {
                 Glyph::Chip => CHIP,
                 Glyph::Maple => MAPLE,
                 Glyph::Blossom => BLOSSOM,
+                Glyph::Snowflake => SNOWFLAKE,
                 _ => REEL,
             };
             // The outline under the fill, so overlapping parts (petals, the
@@ -225,7 +229,7 @@ mod tests {
     #[test]
     fn glyphs_draw() {
         let star = rgba(64, &Colors::new(theme::BG, theme::ACCENT), false).unwrap();
-        for glyph in [Glyph::Chip, Glyph::Maple, Glyph::Blossom, Glyph::Reel] {
+        for glyph in [Glyph::Chip, Glyph::Maple, Glyph::Blossom, Glyph::Reel, Glyph::Snowflake] {
             let c = Colors { glyph, ..Colors::new(theme::BG, theme::ACCENT) };
             let img = rgba(64, &c, false).unwrap();
             assert!(img.get_pixel(26, 15)[3] > 0, "{glyph:?} isn't drawn");

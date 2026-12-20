@@ -78,6 +78,8 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
         .child(games)
         .child(view_dropdown(this, viewport_h, cx));
     let quiet = |id: &'static str, ic: &'static str, label: &'static str| {
+        let scenic = has_scenic_bg();
+        let fg = if scenic { SOFT } else { MUTED };
         crate::ui::settings_page::press(div()
             .id(id)
             .flex()
@@ -86,12 +88,13 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
             .h(px(32.))
             .px(px(10.))
             .rounded(px(8.))
+            .when(scenic, |d| d.bg(rgba((PANEL << 8) | 0xb8)).border_1().border_color(rgba((BORDER << 8) | 0xc8)))
             .text_size(px(13.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(fg))
             .cursor_pointer()
-            .hover(|s| s.text_color(rgb(TEXT)).bg(rgb(SURFACE)))
-            .child(icon(ic, 15., rgb(MUTED)))
+            .hover(move |s| s.text_color(rgb(TEXT)).bg(rgb(if scenic { PANEL_2 } else { SURFACE })))
+            .child(icon(ic, 15., rgb(fg)))
             .child(label), id, 8.)
     };
     div()
@@ -125,8 +128,9 @@ fn storage_bar(this: &AppView) -> Option<AnyElement> {
             .items_center()
             .gap(px(8.))
             .px(px(10.))
+            .when(has_scenic_bg(), |d| d.h(px(32.)).rounded(px(8.)).bg(rgba((PANEL << 8) | 0xb8)).border_1().border_color(rgba((BORDER << 8) | 0xc8)))
             .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(if has_scenic_bg() { SOFT } else { MUTED }))
             .child(format!("{} of {} GB", crate::library::human_size(used), st.limit_gb))
             .child(div().w(px(W)).h(px(4.)).rounded(px(2.)).bg(rgb(SURFACE)).child(div().h_full().w(px(W * full)).rounded(px(2.)).bg(rgb(if full >= 0.9 { RED } else { ACCENT }))))
             .tooltip(|_, cx| cx.new(|_| Tip("Past this, the oldest clips go to the Recycle Bin (never favourites)".into())).into())
@@ -196,7 +200,7 @@ fn menu_drop(panel: Stateful<Div>, shown: f32) -> Stateful<Div> {
 }
 
 /// The "Recent" list's width.
-pub(super) const RECENT_W: f32 = 300.;
+pub(super) const RECENT_W: f32 = 388.;
 /// How long "Recent" takes to slide out or in.
 pub(super) const RECENT_SLIDE_TIME: std::time::Duration = std::time::Duration::from_millis(320);
 

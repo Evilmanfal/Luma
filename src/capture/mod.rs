@@ -690,9 +690,14 @@ impl Recorder {
             return;
         }
         let me = self.clone();
-        self.video.want_screenshot.store(true, Ordering::Relaxed);
+        // Drop any late frame left over from an earlier screenshot that timed out.
+        *self.video.screenshot.lock() = None;
+        self.video.want_screenshot.store(true, Ordering::Release);
         std::thread::spawn(move || {
             for _ in 0..100 {
+                if !me.running.load(Ordering::Relaxed) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 if let Some((w, h, mut bgra)) = me.video.screenshot.lock().take() {
                     for px in bgra.chunks_exact_mut(4) {
@@ -714,6 +719,10 @@ impl Recorder {
                     return;
                 }
             }
+            me.video.want_screenshot.store(false, Ordering::Relaxed);
+            *me.video.screenshot.lock() = None;
+            crate::paths::log("screenshot failed: no new frame arrived");
+            let _ = me.events.try_send(RecorderEvent::Error("Screenshot failed: no new frame".into()));
         });
     }
 }

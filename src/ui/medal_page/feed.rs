@@ -38,8 +38,8 @@ pub(super) fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut 
     let video_h = w * 9. / 16.;
     // The post most on screen plays by itself (muted); the one before stops.
     let in_view = post_in_view(this, &posts, window);
-    // Performance mode: nothing plays by itself.
-    let at = in_view.filter(|_| !crate::ui::perf_mode()).and_then(|id| posts.iter().position(|(c, _)| c.id == id));
+    // Performance mode or unfocused window: nothing plays by itself.
+    let at = in_view.filter(|_| !crate::ui::perf_mode() && window.is_window_active()).and_then(|id| posts.iter().position(|(c, _)| c.id == id));
     let next = at.and_then(|i| posts.iter().skip(i + 1).find(|(c, _)| !c.video_url.is_empty()).map(|(c, _)| c.clone()));
     let prev = at.and_then(|i| posts[..i].iter().rev().find(|(c, _)| !c.video_url.is_empty()).map(|(c, _)| c.clone()));
     autoplay_to(this, at.map(|i| posts[i].0.clone()), prev, next, window, cx);

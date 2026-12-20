@@ -4,6 +4,7 @@ target/
 *.key
 *.sig
 /dist/
+/symbols/
 /scratch/
 *.part.mp4
 *.passphrase

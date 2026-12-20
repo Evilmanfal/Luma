@@ -17,7 +17,11 @@ mod medal_page;
 mod report_page;
 mod scroller;
 mod settings_page;
+mod sakura;
 mod shortcuts;
+mod snow;
+mod tokyo_bg;
+mod winter_bg;
 mod whats_new;
 pub mod theme;
 mod tray_menu;
@@ -96,6 +100,11 @@ pub struct AppView {
     game_clips: u32,
     /// Recording turned on by hand (Manual mode or the toggle hotkey).
     manual: bool,
+    /// `manual` only for a full recording: once that ends, so does this, and
+    /// `paused` is put back to what's kept here.
+    for_session: Option<bool>,
+    /// `manual` with no game open: the desktop was asked for, until a game opens.
+    desktop_by_hand: bool,
     /// The user stopped recording; don't restart it until they turn it on again.
     paused: bool,
     toast: Option<(String, bool, Instant)>,
@@ -114,6 +123,14 @@ pub struct AppView {
     pub shortcuts: shortcuts::Sheet,
     /// The What's new sheet, shown once after an update.
     pub whats_new: whats_new::Sheet,
+    /// Isolated Winter Wonderland snow + interactive shovel overlay.
+    pub snow_view: Entity<snow::SnowView>,
+    /// Isolated Winter Wonderland background (Aurora Borealis + randomized village).
+    pub winter_bg: Entity<winter_bg::WinterBgView>,
+    /// Isolated Anime · Tokyo City falling sakura petals overlay.
+    pub sakura_view: Entity<sakura::SakuraView>,
+    /// Isolated Anime · Tokyo City background (twilight dusk + Tokyo skyline).
+    pub tokyo_bg: Entity<tokyo_bg::TokyoBgView>,
     /// The release open in Settings → App → What's new.
     pub whats_new_history: Option<&'static str>,
     /// The group the Clips page shows (None: every clip).
@@ -311,6 +328,33 @@ pub fn in_tray(cx: &gpui::App) -> bool {
     cx.try_global::<MainView>().map(|m| m.0.read(cx).in_tray).unwrap_or(false)
 }
 
+/// Thin window root that keeps `AppView` cached (`AnyView::cached`) while
+/// theme backgrounds (`WinterBgView`, `TokyoBgView`) and overlays (`SnowView`,
+/// `SakuraView`) animate as siblings, so animation ticks never re-render or
+/// re-layout `AppView`.
+struct RootView {
+    app: Entity<AppView>,
+    winter_bg: Entity<winter_bg::WinterBgView>,
+    tokyo_bg: Entity<tokyo_bg::TokyoBgView>,
+    snow_view: Entity<snow::SnowView>,
+    sakura_view: Entity<sakura::SakuraView>,
+}
+
+impl Render for RootView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let style = gpui::StyleRefinement::default().size_full();
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(BG))
+            .child(div().absolute().top_0().left_0().size_full().child(self.winter_bg.clone()))
+            .child(div().absolute().top_0().left_0().size_full().child(self.tokyo_bg.clone()))
+            .child(gpui::AnyView::from(self.app.clone()).cached(style))
+            .child(div().absolute().top_0().left_0().size_full().child(self.snow_view.clone()))
+            .child(div().absolute().top_0().left_0().size_full().child(self.sakura_view.clone()))
+    }
+}
+
 /// Opens Luma's window: the first time with a new view, after that (shown
 /// from the tray) with the view that kept running.
 pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
@@ -346,9 +390,12 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
             window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.on_close(window, cx)));
             // Keys work straight away (Space, Esc, a test build's Ctrl+R),
             // without clicking into the window first.
-            let focus = view.read(cx).focus.clone();
+            let (focus, winter_bg, tokyo_bg, snow_view, sakura_view) = {
+                let r = view.read(cx);
+                (r.focus.clone(), r.winter_bg.clone(), r.tokyo_bg.clone(), r.snow_view.clone(), r.sakura_view.clone())
+            };
             focus.focus(window);
-            view
+            cx.new(|_| RootView { app: view, winter_bg, tokyo_bg, snow_view, sakura_view })
         },
     );
     match r {
@@ -396,8 +443,15 @@ impl AppView {
         let welcome = (!settings.app.welcomed).then_some(0);
         // Not over Get started (a first start, or one left unfinished).
         let show_whats_new = welcome.is_none() && whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, !first);
+        let mut settings_dirty = false;
+        if show_whats_new && snow::apply_whats_new_override(&mut settings.app) {
+            settings_dirty = true;
+        }
         if first || settings.app.seen_version != whats_new::VERSION {
             settings.app.seen_version = whats_new::VERSION.to_string();
+            settings_dirty = true;
+        }
+        if settings_dirty {
             settings::save(&settings);
         }
         // The overlay can show before the window first draws (Luma starting in the tray).
@@ -469,6 +523,8 @@ impl AppView {
             game_since: 0,
             game_clips: 0,
             manual: false,
+            for_session: None,
+            desktop_by_hand: false,
             paused: false,
             toast: None,
             undo_toast: false,
@@ -481,6 +537,10 @@ impl AppView {
             filter_group: None,
             shortcuts: Default::default(),
             whats_new: Default::default(),
+            snow_view: cx.new(|_| snow::SnowView::new()),
+            winter_bg: cx.new(|_| winter_bg::WinterBgView::new()),
+            sakura_view: cx.new(|_| sakura::SakuraView::new()),
+            tokyo_bg: cx.new(|_| tokyo_bg::TokyoBgView::new()),
             whats_new_history: Some(whats_new::VERSION),
             groups_ui: Default::default(),
             group_name,
@@ -577,6 +637,9 @@ impl AppView {
         if show_whats_new {
             this.whats_new.set(true);
         }
+        // Re-render on focus loss/gain so animations, video previews, coin
+        // rendering and live sound meters pause immediately when clicking off.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         this.setup_tray(cx);
         // Sleep and shutdown: stop recording first. A full-length recording is
         // saved, and the replay buffer doesn't carry the sleep into a clip.
@@ -1393,8 +1456,8 @@ impl AppView {
     /// The sound level meters (the status menu and the Audio settings) read the
     /// audio devices only while one of them is on screen, and redraw about 20
     /// times a second meanwhile. Everything stops once they're closed.
-    fn update_level_meters(&mut self, cx: &mut Context<Self>) {
-        let showing = !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
+    fn update_level_meters(&mut self, focused: bool, cx: &mut Context<Self>) {
+        let showing = focused && !perf_mode() && (self.rec_menu || (self.page == Page::Settings && self.settings_section == settings_page::Section::Audio));
         self.recorder.monitor_levels(showing && !self.in_tray, &self.settings.audio);
         if showing && !self.level_tick {
             self.level_tick = true;
@@ -1427,6 +1490,7 @@ impl AppView {
     /// Stops clipping (the replay buffer too) until resumed or a game opens.
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.paused = paused;
+        self.for_session = None;
         if paused {
             self.manual = false;
             self.recorder.stop();
@@ -1519,6 +1583,9 @@ impl AppView {
                 // A game opened: record it, like Medal, even if recording was
                 // paused earlier with the hotkey.
                 self.paused = false;
+                if let Some(was_paused) = self.for_session.as_mut() {
+                    *was_paused = false;
+                }
                 let stop = Arc::new(AtomicBool::new(false));
                 if self.settings.autoclip.screen_detection || g.events != games::EventSource::Screen {
                     crate::events::start_for(g, self.event_tx.clone(), stop.clone(), self.recorder.video.clone());
@@ -1557,7 +1624,17 @@ impl AppView {
         }
         let r = &self.settings.recording;
         let game_allowed = self.game.as_ref().map(|g| self.settings.game(&g.name).record).unwrap_or(false);
-        let want = !self.paused && (self.manual || (r.enabled && (game_allowed || r.record_desktop)) || self.recorder.session_running().is_some());
+        // The full recording that recording was turned on for is over.
+        if self.for_session.is_some() && self.recorder.session_running().is_none() && !self.recorder.session_starting() {
+            self.paused = self.for_session.take().unwrap_or(false);
+            self.manual = false;
+        }
+        if game_allowed || !self.manual {
+            self.desktop_by_hand = false;
+        }
+        let desktop = r.record_desktop || self.desktop_by_hand;
+        let by_hand = self.manual || self.recorder.session_running().is_some();
+        let want = !self.paused && wants_recording(r.enabled, by_hand, game_allowed, desktop);
         // What to record. With "Just the game" it's the game's own window and
         // nothing else: no fallback to the whole screen while its window
         // isn't up yet (Luma waits for it instead).
@@ -1591,6 +1668,7 @@ impl AppView {
                     _ => Some(Source::PrimaryMonitor),
                 }
             }
+            _ if !desktop => None,
             _ => Some(
                 crate::capture::d3d::monitors()
                     .into_iter()
@@ -1789,6 +1867,14 @@ impl AppView {
         self.inject_note = Some(format!("In-game overlay loaded into {}", g.exe));
     }
 
+    /// Recording, turned on with a hotkey: the game, or with none open the desktop.
+    fn turn_on_by_hand(&mut self, cx: &mut Context<Self>) {
+        self.manual = true;
+        self.paused = false;
+        self.desktop_by_hand = !self.game.as_ref().is_some_and(|g| self.settings.game(&g.name).record);
+        self.tick(cx);
+    }
+
     fn on_action(&mut self, a: Action, cx: &mut Context<Self>) {
         match a {
             Action::SaveClip => self.save_clip("hotkey", self.clip_len(), cx),
@@ -1811,9 +1897,10 @@ impl AppView {
             }
             Action::ToggleSession => {
                 if !self.recorder.is_recording() {
-                    self.manual = true;
-                    self.paused = false;
-                    self.tick(cx);
+                    // Already on by hand, it stays on after.
+                    let was_paused = (!self.manual).then_some(self.paused);
+                    self.turn_on_by_hand(cx);
+                    self.for_session = was_paused;
                 }
                 let req = self.request("session", 0, 0);
                 let was_starting = self.recorder.session_starting();
@@ -1830,15 +1917,14 @@ impl AppView {
                 cx.notify();
             }
             Action::ToggleRecording => {
+                self.for_session = None;
                 if self.recorder.is_recording() {
                     self.paused = true;
                     self.manual = false;
                     self.recorder.stop();
                     self.overlay.toast("Recording paused", "Press the hotkey again to resume");
                 } else {
-                    self.paused = false;
-                    self.manual = true;
-                    self.tick(cx);
+                    self.turn_on_by_hand(cx);
                     self.overlay.toast("Recording", "Replay buffer is running");
                 }
                 cx.notify();
@@ -1975,10 +2061,14 @@ impl AppView {
                 }
                 // Capturing the game's window didn't work (some exclusive-full-screen
                 // games): if it fills its screen, record that screen instead (next tick).
-                if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
-                    if self.window_capture_failed != Some(g.pid) {
-                        crate::paths::log(format!("{}: window capture failed ({e}); using its screen if it's full screen", g.name));
-                        self.window_capture_failed = Some(g.pid);
+                // Only actual capture failures count — a failed screenshot, clip save,
+                // or full recording must not disable recording for a windowed game.
+                if e.starts_with("Recording stopped:") {
+                    if let (Some(Source::Window(_)), Some(g)) = (self.recorder.state().source, self.game.as_ref()) {
+                        if self.window_capture_failed != Some(g.pid) {
+                            crate::paths::log(format!("{}: window capture failed ({e}); using its screen if it's full screen", g.name));
+                            self.window_capture_failed = Some(g.pid);
+                        }
                     }
                 }
                 self.overlay.toast("Luma", e.clone());
@@ -2610,8 +2700,8 @@ impl AppView {
             .relative()
             .gap(px(20.))
             .pl(px(28.))
-            // Room for the window buttons.
-            .pr(px(3. * WINDOW_BUTTON_W + 12.))
+            // Room for the compact window buttons.
+            .pr(px(3. * WINDOW_BUTTON_W + 20.))
             .border_b_1()
             .border_color(rgb(LINE))
             // Empty parts of the bar drag the window (and double-click maximizes).
@@ -2842,11 +2932,12 @@ impl Render for AppView {
             })
             .detach();
         }
-        if theme::begin_frame() {
+        let focused = window.is_window_active();
+        if theme::begin_frame() && focused {
             window.request_animation_frame();
         }
         clips::release_popout_player(self, window);
-        self.update_level_meters(cx);
+        self.update_level_meters(focused, cx);
         // Left the editor (another tab, a link to the Medal page...): stop the
         // clip, unless it's playing in the Clips page's popout.
         let in_popout = self.page == Page::Clips && self.popout.is_some() && self.editor.as_ref().map(|e| Some(&e.clip.path) == self.popout.as_ref()).unwrap_or(false);
@@ -2958,12 +3049,23 @@ impl Render for AppView {
                     )
                 })
         });
+        let header_visible = !(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false));
+        let winter_active = theme::is_winter();
+        self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, self.settings.app.winter_village, window, cx));
+        let snow_active = winter_active && self.settings.app.winter_snow && self.settings.app.animate();
+        let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none();
+        self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, header_visible, cx));
+        let anime_active = theme::is_anime();
+        self.tokyo_bg.update(cx, |bg, cx| bg.sync(anime_active, self.settings.app.animate(), focused, header_visible, self.settings.app.anime_skyline, window, cx));
+        let sakura_active = anime_active && self.settings.app.anime_sakura && self.settings.app.animate();
+        let fan_allowed = sakura_active && !self.whats_new.is_open() && self.welcome.is_none();
+        self.sakura_view.update(cx, |sv, cx| sv.sync(sakura_active, focused, fan_allowed, header_visible, cx));
+        let winter_promo = snow::promo_popup(self, window, cx);
         div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(FONT)
             .track_focus(&self.focus)
@@ -2995,6 +3097,16 @@ impl Render for AppView {
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                 let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
+                // Pixelated snow shovel: Esc throws it back into the bottom snowbank.
+                if e.keystroke.key == "escape" && this.snow_view.read(cx).is_shovel_held() {
+                    this.snow_view.update(cx, |sv, cx| sv.throw_back(cx));
+                    return;
+                }
+                // Sakura folding fan: Esc tosses it gently back into the bottom petal rim.
+                if e.keystroke.key == "escape" && this.sakura_view.read(cx).is_fan_held() {
+                    this.sakura_view.update(cx, |sv, cx| sv.put_back(cx));
+                    return;
+                }
                 // What's new: Esc closes it, and other keys wait.
                 if this.whats_new.is_open() {
                     if e.keystroke.key == "escape" {
@@ -3014,6 +3126,13 @@ impl Render for AppView {
                     this.shortcuts.set(true);
                     cx.notify();
                     return;
+                }
+                // Left / Right arrows cycle featured themes when the v1.1 override popup is open.
+                if !typing_now && !m.control && !m.alt && !m.shift && snow::is_promo_open(this) {
+                    if matches!(e.keystroke.key.as_str(), "left" | "right") {
+                        snow::cycle_promo_theme(this, cx);
+                        return;
+                    }
                 }
                 // Alt+Left / Alt+Right: back and forward on the Medal page.
                 if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
@@ -3130,7 +3249,7 @@ impl Render for AppView {
                 }
             }))
             .children(decor_layer(window, self.hwnd))
-            .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(self.header(window, cx)))
+            .when(header_visible, |d| d.child(self.header(window, cx)))
             .child(page_body)
             .when(self.page == Page::Clips, |d| d.children(clips::floating_select(self, window, cx)))
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
@@ -3140,13 +3259,14 @@ impl Render for AppView {
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))
+            .children(winter_promo)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }
 }
 
-/// A window button's width; they are as tall as the top bar.
-const WINDOW_BUTTON_W: f32 = 56.;
+/// Compact window control button width.
+const WINDOW_BUTTON_W: f32 = 32.;
 
 /// Minimize, maximize / restore and close, in the window's top right corner.
 /// Windows itself acts on the clicks (so Snap layouts work on maximize), and
@@ -3156,22 +3276,25 @@ fn window_buttons(window: &Window) -> gpui::Div {
         div()
             .id(id)
             .w(px(WINDOW_BUTTON_W))
-            // The bar, less its bottom line.
-            .h(px(HEADER_H - 1.))
+            .h(px(28.))
+            .rounded(px(7.))
             .flex()
             .items_center()
             .justify_center()
             .occlude()
             .window_control_area(area)
             .hover(move |s| s.bg(rgb(hover)))
-            .child(icons::icon(glyph, 16., rgb(TEXT)))
+            .child(icons::icon(glyph, 14., rgb(TEXT)))
     };
     let max = if window.is_maximized() { "window-restore" } else { "window-max" };
     div()
         .absolute()
         .top_0()
-        .right_0()
+        .right(px(10.))
+        .h(px(HEADER_H - 1.))
         .flex()
+        .items_center()
+        .gap(px(1.))
         .child(button("window-min", "window-min", WindowControlArea::Min, PANEL_2))
         .child(button("window-max", max, WindowControlArea::Max, PANEL_2))
         .child(button("window-close", "window-close", WindowControlArea::Close, 0xc42b1c))
@@ -3415,3 +3538,23 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
+/// Whether to record: by itself (`auto`) or asked for (`by_hand`), and only a
+/// game, or the desktop if that may be recorded.
+fn wants_recording(auto: bool, by_hand: bool, game: bool, desktop: bool) -> bool {
+    (auto || by_hand) && (game || desktop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_recording;
+
+    #[test]
+    fn desktop_only_if_allowed() {
+        for (auto, by_hand) in [(true, false), (false, true), (true, true)] {
+            assert!(wants_recording(auto, by_hand, true, false));
+            assert!(wants_recording(auto, by_hand, false, true));
+            assert!(!wants_recording(auto, by_hand, false, false));
+        }
+        assert!(!wants_recording(false, false, true, true));
+    }
+}

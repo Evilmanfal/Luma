@@ -118,6 +118,11 @@ pub(super) fn hover_stop(this: &mut AppView, window: &mut Window) {
 /// Turns the preview's newest decoded frame into the picture on screen, and
 /// keeps the page redrawing with the monitor while the preview plays.
 pub(super) fn show_preview_frame(this: &mut AppView, window: &mut Window) {
+    if !window.is_window_active() {
+        hover_stop(this, window);
+        hero_stop(this, window);
+        return;
+    }
     if let Some(h) = this.hover_preview.as_mut() {
         advance_preview(h, window);
     }

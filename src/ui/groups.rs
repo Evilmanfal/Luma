@@ -479,6 +479,8 @@ fn chip(this: &mut AppView, g: Option<&Group>, name: String, n: usize, color: u3
 
 /// "New group": opens the name box in its place.
 fn new_chip(first: bool, over: bool, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let scenic = has_scenic_bg();
+    let fg = if over { TEXT } else if scenic { SOFT } else { MUTED };
     div()
         .relative()
         .id("grp-new")
@@ -488,15 +490,16 @@ fn new_chip(first: bool, over: bool, cx: &mut Context<AppView>) -> Stateful<Div>
         .h(px(CHIP_H))
         .px(px(12.))
         .rounded(px(99.))
+        .when(scenic, |d| d.bg(rgba((PANEL << 8) | 0xb8)))
         .border_1()
         .border_dashed()
         .border_color(rgb(if over { ACCENT } else { BORDER_2 }))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(if over { TEXT } else { MUTED }))
+        .text_color(rgb(fg))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
-        .child(icon("plus", 14., rgb(if over { TEXT } else { MUTED })))
+        .child(icon("plus", 14., rgb(fg)))
         .child(if first { "New group" } else { "New" })
         .on_click(cx.listener(|this, _, window, cx| start_naming(this, None, Vec::new(), Place::Row, window, cx)))
 }

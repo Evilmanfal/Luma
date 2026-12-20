@@ -468,13 +468,18 @@ impl Element for Img {
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
+                    let clip_bounds = matches!(self.style.object_fit, ObjectFit::Cover).then_some(bounds);
+                    let visible_size = clip_bounds
+                        .map(|c| new_bounds.intersect(&c).size)
+                        .unwrap_or(new_bounds.size);
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(new_bounds.size);
+                        .clamp_radii_for_quad_size(visible_size);
                     window
-                        .paint_image(
+                        .paint_image_in_clip(
                             new_bounds,
+                            clip_bounds,
                             corner_radii,
                             data,
                             layout_state.frame_index,

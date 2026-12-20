@@ -9,6 +9,10 @@ fn stroke(body: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##)
 }
 
+fn thin_stroke(body: &str) -> String {
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##)
+}
+
 fn filled(body: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000">{body}</svg>"##)
 }
@@ -19,6 +23,9 @@ fn source(name: &str) -> Option<String> {
         "play" => filled(r#"<path d="M8 5v14l11-7z"/>"#),
         // Luma's four-point star.
         "sparkle" => filled(r#"<path d="M12 1.5C12.9 8.2 15.8 11.1 22.5 12 15.8 12.9 12.9 15.8 12 22.5 11.1 15.8 8.2 12.9 1.5 12 8.2 11.1 11.1 8.2 12 1.5z"/>"#),
+        // Theme star-override glyphs shared with mark.rs.
+        "snowflake" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::SNOWFLAKE),
+        "blossom" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::BLOSSOM),
         "pause" => filled(r#"<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>"#),
         "copy" => stroke(r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>"#),
         "upload" => stroke(r#"<path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/>"#),
@@ -73,10 +80,12 @@ fn source(name: &str) -> Option<String> {
         "check-circle" => stroke(r#"<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>"#),
         "sidebar" => stroke(r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#),
         "sort" => stroke(r#"<path d="M7 4v16m0 0-3-3m3 3 3-3M17 20V4m0 0-3 3m3-3 3 3"/>"#),
-        "window-min" => stroke(r#"<path d="M5 12h14"/>"#),
-        "window-max" => stroke(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
-        "window-restore" => stroke(r#"<rect x="5" y="8" width="11" height="11" rx="1"/><path d="M8 8V5h11v11h-3"/>"#),
-        "window-close" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
+        // Top-right window controls (crisp thin strokes so minimize, maximize,
+        // maximized restore, and close stay sharp at compact sizes).
+        "window-min" => thin_stroke(r#"<path d="M6 12h12"/>"#),
+        "window-max" => thin_stroke(r#"<rect x="5.5" y="5.5" width="13" height="13" rx="2"/>"#),
+        "window-restore" => thin_stroke(r#"<rect x="4.5" y="8.5" width="11" height="11" rx="1.8"/><path d="M8.5 8.5V6.3A1.8 1.8 0 0 1 10.3 4.5h7.4A1.8 1.8 0 0 1 19.5 6.3v7.4a1.8 1.8 0 0 1-1.8 1.8h-2.2"/>"#),
+        "window-close" => thin_stroke(r#"<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>"#),
         "user-plus" => stroke(r#"<circle cx="9" cy="8" r="4"/><path d="M2 20a7 7 0 0 1 14 0M19 8v6M16 11h6"/>"#),
         "x" => stroke(r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
         "plus" => stroke(r#"<path d="M12 5v14M5 12h14"/>"#),
