@@ -49,7 +49,10 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         // and for a video a play button that starts it here.
         None => {
             let pic = match &clip.thumb {
-                Some(t) => Some(t.clone()),
+                Some(t) => {
+                    images::touch(t, cx);
+                    Some(t.clone())
+                }
                 None => images::clip_hero(&clip.path, clip.screenshot, cx),
             };
             let pic = match pic {

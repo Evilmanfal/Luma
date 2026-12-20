@@ -120,6 +120,16 @@ fn error_of(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     anyhow!(msg)
 }
 
+fn gcs_http() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(None)
+            .build()
+            .expect("gcs http client")
+    })
+}
+
 impl Client {
     pub fn new() -> Client {
         let http = reqwest::blocking::Client::builder()
@@ -600,8 +610,15 @@ impl Client {
         if task_id.is_empty() {
             bail!("Medal gave no upload task");
         }
-        let gcs = reqwest::blocking::Client::builder().timeout(None).build()?;
-        let start = gcs.post(signed).header("content-length", "0").header("content-type", "video/mp4").header("x-goog-resumable", "start").send().context("couldn't start the upload")?;
+        let gcs = gcs_http();
+        let start = gcs
+            .post(signed)
+            .timeout(Duration::from_secs(30))
+            .header("content-length", "0")
+            .header("content-type", "video/mp4")
+            .header("x-goog-resumable", "start")
+            .send()
+            .context("couldn't start the upload")?;
         let session = start.headers().get("location").and_then(|v| v.to_str().ok()).map(String::from).ok_or_else(|| anyhow!("the upload didn't start ({})", start.status()))?;
         progress.store(50, Ordering::Relaxed);
         let file = std::fs::File::open(&u.path)?;
@@ -660,8 +677,9 @@ impl Client {
         let crc = base64_4(crc32c(&bytes).to_be_bytes());
         let res = self.post(&format!("uploads/contentThumbnail?contentId={id}"), json!({ "resumable": false, "contentLength": bytes.len(), "contentType": "image/jpeg", "crc32c": crc }))?;
         let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("no thumbnail upload address"))?;
-        let up = reqwest::blocking::Client::new()
+        let up = gcs_http()
             .put(signed)
+            .timeout(Duration::from_secs(60))
             .header("content-type", "image/jpeg")
             .header("content-length", bytes.len().to_string())
             .header("x-goog-hash", format!("crc32c={crc}"))

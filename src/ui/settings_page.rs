@@ -1560,10 +1560,10 @@ pub(super) fn pick_clips_dir(cx: &mut Context<AppView>) {
 }
 
 /// Settings → App → Look: your own picture for the icon in the top left.
-fn app_icon_row(window: &Window, cx: &mut Context<AppView>) -> Div {
+fn app_icon_row(window: &mut Window, cx: &mut Context<AppView>) -> Div {
     use super::app_icon;
     let hint = format!("Your own picture in the top left: a square PNG or JPG, at least {0}×{0} pixels (up to {1}×{1}) so it stays sharp", app_icon::MIN_SIDE, app_icon::MAX_SIDE);
-    let current = app_icon::picture((26. * window.scale_factor()).round() as u32);
+    let current = app_icon::picture(window, (26. * window.scale_factor()).round() as u32);
     let mut right = div().flex().items_center().gap(px(8.));
     if let Some(picture) = current.clone() {
         right = right.child(div().size(px(26.)).flex_none().child(gpui::img(picture).size_full()));
@@ -1970,7 +1970,7 @@ fn clips_page(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .into_any_element()
 }
 
-fn windows_settings(this: &mut AppView, window: &Window, cx: &mut Context<AppView>) -> AnyElement {
+fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     let a = this.settings.app.clone();
     let elevated = crate::system::is_elevated();
     page("")

@@ -65,8 +65,14 @@ pub struct Available {
     files: Vec<(String, String, String)>,
 }
 
-fn http(timeout: Option<Duration>) -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder().user_agent(concat!("Luma/", env!("CARGO_PKG_VERSION"), " (updater)")).timeout(timeout).build()?)
+fn http() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(concat!("Luma/", env!("CARGO_PKG_VERSION"), " (updater)"))
+            .build()
+            .expect("updater http client")
+    })
 }
 
 /// The newest release that's newer than this build, if any.
@@ -82,8 +88,9 @@ pub fn check() -> Result<Option<Available>> {
     if is_test_build() {
         return Ok(None);
     }
-    let v: Value = http(Some(Duration::from_secs(20)))?
+    let v: Value = http()
         .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))
+        .timeout(Duration::from_secs(20))
         .header("accept", "application/vnd.github+json")
         .send()
         .context("couldn't reach GitHub")?
@@ -122,11 +129,11 @@ pub fn download(av: &Available, progress: &AtomicU32) -> Result<PathBuf> {
     let dir = stage_dir(av.version);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    let client = http(Some(Duration::from_secs(900)))?;
+    let client = http();
     let n = av.files.len() as u32;
     for (i, (name, url, sig_url)) in av.files.iter().enumerate() {
-        let bytes = client.get(url).send()?.error_for_status()?.bytes()?.to_vec();
-        let sig = client.get(sig_url).send()?.error_for_status()?.bytes()?.to_vec();
+        let bytes = client.get(url).timeout(Duration::from_secs(900)).send()?.error_for_status()?.bytes()?.to_vec();
+        let sig = client.get(sig_url).timeout(Duration::from_secs(900)).send()?.error_for_status()?.bytes()?.to_vec();
         let who = verify(&bytes, &sig).with_context(|| format!("{name} isn't signed by Luma; not installing it"))?;
         crate::paths::log(format!("update: {name} signed by {who}"));
         std::fs::write(dir.join(name), &bytes)?;

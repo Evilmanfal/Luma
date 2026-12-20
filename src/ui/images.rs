@@ -68,11 +68,11 @@ fn request(key: String, cx: &mut App, make: impl FnOnce() -> Option<PathBuf> + S
 
 /// Marks a picture as drawn now, and lets go of the ones drawn longest ago
 /// once more than `KEEP_DECODED` are held.
-fn touch(path: &PathBuf, cx: &mut App) {
+pub fn touch(path: &Path, cx: &mut App) {
     let st = state(cx);
     st.clock += 1;
     let now = st.clock;
-    st.used.insert(path.clone(), now);
+    st.used.insert(path.to_path_buf(), now);
     if st.used.len() <= KEEP_DECODED + EVICT_BATCH {
         return;
     }
@@ -138,11 +138,26 @@ pub fn clip_hero(clip: &Path, screenshot: bool, cx: &mut App) -> Option<PathBuf>
     })
 }
 
-/// Forgets a clip's thumbnail (after an edit).
+/// Forgets a clip's thumbnail and hero image (after an edit) and frees their decoded textures.
 pub fn forget_thumb(clip: &Path, cx: &mut App) {
-    if let Some(Some(p)) = state(cx).files.remove(&format!("clip:{}", clip.display())) {
-        state(cx).used.remove(&p);
+    let mut drop = Vec::new();
+    let st = state(cx);
+    for key in [format!("clip:{}", clip.display()), format!("hero:{}", clip.display())] {
+        if let Some(Some(p)) = st.files.remove(&key) {
+            st.used.remove(&p);
+            drop.push(p);
+        }
     }
+    if drop.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for p in drop {
+            if !state(cx).used.contains_key(&p) {
+                gpui::ImageSource::from(p.as_path()).free(cx);
+            }
+        }
+    });
 }
 
 /// A remote image, cached on disk.

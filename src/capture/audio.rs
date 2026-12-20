@@ -444,18 +444,35 @@ impl DoubleCheck {
         let loud = power(chat);
         // (Quiet: says nothing either way.)
         if loud / Self::WINDOW as f64 > 0.01 * 0.01 {
-            let mut around = power(&self.main[..Self::WINDOW]);
-            let (mut best, mut at) = (0f64, 0);
-            for lag in 0..=2 * Self::REACH {
+            // Two-stage coarse-to-fine lag search (~4x fewer MACs than scanning all 2001 lags at full rate).
+            let main2: Vec<f32> = self.main.chunks_exact(2).map(|p| 0.5 * (p[0] + p[1])).collect();
+            let chat2: Vec<f32> = chat.chunks_exact(2).map(|p| 0.5 * (p[0] + p[1])).collect();
+            let win2 = chat2.len();
+            let loud2 = power(&chat2);
+            let mut around2 = power(&main2[..win2]);
+            let (mut coarse_best, mut coarse_at) = (0f64, 0usize);
+            for lag2 in 0..=Self::REACH {
+                let m = &main2[lag2..lag2 + win2];
+                let both = m.iter().zip(&chat2).map(|(a, b)| a * b).sum::<f32>() as f64;
+                let alike = both / (around2 * loud2).sqrt().max(1e-9);
+                if alike > coarse_best {
+                    (coarse_best, coarse_at) = (alike, lag2);
+                }
+                if lag2 < Self::REACH {
+                    let (out, into) = (main2[lag2] as f64, main2[lag2 + win2] as f64);
+                    around2 = (around2 + into * into - out * out).max(0.0);
+                }
+            }
+            let lo = (coarse_at * 2).saturating_sub(4);
+            let hi = (coarse_at * 2 + 4).min(2 * Self::REACH);
+            let (mut best, mut at) = (0f64, 0usize);
+            for lag in lo..=hi {
                 let main = &self.main[lag..lag + Self::WINDOW];
+                let around = power(main);
                 let both = main.iter().zip(chat).map(|(a, b)| a * b).sum::<f32>() as f64;
                 let alike = both / (around * loud).sqrt().max(1e-9);
                 if alike > best {
                     (best, at) = (alike, lag);
-                }
-                if lag < 2 * Self::REACH {
-                    let (out, into) = (self.main[lag] as f64, self.main[lag + Self::WINDOW] as f64);
-                    around = (around + into * into - out * out).max(0.0);
                 }
             }
             if best > 0.35 && (self.hits == 0 || at.abs_diff(self.lag) <= 2) {
@@ -826,6 +843,7 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
         let mut lost = device.is_none();
         let mut checked = Instant::now();
         let mut double = DoubleCheck::default();
+        let mut chat_buf: Vec<[f32; 2]> = Vec::new();
         let mut was_held = false;
 
         while running.load(Ordering::Relaxed) {
@@ -953,17 +971,25 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                 }
             }
             if let Some(chat) = cfg.chat.as_ref().filter(|c| !c.doubled.load(Ordering::Relaxed)) {
-                let mut q = chat.sound.lock();
-                for s in at48.iter_mut() {
-                    let Some(v) = q.pop_front() else { break };
+                chat_buf.clear();
+                {
+                    let mut q = chat.sound.lock();
+                    let n = at48.len().min(q.len());
+                    chat_buf.extend(q.drain(..n));
+                }
+                let mut doubled = false;
+                for (s, v) in at48.iter_mut().zip(chat_buf.iter().copied()) {
                     if double.add(*s, v) {
-                        crate::paths::log("the recorded output has the voice chat too: not adding it twice");
-                        chat.doubled.store(true, Ordering::Relaxed);
-                        q.clear();
+                        doubled = true;
                         break;
                     }
                     s[0] += v[0];
                     s[1] += v[1];
+                }
+                if doubled {
+                    crate::paths::log("the recorded output has the voice chat too: not adding it twice");
+                    chat.doubled.store(true, Ordering::Relaxed);
+                    chat.sound.lock().clear();
                 }
             }
             if let Some(d) = denoise.as_mut() {

@@ -356,7 +356,10 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
 
     // A sharp large picture (Medal's own for Medal clips); the small one shows until it's ready.
     let hero_pic = match &c.thumb {
-        Some(t) => Some(t.clone()),
+        Some(t) => {
+            images::touch(t, cx);
+            Some(t.clone())
+        }
         None => images::clip_hero(&c.path, c.screenshot, cx),
     };
     let hero = match hero_pic {
@@ -1350,7 +1353,7 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
                                 return;
                             }
                             if *hovered && video && this.settings.clips.autoplay_hover && !super::perf_mode() {
-                                hover_start(this, path.clone(), cx);
+                                hover_start(this, path.clone(), window, cx);
                             } else if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
                                 hover_stop(this, window);
                                 cx.notify();

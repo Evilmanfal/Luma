@@ -67,15 +67,26 @@ pub fn clear() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+type DrawnIcon = (u32, u32, Option<Arc<gpui::RenderImage>>);
+static DRAWN: Mutex<Option<DrawnIcon>> = Mutex::new(None);
+
+/// Releases the cached custom app icon texture.
+pub fn release(window: &mut gpui::Window) {
+    let old = DRAWN.lock().ok().and_then(|mut d| d.take()).and_then(|(_, _, img)| img);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
+}
+
 /// The icon picture, `px` pixels square, if one was chosen.
-pub fn picture(px: u32) -> Option<Arc<gpui::RenderImage>> {
-    type Kept = (u32, u32, Option<Arc<gpui::RenderImage>>);
-    static DRAWN: Mutex<Option<Kept>> = Mutex::new(None);
+pub fn picture(window: &mut gpui::Window, px: u32) -> Option<Arc<gpui::RenderImage>> {
     let generation = GENERATION.load(Ordering::Relaxed);
-    let mut drawn = DRAWN.lock().ok()?;
-    if let Some((size, g, picture)) = drawn.as_ref() {
-        if *size == px && *g == generation {
-            return picture.clone();
+    {
+        let drawn = DRAWN.lock().ok()?;
+        if let Some((size, g, picture)) = drawn.as_ref() {
+            if *size == px && *g == generation {
+                return picture.clone();
+            }
         }
     }
     let picture = image::open(kept_path()).ok().map(|img| {
@@ -87,7 +98,10 @@ pub fn picture(px: u32) -> Option<Arc<gpui::RenderImage>> {
         }
         Arc::new(gpui::RenderImage::new([image::Frame::new(small)]))
     });
-    *drawn = Some((px, generation, picture.clone()));
+    let old = DRAWN.lock().ok()?.replace((px, generation, picture.clone())).and_then(|(_, _, img)| img);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
     picture
 }
 

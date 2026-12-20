@@ -927,11 +927,14 @@ impl AppView {
                 self.page = Page::Medal;
             }
         }
-        self.hover_preview = None;
-        self.hero_preview = None;
+        clips::hover_stop(self, window);
+        clips::hero_stop(self, window);
         medal_page::free_players(self);
         medal_page::leave(self, window);
         coin_gpu::release();
+        icons::release_decor(window);
+        app_icon::release(window);
+        release_kit_badge(window);
         self.winter_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
         self.snow_view.update(cx, |sv, cx| sv.sync(false, false, false, false, cx));
         self.tokyo_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
@@ -2829,10 +2832,10 @@ impl AppView {
                     .text_size(px(19.))
                     .whitespace_nowrap()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .child(match (app_icon::picture((26. * window.scale_factor()).round() as u32), theme::decor()) {
+                    .child(match (app_icon::picture(window, (26. * window.scale_factor()).round() as u32), theme::decor()) {
                         // Your own icon (Settings → App → Look) comes first.
                         (Some(picture), _) => div().size(px(26.)).flex_none().mr(px(8.)).child(gpui::img(picture).size_full()),
-                        (None, theme::Decor::Dragons) => kit_badge(window.scale_factor()).mr(px(8.)),
+                        (None, theme::Decor::Dragons) => kit_badge(window).mr(px(8.)),
                         // The ring has room around it in its box: less gap.
                         (None, theme::Decor::None) => logo_mark(window).mr(px(5.)),
                     })
@@ -3528,8 +3531,8 @@ fn logo_mark(window: &mut Window) -> gpui::Div {
     }
 }
 
-fn kit_badge(scale: f32) -> gpui::Div {
-    if let Some(picture) = local_kit_badge((26. * scale).round() as u32) {
+fn kit_badge(window: &mut Window) -> gpui::Div {
+    if let Some(picture) = local_kit_badge(window, (26. * window.scale_factor()).round() as u32) {
         return div().size(px(26.)).flex_none().child(gpui::img(picture).size_full());
     }
     let layer = |name: &'static str, c| icons::icon(name, 26., c).absolute().top_0().left_0();
@@ -3545,18 +3548,28 @@ fn kit_badge(scale: f32) -> gpui::Div {
         .child(div().relative().text_size(px(8.5)).font_weight(gpui::FontWeight::EXTRA_BOLD).italic().text_color(gpui::rgb(0xffffff)).child("PRX"))
 }
 
+type KitBadgeCache = (u32, Option<Arc<gpui::RenderImage>>);
+static KIT_BADGE: std::sync::Mutex<Option<KitBadgeCache>> = std::sync::Mutex::new(None);
+
+fn release_kit_badge(window: &mut Window) {
+    let old = KIT_BADGE.lock().ok().and_then(|mut k| k.take()).and_then(|(_, img)| img);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
+}
+
 /// A badge picture of your own for the Dragon Kit: `kit-badge.png` in Luma's
 /// data folder, shown instead of the six-sided badge when it's there. It's
 /// never part of Luma itself. Shrunk once to exactly `px` pixels with a
 /// high-quality filter (shrinking a big picture on the fly looks blocky), and
 /// cut to a circle with a smooth edge.
-fn local_kit_badge(px: u32) -> Option<Arc<gpui::RenderImage>> {
-    use std::sync::Mutex;
-    static BADGE: Mutex<Option<(u32, Option<Arc<gpui::RenderImage>>)>> = Mutex::new(None);
-    let mut kept = BADGE.lock().ok()?;
-    if let Some((size, picture)) = kept.as_ref() {
-        if *size == px {
-            return picture.clone();
+fn local_kit_badge(window: &mut Window, px: u32) -> Option<Arc<gpui::RenderImage>> {
+    {
+        let kept = KIT_BADGE.lock().ok()?;
+        if let Some((size, picture)) = kept.as_ref() {
+            if *size == px {
+                return picture.clone();
+            }
         }
     }
     let picture = (|| {
@@ -3574,7 +3587,10 @@ fn local_kit_badge(px: u32) -> Option<Arc<gpui::RenderImage>> {
         }
         Some(Arc::new(gpui::RenderImage::new([image::Frame::new(small)])))
     })();
-    *kept = Some((px, picture.clone()));
+    let old = KIT_BADGE.lock().ok()?.replace((px, picture.clone())).and_then(|(_, img)| img);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
     picture
 }
 
@@ -3604,8 +3620,10 @@ fn is_test_build() -> bool {
 
 /// The picked theme's decoration, behind everything: for the Dragon Kit,
 /// faint dragons wound across the page and thin cracks through them.
-fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
+fn decor_layer(window: &mut Window, hwnd: Option<isize>) -> Option<gpui::Div> {
     if theme::decor() != theme::Decor::Dragons {
+        icons::release_decor(window);
+        release_kit_badge(window);
         return None;
     }
     // One picture of the whole page, drawn once at about the monitor's size
@@ -3629,7 +3647,7 @@ fn decor_layer(window: &Window, hwnd: Option<isize>) -> Option<gpui::Div> {
         ("deco-dragons", kit.blue << 8 | 0x1c),
         ("deco-dragon-lights", 0xffffff2a),
     ];
-    let picture = icons::decor_image(w as u32, (w / 1.6) as u32, &layers)?;
+    let picture = icons::decor_image(window, w as u32, (w / 1.6) as u32, &layers)?;
     Some(div().absolute().top_0().left_0().size_full().overflow_hidden().child(gpui::img(picture).size_full().object_fit(gpui::ObjectFit::Cover)))
 }
 
