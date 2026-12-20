@@ -195,7 +195,6 @@ pub struct Ask<'a> {
 
 /// The words in a clip.
 pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<Part>> {
-    let (lang, gently) = (ask.lang, ask.gently);
     let names = crate::media::audio_track_names(ask.clip);
     let mut audio = crate::media::read_audio(ask.clip)?;
     let mut sound: Vec<(usize, Vec<f32>)> = Vec::new();
@@ -212,18 +211,39 @@ pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<
     if sound.is_empty() {
         bail!("there's no sound in it");
     }
+    // The graphics card is ten times as fast, and leaves the processor to a
+    // running game. Whatever goes wrong there, the processor can do it.
+    let begun = std::time::Instant::now();
+    match run(ask, &sound, true, progress, cancel) {
+        Err(e) if !cancel.load(Ordering::Relaxed) => {
+            crate::paths::log(format!("captions: not on the graphics card ({e:#}), using the processor"));
+            progress.store(0, Ordering::Relaxed);
+            run(ask, &sound, false, progress, cancel)
+        }
+        Err(e) => Err(e),
+        Ok(parts) => {
+            crate::paths::log(format!("captions: heard on the graphics card in {:.1} s", begun.elapsed().as_secs_f32()));
+            Ok(parts)
+        }
+    }
+}
+
+/// Has the helper listen, on the graphics card or on the processor.
+fn run(ask: &Ask, sound: &[(usize, Vec<f32>)], gpu: bool, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<Part>> {
+    let (lang, gently) = (ask.lang, ask.gently);
     const BELOW_NORMAL: u32 = 0x4000;
     const IDLE: u32 = 0x40;
     const NO_WINDOW: u32 = 0x0800_0000;
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let threads = if gently { 2 } else { (cores / 2).clamp(2, 6) };
+    let threads = if gently || gpu { 2 } else { (cores / 2).clamp(2, 6) };
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--hear")
         .arg(model_path())
         .arg(lang)
         .arg(threads.to_string())
         .arg(hint(ask.game, lang))
-        .creation_flags(NO_WINDOW | if gently { IDLE } else { BELOW_NORMAL })
+        .arg(if gpu { "gpu" } else { "cpu" })
+        .creation_flags(NO_WINDOW | if gently && !gpu { IDLE } else { BELOW_NORMAL })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -234,7 +254,7 @@ pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<
     // It reads everything before it starts. `input` stays open after that:
     // the helper ends by itself when it closes (Luma went away).
     let sent = (|| -> std::io::Result<()> {
-        for (k, s) in &sound {
+        for (k, s) in sound {
             input.write_all(&(*k as u32).to_le_bytes())?;
             input.write_all(&(s.len() as u32).to_le_bytes())?;
             let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -243,7 +263,6 @@ pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<
         input.write_all(&u32::MAX.to_le_bytes())?;
         input.flush()
     })();
-    drop(sound);
     let child = parking_lot::Mutex::new(child);
     let over = AtomicBool::new(false);
     let mut parts = Vec::new();
@@ -281,7 +300,7 @@ pub fn hear(ask: &Ask, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Vec<
     end.map(|_| parts)
 }
 
-/// The helper's side (`luma --hear <model> <language> <threads> <hint>`).
+/// The helper's side (`luma --hear <model> <language> <threads> <hint> <gpu|cpu>`).
 pub fn helper(args: &[String]) {
     let say = |s: &Said| {
         let mut o = std::io::stdout().lock();
@@ -298,7 +317,11 @@ pub fn helper(args: &[String]) {
 }
 
 fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
-    let [model, lang, threads, hint] = args else { bail!("usage: --hear <model> <language> <threads> <hint>") };
+    let [model, lang, threads, hint, on] = args else { bail!("usage: --hear <model> <language> <threads> <hint> <gpu|cpu>") };
+    let gpu = on == "gpu";
+    if gpu {
+        after_games();
+    }
     let mut input = std::io::stdin().lock();
     let mut tracks: Vec<(usize, Vec<f32>)> = Vec::new();
     let mut number = [0u8; 4];
@@ -320,7 +343,7 @@ fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
     });
     let mut m = {
         let bytes = std::fs::read(model).context("the speech model is missing")?;
-        whisper::Model::open(&bytes).context("the speech model can't run on this PC")?
+        whisper::Model::open(&bytes, gpu).context(if gpu { "there's none it can use" } else { "the speech model can't run on this PC" })?
     };
     let todo: Vec<Vec<(usize, usize, f64)>> = tracks.iter().map(|(_, s)| voices(s)).collect();
     let total: usize = todo.iter().flatten().map(|(a, b, _)| b - a).sum::<usize>().max(1);
@@ -335,7 +358,12 @@ fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
     let mut done = 0;
     for ((track, s), stretches) in tracks.iter().zip(todo) {
         for pack in packs(&stretches) {
-            let Some((heard, _)) = listen(&mut m, s, pack, &lang, threads, hint) else { continue };
+            let Some((heard, _)) = listen(&mut m, s, pack, &lang, threads, hint) else {
+                if gpu {
+                    bail!("it gave up");
+                }
+                continue;
+            };
             for ((a, b, voiced), words) in pack.iter().zip(heard) {
                 say(&Said::Part(Part { track: *track, voiced: *voiced, words }));
                 done += b - a;
@@ -344,6 +372,17 @@ fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lets games have the graphics card before this process.
+fn after_games() {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: isize, class: i32) -> i32;
+    }
+    const THIS_PROCESS: isize = -1;
+    const BELOW_NORMAL: i32 = 1;
+    let _ = unsafe { D3DKMTSetProcessSchedulingPriorityClass(THIS_PROCESS, BELOW_NORMAL) };
 }
 
 /// The silence put between two stretches, samples.

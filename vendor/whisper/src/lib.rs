@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 extern "C" {
-    fn lw_open(bytes: *const c_void, len: usize) -> *mut c_void;
+    fn lw_open(bytes: *const c_void, len: usize, gpu: c_int) -> *mut c_void;
     fn lw_close(ctx: *mut c_void);
     fn lw_run(ctx: *mut c_void, pcm: *const f32, n: c_int, lang: *const c_char, threads: c_int, window: c_int, most: c_int, prompt: *const c_char) -> c_int;
     fn lw_count(ctx: *mut c_void) -> c_int;
@@ -35,11 +35,12 @@ pub struct Model(*mut c_void);
 unsafe impl Send for Model {}
 
 impl Model {
-    pub fn open(bytes: &[u8]) -> Option<Model> {
+    /// `gpu`: on the graphics card; None if there's none it can use.
+    pub fn open(bytes: &[u8], gpu: bool) -> Option<Model> {
         if !supported() {
             return None;
         }
-        let ctx = unsafe { lw_open(bytes.as_ptr() as *const c_void, bytes.len()) };
+        let ctx = unsafe { lw_open(bytes.as_ptr() as *const c_void, bytes.len(), gpu as c_int) };
         (!ctx.is_null()).then_some(Model(ctx))
     }
 

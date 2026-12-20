@@ -164,6 +164,10 @@ struct ggml_backend_reg_entry {
     dl_handle_ptr handle;
 };
 
+// Luma: whether to look for a graphics card at all.
+extern "C" int luma_use_gpu;
+int luma_use_gpu = 0;
+
 struct ggml_backend_registry {
     std::vector<ggml_backend_reg_entry> backends;
     std::vector<ggml_backend_dev_t> devices;
@@ -179,7 +183,7 @@ struct ggml_backend_registry {
         register_backend(ggml_backend_sycl_reg());
 #endif
 #ifdef GGML_USE_VULKAN
-        register_backend(ggml_backend_vk_reg());
+        if (luma_use_gpu) register_backend(ggml_backend_vk_reg());
 #endif
 #ifdef GGML_USE_WEBGPU
         register_backend(ggml_backend_webgpu_reg());

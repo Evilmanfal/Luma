@@ -1,23 +1,34 @@
 // What Luma calls: a few plain functions, so whisper.cpp's own structs (which
 // change between versions) never cross into Rust.
 #include "whisper.h"
+#include "ggml-backend.h"
 
 extern "C" {
 
+// Whether ggml looks for a graphics card (ggml-backend-reg.cpp).
+extern int luma_use_gpu;
+
 static void quiet(enum ggml_log_level, const char *, void *) {}
 
-// The model, from its file's bytes. Null if it can't be used.
-void * lw_open(const void * bytes, size_t len) {
+// The model, from its file's bytes. `gpu`: on the graphics card, or not at
+// all. Null if it can't be used.
+void * lw_open(const void * bytes, size_t len, int gpu) {
     whisper_log_set(quiet, nullptr);
     whisper_context_params p = whisper_context_default_params();
-    p.use_gpu = false;
+    luma_use_gpu = gpu;
+    p.use_gpu = gpu != 0;
     // Word times read off the model's attention, for the "small" model. Much
     // closer than its own guesses. (Doesn't go with flash attention.)
     p.flash_attn = false;
     p.dtw_token_timestamps = true;
     p.dtw_aheads_preset = WHISPER_AHEADS_SMALL;
     p.dtw_mem_size = 1024 * 1024 * 256;
-    return whisper_init_from_buffer_with_params(const_cast<void *>(bytes), len, p);
+    try {
+        if (gpu && !ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) return nullptr;
+        return whisper_init_from_buffer_with_params(const_cast<void *>(bytes), len, p);
+    } catch (...) { // out of the card's memory, its driver gave up…
+        return nullptr;
+    }
 }
 
 void lw_close(void * ctx) { whisper_free((whisper_context *) ctx); }
@@ -42,7 +53,11 @@ int lw_run(void * ctx, const float * pcm, int n, const char * lang, int threads,
     // No second tries at what it finds hard: they take longer, and make it
     // sure of words that were never said.
     p.temperature_inc = 0;
-    return whisper_full((whisper_context *) ctx, p, pcm, n);
+    try {
+        return whisper_full((whisper_context *) ctx, p, pcm, n);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int lw_count(void * ctx) { return whisper_full_n_segments((whisper_context *) ctx); }
