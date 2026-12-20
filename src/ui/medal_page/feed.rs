@@ -396,10 +396,11 @@ fn autoplay_to(this: &mut AppView, c: Option<Content>, prev: Option<Content>, ne
             None => (AppView::stream_player(c, &c.video_url_small, cx), false),
         };
         let uid = ed.uid();
+        let wake = ed.wake_rx();
         this.editor = Some(ed);
         // A kept player's redraw loop stopped while it waited: start it again.
         if from_pool {
-            crate::ui::editor::Editor::start_ticker(uid, cx);
+            crate::ui::editor::Editor::start_ticker(uid, wake, cx);
         }
         if let Some(ed) = this.editor.as_mut() {
             ed.mute();

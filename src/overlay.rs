@@ -13,12 +13,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::wide;
@@ -69,9 +71,39 @@ pub enum Command {
     WindowEnabled(bool),
 }
 
+struct WakeEvent(HANDLE);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<WakeEvent> {
+        let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        (!h.is_null()).then_some(WakeEvent(h))
+    }
+
+    fn signal(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct WakeHandle(Arc<WakeEvent>);
+
+impl Drop for WakeHandle {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
 #[derive(Clone)]
 pub struct Overlay {
     tx: std::sync::mpsc::Sender<Command>,
+    wake: Arc<WakeHandle>,
 }
 
 pub fn corner_index(name: &str) -> u32 {
@@ -88,12 +120,15 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 impl Overlay {
     pub fn start(window_enabled: bool, corner: u32) -> Overlay {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("luma-overlay".into()).spawn(move || run(rx, window_enabled, corner)).expect("overlay thread");
-        Overlay { tx }
+        let event = Arc::new(WakeEvent::new().expect("overlay wake event"));
+        let thread_event = event.clone();
+        std::thread::Builder::new().name("luma-overlay".into()).spawn(move || run(rx, thread_event, window_enabled, corner)).expect("overlay thread");
+        Overlay { tx, wake: Arc::new(WakeHandle(event)) }
     }
 
     pub fn send(&self, c: Command) {
         let _ = self.tx.send(c);
+        self.wake.0.signal();
     }
 
     fn show(&self, title: String, detail: String, style: Style, ms: u64) -> u64 {
@@ -626,7 +661,7 @@ struct Live {
 const FADE_IN: f32 = 0.15;
 const FADE_OUT: f32 = 0.3;
 
-fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut corner: u32) {
+fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_enabled: bool, mut corner: u32) {
     let hwnd = create_window();
     let shared = Shared::open();
     let mut live: Option<Live> = None;
@@ -639,63 +674,74 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, mut window_enabled: bool, mut cor
                 DispatchMessageW(&msg);
             }
         }
-        // About 30 frames a second while a notice is up.
-        let wait = if live.is_some() { 33 } else { 100 };
-        match rx.recv_timeout(Duration::from_millis(wait)) {
-            Ok(Command::Update(n)) if live.as_ref().is_some_and(|l| l.notice.id == n.id) => {
-                let l = live.as_mut().unwrap();
-                l.drawn = draw(&n, None, l.scale);
-                l.pos = place(l.drawn.pic.w, l.drawn.pic.h, corner);
-                l.until = Instant::now() + Duration::from_millis(n.ms);
-                l.notice = n;
-            }
-            Ok(Command::Show(n) | Command::Update(n)) => {
-                let s = scale();
-                let drawn = draw(&n, None, s);
-                let pos = place(drawn.pic.w, drawn.pic.h, corner);
-                let now = Instant::now();
-                live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: false });
-            }
-            Ok(Command::Thumb(id, path)) => {
-                if let Some(l) = live.as_mut().filter(|l| l.notice.id == id) {
-                    let (w, h) = ((96.0 * l.scale).round() as u32, (54.0 * l.scale).round() as u32);
-                    if let Some(img) = load_thumb(&path, w, h) {
-                        l.drawn = draw(&l.notice, Some(&img), l.scale);
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Command::Update(n)) if live.as_ref().is_some_and(|l| l.notice.id == n.id) => {
+                    let l = live.as_mut().unwrap();
+                    l.drawn = draw(&n, None, l.scale);
+                    l.pos = place(l.drawn.pic.w, l.drawn.pic.h, corner);
+                    l.until = Instant::now() + Duration::from_millis(n.ms);
+                    l.notice = n;
+                }
+                Ok(Command::Show(n) | Command::Update(n)) => {
+                    let s = scale();
+                    let drawn = draw(&n, None, s);
+                    let pos = place(drawn.pic.w, drawn.pic.h, corner);
+                    let now = Instant::now();
+                    live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: false });
+                }
+                Ok(Command::Thumb(id, path)) => {
+                    if let Some(l) = live.as_mut().filter(|l| l.notice.id == id) {
+                        let (w, h) = ((96.0 * l.scale).round() as u32, (54.0 * l.scale).round() as u32);
+                        if let Some(img) = load_thumb(&path, w, h) {
+                            l.drawn = draw(&l.notice, Some(&img), l.scale);
+                        }
                     }
                 }
-            }
-            Ok(Command::Corner(c)) => corner = c,
-            Ok(Command::WindowEnabled(e)) => {
-                window_enabled = e;
-                if !e {
-                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                Ok(Command::Corner(c)) => corner = c,
+                Ok(Command::WindowEnabled(e)) => {
+                    window_enabled = e;
+                    if !e {
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let Some(l) = live.as_mut() else { continue };
-        let now = Instant::now();
-        if now >= l.until {
-            live = None;
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-            if let Some(s) = &shared {
-                s.write(None, corner);
+        if disconnected {
+            break;
+        }
+        if let Some(l) = live.as_mut() {
+            let now = Instant::now();
+            if now >= l.until {
+                live = None;
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                if let Some(s) = &shared {
+                    s.write(None, corner);
+                }
+            } else {
+                let total = (l.until - l.shown).as_secs_f32();
+                let gone = (now - l.shown).as_secs_f32();
+                let rest = total - gone;
+                let alpha = (gone / FADE_IN).min(rest / FADE_OUT).clamp(0.0, 1.0);
+                let pic = frame(&l.drawn, rest / total, alpha);
+                if window_enabled && !hwnd.is_null() {
+                    show_layered(hwnd, &pic, l.pos, !l.raised);
+                    l.raised = true;
+                }
+                if let Some(s) = &shared {
+                    s.write(Some(&pic), corner);
+                }
             }
-            continue;
         }
-        let total = (l.until - l.shown).as_secs_f32();
-        let gone = (now - l.shown).as_secs_f32();
-        let rest = total - gone;
-        let alpha = (gone / FADE_IN).min(rest / FADE_OUT).clamp(0.0, 1.0);
-        let pic = frame(&l.drawn, rest / total, alpha);
-        if window_enabled && !hwnd.is_null() {
-            show_layered(hwnd, &pic, l.pos, !l.raised);
-            l.raised = true;
-        }
-        if let Some(s) = &shared {
-            s.write(Some(&pic), corner);
-        }
+        // Sleep until a command, window message, or next animation frame (0 wakeups/sec idle).
+        let wait = if live.is_some() { 33 } else { INFINITE };
+        unsafe { MsgWaitForMultipleObjects(1, &wake.0, 0, wait, QS_ALLINPUT) };
     }
     unsafe { DestroyWindow(hwnd) };
 }

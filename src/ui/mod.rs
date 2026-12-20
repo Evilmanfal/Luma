@@ -278,6 +278,7 @@ pub struct AppView {
     pub voice_error: Option<String>,
     voice_tx: async_channel::Sender<()>,
     last_disk_warning: Option<Instant>,
+    last_logged_mem_mb: Option<usize>,
     last_unread: usize,
     ticks: u64,
     /// The game the last background check found (see `detect_game`).
@@ -622,6 +623,7 @@ impl AppView {
             voice_error: None,
             voice_tx,
             last_disk_warning: None,
+            last_logged_mem_mb: None,
             last_unread: 0,
             ticks: 0,
             detected: Default::default(),
@@ -913,6 +915,12 @@ impl AppView {
         self.hover_preview = None;
         self.hero_preview = None;
         medal_page::free_players(self);
+        medal_page::leave(self, window);
+        coin_gpu::release();
+        self.winter_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
+        self.snow_view.update(cx, |sv, cx| sv.sync(false, false, false, false, cx));
+        self.tokyo_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
+        self.sakura_view.update(cx, |sv, cx| sv.sync(false, false, false, false, cx));
         self.context_menu = None;
         self.more_open = false;
         self.games_open = false;
@@ -960,6 +968,8 @@ impl AppView {
         self.hwnd = crate::tray::hwnd_of(window);
         self.in_tray = false;
         self.reopening = false;
+        // Re-register focus/activation observer for the reopened window.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         // Folder checks were slower in the tray: catch up now.
         self.folders_at = None;
         self.refresh_clips(cx);
@@ -1792,10 +1802,15 @@ impl AppView {
                 }
             }
         }
-        // Memory use in luma.log once a minute, with what's running, so a
-        // report of high memory comes with the cause.
+        // Memory use in luma.log once a minute while recording or when it shifts
+        // noticeably (≥20 MB), so idle tray time doesn't keep waking the disk.
         if self.ticks % 60 == 30 {
-            crate::paths::log(self.memory_report());
+            let mb = crate::system::process_memory().map(|(p, _)| p / 1_000_000);
+            let shifted = self.last_logged_mem_mb.is_none_or(|prev| mb.is_none_or(|cur| cur.abs_diff(prev) >= 20));
+            if self.recorder.is_recording() || shifted {
+                crate::paths::log(self.memory_report());
+                self.last_logged_mem_mb = mb;
+            }
         }
         // The Medal page checks every 3 seconds whether what it shows is
         // older than its cache time (3 minutes); only then does it ask Medal.

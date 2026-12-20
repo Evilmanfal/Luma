@@ -464,16 +464,16 @@ impl Recorder {
                 }
             }
             if let Some(chat) = acfg.chat.clone() {
-                let (acfg, running) = (acfg.clone(), self.running.clone());
-                let t = std::thread::Builder::new().name("luma-voice-chat".into()).spawn(move || audio::run_chat(acfg, chat, running));
+                let (acfg, running, video) = (acfg.clone(), self.running.clone(), self.video.clone());
+                let t = std::thread::Builder::new().name("luma-voice-chat".into()).spawn(move || audio::run_chat(acfg, chat, running, video));
                 threads.push(t.expect("spawn voice chat thread"));
             }
-            let (ring, running) = (self.ring.clone(), self.running.clone());
+            let (ring, running, video) = (self.ring.clone(), self.running.clone(), self.video.clone());
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("luma-audio-{src:?}"))
                     .spawn(move || {
-                        if let Err(e) = audio::run(acfg, ring, shared, running, clock) {
+                        if let Err(e) = audio::run(acfg, ring, shared, running, video, clock) {
                             crate::paths::log(format!("{src:?} audio stopped: {e:#}"));
                         }
                     })

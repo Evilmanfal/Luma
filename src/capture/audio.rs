@@ -539,12 +539,21 @@ unsafe fn chat_elsewhere(main: &str) -> Result<Option<(u32, String)>> {
 
 /// Records a voice chat that plays on another output than the one recorded
 /// (`system`), for as long as it does, into `chat`.
-pub fn run_chat(system: AudioConfig, chat: Arc<Chat>, running: Arc<AtomicBool>) {
+pub fn run_chat(system: AudioConfig, chat: Arc<Chat>, running: Arc<AtomicBool>, video: Arc<super::video::VideoShared>) {
     mf::init_thread();
     let mut open: Option<(u32, IAudioClient, IAudioCaptureClient)> = None;
     let mut main = String::new();
     let mut looked: Option<Instant> = None;
     while running.load(Ordering::Relaxed) {
+        if video.held.load(Ordering::Relaxed) {
+            if let Some((_, client, _)) = open.take() {
+                let _ = unsafe { client.Stop() };
+            }
+            chat.sound.lock().clear();
+            looked = None;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
             let now = unsafe { wanted_device(&system) }.ok().and_then(|d| id_of(&d)).unwrap_or_default();
@@ -761,7 +770,7 @@ impl Denoise {
 }
 
 /// Captures one source until `running` is cleared.
-pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, running: Arc<AtomicBool>, clock: Instant) -> Result<()> {
+pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, running: Arc<AtomicBool>, video: Arc<super::video::VideoShared>, clock: Instant) -> Result<()> {
     mf::init_thread();
     let source = cfg.source;
     // Testing: act like a sound device that's slow to wake up (Bluetooth headsets).
@@ -817,8 +826,40 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
         let mut lost = device.is_none();
         let mut checked = Instant::now();
         let mut double = DoubleCheck::default();
+        let mut was_held = false;
 
         while running.load(Ordering::Relaxed) {
+            if video.held.load(Ordering::Relaxed) {
+                if !was_held {
+                    was_held = true;
+                    if let Some((client, ..)) = &device {
+                        let _ = client.Stop();
+                    }
+                    shared.level.store(0, Ordering::Relaxed);
+                    peak = 0.0;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            } else if was_held {
+                was_held = false;
+                if let Some((client, ..)) = &device {
+                    if client.Reset().is_err() || client.Start().is_err() {
+                        lost = true;
+                    }
+                }
+                let expected = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
+                let gap = (expected - written).max(0);
+                written += gap;
+                if let Some(o) = own.as_mut() {
+                    o.pending.clear();
+                    o.at += gap;
+                }
+                if let Some(o) = both.as_mut() {
+                    o.pending.clear();
+                    o.at += gap;
+                }
+                late.clear();
+            }
             std::thread::sleep(Duration::from_millis(10));
             stereo.clear();
             if checked.elapsed() > Duration::from_millis(1000) {
