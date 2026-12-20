@@ -9,3 +9,4 @@ target/
 *.part.mp4
 *.passphrase
 .wrangler/
+OPTIMIZATIONS_TODO.md

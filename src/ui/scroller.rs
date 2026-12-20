@@ -93,18 +93,25 @@ impl Scroller {
 pub fn wrap(this: &mut AppView, body: impl IntoElement, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     // Autoscroll moves once per drawn frame, in step with the screen.
     if let Some((a, m)) = this.scroll.auto {
-        let now = std::time::Instant::now();
-        let dt = this.scroll.last_frame.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.05);
-        this.scroll.last_frame = Some(now);
         let dy = f32::from(m.y - a.y);
         // A small dead zone, then faster the further the mouse is (px/s).
         let dead = 10.0;
-        if dy.abs() > dead {
+        if window.is_window_active() && dy.abs() > dead {
+            let now = std::time::Instant::now();
+            let dt = this.scroll.last_frame.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.05);
+            this.scroll.last_frame = Some(now);
             let speed = (dy.abs() - dead) * 12.0;
             let s = &this.scroll;
-            s.set_pos(s.pos() + (speed * dt).copysign(dy));
+            let before = s.pos();
+            s.set_pos(before + (speed * dt).copysign(dy));
+            if (s.pos() - before).abs() > 0.01 {
+                window.request_animation_frame();
+            } else {
+                this.scroll.last_frame = None;
+            }
+        } else {
+            this.scroll.last_frame = None;
         }
-        window.request_animation_frame();
     } else {
         this.scroll.last_frame = None;
     }
@@ -147,6 +154,9 @@ pub fn wrap(this: &mut AppView, body: impl IntoElement, window: &mut gpui::Windo
         .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             if let Some((a, _)) = this.scroll.auto {
                 this.scroll.auto = Some((a, e.position));
+                if (e.position.y - a.y).abs() > px(10.) {
+                    cx.notify();
+                }
             }
             if let Some(grab) = this.scroll.drag {
                 if e.pressed_button != Some(MouseButton::Left) {

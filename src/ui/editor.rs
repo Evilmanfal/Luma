@@ -130,6 +130,8 @@ pub struct Editor {
     feed_tracks: Arc<Mutex<Vec<usize>>>,
     /// The captions panel, and the caption over the video.
     caps: captions::CapsUi,
+    wake_tx: async_channel::Sender<()>,
+    wake_rx: async_channel::Receiver<()>,
     stop: Arc<AtomicBool>,
 }
 
@@ -214,11 +216,27 @@ impl Editor {
     }
 
     /// Redraws while this player (`uid`) is the one open: advances the clock,
-    /// skips cut parts, and repaints (playback, export progress). Stops by
-    /// itself when another player takes its place or it closes.
-    pub fn start_ticker(uid: u64, cx: &mut Context<AppView>) {
+    /// skips cut parts, and repaints (playback, export progress). Sleeps until
+    /// woken when paused with no export or pending frame, and stops when
+    /// another player takes its place or it closes.
+    pub fn start_ticker(uid: u64, wake: async_channel::Receiver<()>, cx: &mut Context<AppView>) {
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
+            let active = this
+                .update(cx, |this, _| {
+                    let Some(ed) = this.editor.as_ref().filter(|e| e.uid == uid) else { return None };
+                    Some(ed.playing || ed.export.is_some() || ed.seq.load(Ordering::Relaxed) != ed.shown_seq)
+                })
+                .ok()
+                .flatten();
+            match active {
+                None => break,
+                Some(true) => cx.background_executor().timer(Duration::from_millis(16)).await,
+                Some(false) => {
+                    if wake.recv().await.is_err() {
+                        break;
+                    }
+                }
+            }
             let alive = this
                 .update(cx, |this, cx| {
                     // (Not the Medal feed's posts: they have no loop button.)
@@ -259,6 +277,14 @@ impl Editor {
         .detach();
     }
 
+    pub fn wake(&self) {
+        let _ = self.wake_tx.try_send(());
+    }
+
+    pub fn wake_rx(&self) -> async_channel::Receiver<()> {
+        self.wake_rx.clone()
+    }
+
     /// Whether the player has a picture to show yet (a stream takes a moment).
     pub fn has_picture(&self) -> bool {
         self.image.is_some()
@@ -282,13 +308,14 @@ impl Editor {
         let latest = Arc::new(Mutex::new(None));
         let seq = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
         {
             // A stream's picture comes from the same address (the decoder opens it on its own thread).
             let path = stream.as_ref().map(PathBuf::from).unwrap_or_else(|| clip.path.clone());
-            let (latest, seq, stop) = (latest.clone(), seq.clone(), stop.clone());
+            let (latest, seq, stop, wake) = (latest.clone(), seq.clone(), stop.clone(), wake_tx.clone());
             // (60 when unknown, e.g. a stream: only used to space frames when sped up.)
             let fps = if info.fps > 1.0 { info.fps } else { 60.0 };
-            std::thread::spawn(move || decoder(path, rx, latest, seq, stop, fps));
+            std::thread::spawn(move || decoder(path, rx, latest, seq, stop, wake, fps));
         }
         let _ = tx.send(Cmd::Seek(0.0));
         // The sound, opened now (not when Play is pressed) so it starts with the picture.
@@ -302,7 +329,7 @@ impl Editor {
         let tracks = info.audio_tracks.max(1) as usize;
         let volumes = media::default_volumes(&track_names, tracks);
         let uid = NEXT_EDITOR_UID.fetch_add(1, Ordering::Relaxed);
-        Editor::start_ticker(uid, cx);
+        Editor::start_ticker(uid, wake_rx.clone(), cx);
         let end = info.duration.max(0.1);
         Editor {
             volumes: volumes.clone(),
@@ -353,6 +380,8 @@ impl Editor {
             feed,
             feed_tracks,
             caps: Default::default(),
+            wake_tx,
+            wake_rx,
             stop,
         }
     }
@@ -403,6 +432,7 @@ impl Editor {
             let _ = self.cmd.send(Cmd::Seek(t));
             // Get the sound there ready too, so Play has it at once.
             let _ = self.feed.send(FeedCmd::Prepare(t));
+            self.wake();
         }
     }
 
@@ -421,6 +451,7 @@ impl Editor {
         let t = t.clamp(0.0, self.duration());
         self.position = t;
         let _ = self.cmd.send(Cmd::Seek(t));
+        self.wake();
     }
 
     pub fn end_scrub(&mut self) {
@@ -489,6 +520,7 @@ impl Editor {
         self.playing = true;
         let p = self.position;
         self.seek_play(p);
+        self.wake();
     }
 
     pub fn pause(&mut self) {
@@ -1299,6 +1331,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     captions: ed.clip.captions_on().cloned(),
                 };
                 ed.export = Some((media::spawn_export(job), out));
+                ed.wake();
                 cx.notify();
             }))),
     };

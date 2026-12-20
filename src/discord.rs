@@ -8,10 +8,9 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 
 /// Luma's Discord application (its name is what Discord shows: "Playing Luma").
@@ -36,21 +35,25 @@ pub struct Presence {
     pub start: Option<i64>,
 }
 
-/// The status Luma wants shown (None: show nothing).
-static WANT: Mutex<Option<Presence>> = Mutex::new(None);
-/// The Settings switch.
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The Settings switch and the status Luma wants shown (None: show nothing).
+static STATE: Mutex<(bool, Option<Presence>)> = Mutex::new((false, None));
+static WAKE: Condvar = Condvar::new();
 
 /// Sets what the status should say.
 pub fn set(p: Option<Presence>) {
-    let mut w = WANT.lock();
-    if *w != p {
-        *w = p;
+    let mut s = STATE.lock();
+    if s.1 != p {
+        s.1 = p;
+        WAKE.notify_one();
     }
 }
 
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+    let mut s = STATE.lock();
+    if s.0 != on {
+        s.0 = on;
+        WAKE.notify_one();
+    }
 }
 
 /// Starts the thread that keeps Discord up to date.
@@ -148,13 +151,28 @@ fn run() {
     let mut shown: Option<Presence> = None;
     let mut retry_at = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let want = if ENABLED.load(Ordering::Relaxed) { WANT.lock().clone() } else { None };
-        if conn.is_none() {
-            // Nothing to show: no need to look for Discord.
-            if want.is_none() || Instant::now() < retry_at {
-                continue;
+        let (enabled, want) = {
+            let mut s = STATE.lock();
+            loop {
+                let (en, w) = (s.0, if s.0 { s.1.clone() } else { None });
+                if conn.is_none() {
+                    if w.is_none() {
+                        WAKE.wait(&mut s);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if now < retry_at {
+                        WAKE.wait_until(&mut s, retry_at);
+                        continue;
+                    }
+                } else if w == shown {
+                    WAKE.wait(&mut s);
+                    continue;
+                }
+                break (en, w);
             }
+        };
+        if conn.is_none() {
             conn = Conn::open();
             shown = None;
             if conn.is_none() {
@@ -175,7 +193,7 @@ fn run() {
             retry_at = Instant::now() + Duration::from_secs(5);
         }
         // Switched off: let go of Discord once the status is cleared.
-        if !ENABLED.load(Ordering::Relaxed) && shown.is_none() {
+        if !enabled && shown.is_none() {
             conn = None;
         }
     }

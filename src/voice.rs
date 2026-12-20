@@ -2,7 +2,6 @@
 //! speech recognizer listens for one phrase and saves a clip when it hears
 //! it. Only that phrase is matched (a tiny grammar), nothing is sent online.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -12,13 +11,7 @@ use windows::Media::SpeechRecognition::*;
 use windows::Storage::StorageFile;
 
 pub struct VoiceClipper {
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for VoiceClipper {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
+    _stop: std::sync::mpsc::Sender<()>,
 }
 
 fn grammar(phrase: &str) -> String {
@@ -34,10 +27,9 @@ fn grammar(phrase: &str) -> String {
 /// Starts listening; `on_phrase` runs (on a background thread) each time the phrase is heard.
 /// Errors if Windows speech recognition isn't available (language pack / mic privacy setting).
 pub fn start(phrase: &str, on_phrase: impl Fn() + Send + Sync + 'static) -> Result<VoiceClipper> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let phrase = phrase.to_string();
-    let stop2 = stop.clone();
     std::thread::Builder::new()
         .name("luma-voice".into())
         .spawn(move || {
@@ -72,9 +64,7 @@ pub fn start(phrase: &str, on_phrase: impl Fn() + Send + Sync + 'static) -> Resu
             match setup() {
                 Ok((_rec, session)) => {
                     let _ = ready_tx.send(Ok(()));
-                    while !stop2.load(Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
+                    let _ = stop_rx.recv();
                     if let Ok(op) = session.StopAsync() {
                         let _ = op.get();
                     }
@@ -85,7 +75,7 @@ pub fn start(phrase: &str, on_phrase: impl Fn() + Send + Sync + 'static) -> Resu
             }
         })?;
     match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
-        Ok(Ok(())) => Ok(VoiceClipper { stop }),
+        Ok(Ok(())) => Ok(VoiceClipper { _stop: stop_tx }),
         Ok(Err(e)) => Err(anyhow!(e)),
         Err(_) => Err(anyhow!("speech recognition didn't start")),
     }

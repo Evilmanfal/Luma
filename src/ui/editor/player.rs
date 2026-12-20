@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>, fps: f64) {
+pub(super) fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<Option<Frame>>>, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>, wake: async_channel::Sender<()>, fps: f64) {
     let Ok(mut reader) = FrameReader::open_scaled(&path, PLAYER_WIDTH) else { return };
     // When playback (re)started, from where, and at what speed.
     let mut playing: Option<(Instant, f64, f64)> = None;
@@ -24,6 +24,7 @@ pub(super) fn decoder(path: PathBuf, rx: mpsc::Receiver<Cmd>, latest: Arc<Mutex<
         *shown_at = f.time;
         *latest.lock() = Some(f);
         seq.fetch_add(1, Ordering::Relaxed);
+        let _ = wake.try_send(());
     };
     while !stop.load(Ordering::Relaxed) {
         let cmd = if playing.is_some() { rx.try_recv().ok() } else { rx.recv_timeout(Duration::from_millis(100)).ok() };
