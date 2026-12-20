@@ -6,7 +6,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -261,6 +261,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        // LUMA PATCH: while the window still exists. Stock GPUI only does this
+        // after a window closed with its X or Alt+F4 is gone, when it fails: the
+        // drop target then keeps the window's renderer (25-40 MB) forever.
+        unsafe { RevokeDragDrop(handle).log_err() };
         let callback = {
             let mut lock = self.state.borrow_mut();
             lock.callbacks.close.take()

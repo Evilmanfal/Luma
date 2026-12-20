@@ -507,7 +507,7 @@ impl Drop for WindowsWindow {
             .spawn(async move {
                 let handle = this.hwnd;
                 unsafe {
-                    RevokeDragDrop(handle).log_err();
+                    // (Its drop target: see handle_destroy_msg.)
                     DestroyWindow(handle).log_err();
                 }
             })

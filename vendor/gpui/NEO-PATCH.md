@@ -51,3 +51,9 @@ queued per scrolled element instead of applied at once, and
 `clamp_scroll_position` eases it in over the next frames (about 150 ms),
 asking for a frame until it's done. Pixel deltas (touchpads) are unchanged.
 Luma turns it off for Settings → App → Smooth scrolling / Performance mode.
+
+`src/platform/windows/events.rs` and `window.rs` (marked `LUMA PATCH`):
+`RevokeDragDrop` is called in `WM_DESTROY`, while the window still exists.
+Stock GPUI called it after a window closed by the user was already destroyed;
+it failed, and OLE kept the drop target, which holds the window and its
+renderer: 25 to 40 MB for each time Luma's window went to the tray.
