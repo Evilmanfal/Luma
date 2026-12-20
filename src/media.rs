@@ -2,6 +2,7 @@
 //! player, audio for playback, and exporting an edited clip (trim, cuts,
 //! track volumes, resolution) with Media Foundation.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -744,9 +745,17 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
             (unsafe { export_reader(reader(&job.input, false)?, w, h, fps)? }, None)
         }
     };
-    let streams = audio_streams(&r);
+    let all_streams = audio_streams(&r);
     // No volumes given (copies, trims for upload): the editor's defaults.
-    let volumes = if job.volumes.is_empty() { default_volumes(&audio_track_names(&job.input), streams.len()) } else { job.volumes.clone() };
+    let raw_volumes = if job.volumes.is_empty() { default_volumes(&audio_track_names(&job.input), all_streams.len()) } else { job.volumes.clone() };
+    let (streams, volumes): (Vec<u32>, Vec<f32>) = all_streams
+        .into_iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            let v = raw_volumes.get(k).copied().unwrap_or(1.0);
+            (v > 0.0).then_some((s, v))
+        })
+        .unzip();
     unsafe {
         for &s in &streams {
             r.SetStreamSelection(s, true)?;
@@ -835,7 +844,8 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
             let pos = PROPVARIANT::from((start * SEC as f64) as i64);
             r.SetCurrentPosition(&windows::core::GUID::zeroed(), &pos).context("seek")?;
             let (s0, s1) = ((start * SEC as f64) as i64, (end * SEC as f64) as i64);
-            let mut mix: Vec<Vec<[f32; 2]>> = vec![Vec::new(); streams.len()];
+            let mut mix: Vec<VecDeque<[f32; 2]>> = vec![VecDeque::new(); streams.len()];
+            let mut mix_base: Vec<usize> = vec![0; streams.len()];
             let mut audio_start: Vec<Option<i64>> = vec![None; streams.len()];
             let mut video_frames = 0i64;
             let mut active: Vec<u32> = streams.iter().copied().chain([FIRST_VIDEO]).collect();
@@ -902,7 +912,7 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                             .enumerate()
                             .map(|(k, s)| match audio_start[k] {
                                 _ if !active.contains(s) => usize::MAX,
-                                Some(t) => audio_offset(t, s0) + mix[k].len(),
+                                Some(_) => mix_base[k] + mix[k].len(),
                                 None => 0,
                             })
                             .min()
@@ -910,7 +920,7 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                             .min(part_frames);
                         let upto = audio_written + ready.saturating_sub(audio_written) / AUDIO_CHUNK * AUDIO_CHUNK;
                         if upto > audio_written {
-                            write_mixed(&writer, as_, &mix, &audio_start, s0, &volumes, audio_written, upto, out_t)?;
+                            write_mixed(&writer, as_, &mut mix, &mut mix_base, &volumes, audio_written, upto, out_t)?;
                             audio_written = upto;
                         }
                     }
@@ -922,20 +932,18 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                 } else if let Some(k) = streams.iter().position(|&s| s == idx) {
                     let bytes = mf::sample_bytes(&sample)?;
                     let f = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
-                    let mut frames: Vec<[f32; 2]> = f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
                     // Drop audio before the cut point.
-                    if ts < s0 {
-                        let skip = (((s0 - ts) as f64 / SEC as f64) * 48_000.0) as usize;
-                        frames.drain(..skip.min(frames.len()));
-                    }
+                    let skip = if ts < s0 { (((s0 - ts) as f64 / SEC as f64) * 48_000.0) as usize } else { 0 };
                     if audio_start[k].is_none() {
-                        audio_start[k] = Some(ts.max(s0));
+                        let t = ts.max(s0);
+                        audio_start[k] = Some(t);
+                        mix_base[k] = audio_offset(t, s0);
                     }
-                    mix[k].extend(frames);
+                    mix[k].extend(f.chunks_exact(2).skip(skip).map(|c| [c[0], c[1]]));
                 }
             }
             if let Some(as_) = as_ {
-                write_mixed(&writer, as_, &mix, &audio_start, s0, &volumes, audio_written, part_frames, out_t)?;
+                write_mixed(&writer, as_, &mut mix, &mut mix_base, &volumes, audio_written, part_frames, out_t)?;
             }
             out_t += video_frames.max((part_len * fps as f64) as i64) * frame_dur;
         }
@@ -958,11 +966,11 @@ fn audio_offset(t: i64, s0: i64) -> usize {
     (((t - s0) as f64 / SEC as f64) * 48_000.0) as usize
 }
 
-/// Mixes the tracks' frames `from..to` of the part (at their volumes) and
-/// writes them as 16-bit PCM, a tenth of a second per sample.
+/// Mixes the tracks' frames `from..to` of the part (at their volumes),
+/// writes them as 16-bit PCM a tenth of a second per sample, and drains
+/// consumed frames from each queue so export RAM stays bounded.
 #[allow(clippy::too_many_arguments)]
-unsafe fn write_mixed(writer: &IMFSinkWriter, stream: u32, mix: &[Vec<[f32; 2]>], audio_start: &[Option<i64>], s0: i64, volumes: &[f32], from: usize, to: usize, out_t: i64) -> Result<()> {
-    let offsets: Vec<usize> = audio_start.iter().map(|t| t.map(|t| audio_offset(t, s0)).unwrap_or(0)).collect();
+unsafe fn write_mixed(writer: &IMFSinkWriter, stream: u32, mix: &mut [VecDeque<[f32; 2]>], mix_base: &mut [usize], volumes: &[f32], from: usize, to: usize, out_t: i64) -> Result<()> {
     let mut at = from;
     while at < to {
         let next = (at + AUDIO_CHUNK).min(to);
@@ -971,7 +979,7 @@ unsafe fn write_mixed(writer: &IMFSinkWriter, stream: u32, mix: &[Vec<[f32; 2]>]
             let (mut l, mut r) = (0f32, 0f32);
             for (k, tr) in mix.iter().enumerate() {
                 let v = volumes.get(k).copied().unwrap_or(1.0);
-                if let Some(s) = i.checked_sub(offsets[k]).and_then(|j| tr.get(j)) {
+                if let Some(s) = i.checked_sub(mix_base[k]).and_then(|j| tr.get(j)) {
                     l += s[0] * v;
                     r += s[1] * v;
                 }
@@ -985,7 +993,19 @@ unsafe fn write_mixed(writer: &IMFSinkWriter, stream: u32, mix: &[Vec<[f32; 2]>]
         writer.WriteSample(stream, &mf::sample_from_bytes(bytes, t, d)?)?;
         at = next;
     }
+    drain_mixed(mix, mix_base, to);
     Ok(())
+}
+
+/// Drops frames strictly before `to` from each track queue and advances its base index.
+fn drain_mixed(mix: &mut [VecDeque<[f32; 2]>], mix_base: &mut [usize], to: usize) {
+    for (tr, base) in mix.iter_mut().zip(mix_base.iter_mut()) {
+        if to > *base {
+            let drop_n = (to - *base).min(tr.len());
+            tr.drain(..drop_n);
+            *base += drop_n;
+        }
+    }
 }
 
 /// Keeps the export from reading far ahead of the encoder. Throttling is off
@@ -1114,7 +1134,9 @@ fn _assert_send() {
 
 #[cfg(test)]
 mod tests {
-    use super::default_volumes;
+    use std::collections::VecDeque;
+
+    use super::{default_volumes, drain_mixed};
 
     #[test]
     fn default_track_volumes() {
@@ -1128,5 +1150,31 @@ mod tests {
         // One track, or names unknown: everything plays.
         assert_eq!(default_volumes(&names(&["All Audio"]), 1), vec![1.0]);
         assert_eq!(default_volumes(&[], 3), vec![1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn drain_mixed_tracks_offsets_and_bounds() {
+        let mk = |vals: &[f32]| vals.iter().map(|&v| [v, v]).collect::<VecDeque<_>>();
+        let mut mix = vec![
+            mk(&[0., 1., 2., 3., 4., 5.]), // aligned at 0
+            mk(&[10., 11., 12., 13.]),     // starts late at 3
+            mk(&[20., 21.]),               // short track ending at 2
+        ];
+        let mut base = vec![0, 3, 0];
+
+        // Drain up to 4: track 0 drops 4 (leaves [4, 5] at base 4),
+        // track 1 drops 1 (leaves [11, 12, 13] at base 4),
+        // track 2 drops all 2 (empty at base 2).
+        drain_mixed(&mut mix, &mut base, 4);
+        assert_eq!(base, vec![4, 4, 2]);
+        assert_eq!(mix[0].iter().map(|s| s[0]).collect::<Vec<_>>(), vec![4., 5.]);
+        assert_eq!(mix[1].iter().map(|s| s[0]).collect::<Vec<_>>(), vec![11., 12., 13.]);
+        assert!(mix[2].is_empty());
+
+        // Drain with to=3 (behind base 4) does nothing to tracks 0 & 1.
+        drain_mixed(&mut mix, &mut base, 3);
+        assert_eq!(base, vec![4, 4, 2]);
+        assert_eq!(mix[0].len(), 2);
+        assert_eq!(mix[1].len(), 3);
     }
 }

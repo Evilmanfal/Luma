@@ -244,16 +244,19 @@ pub fn unpark(ring: &parking_lot::Mutex<Ring>) -> std::io::Result<()> {
         let Some(p) = &r.parked else { return Ok(()) };
         (r.id, p.path.clone(), p.lens.clone())
     };
-    let read = std::fs::read(&path).and_then(|all| if all.len() == lens.iter().sum::<usize>() { Ok(all) } else { Err(std::io::Error::other("the buffer's file is the wrong size")) });
-    let mut at = 0;
-    let data: std::io::Result<Vec<Data>> = read.map(|all| {
-        lens.iter()
-            .map(|n| {
-                at += n;
-                Data::copy_from(&all[at - n..at])
-            })
-            .collect()
-    });
+    let data: std::io::Result<Vec<Data>> = (|| {
+        let file = std::fs::File::open(&path)?;
+        let expected: u64 = lens.iter().map(|&n| n as u64).sum();
+        if file.metadata()?.len() != expected {
+            return Err(std::io::Error::other("the buffer's file is the wrong size"));
+        }
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut out = Vec::with_capacity(lens.len());
+        for n in lens {
+            out.push(Data::read_from(&mut reader, n)?);
+        }
+        Ok(out)
+    })();
     let mut r = ring.lock();
     let r = &mut *r;
     if r.id != id {

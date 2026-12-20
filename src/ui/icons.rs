@@ -2,8 +2,9 @@
 //! embedded in the exe and served to GPUI's `svg()` through an AssetSource.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
-use gpui::{prelude::*, px, svg, AssetSource, Hsla, SharedString, Svg};
+use gpui::{prelude::*, px, svg, AssetSource, Hsla, SharedString, Svg, Window};
 
 fn stroke(body: &str) -> String {
     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##)
@@ -214,17 +215,25 @@ fn white_marks() -> String {
     )
 }
 
+type DecorKey = (u32, u32, Vec<(String, u32)>);
+static DECOR_KEPT: Mutex<Option<(DecorKey, Arc<gpui::RenderImage>)>> = Mutex::new(None);
+
+/// Releases the cached Dragon Kit background texture.
+pub fn release_decor(window: &mut Window) {
+    let old = DECOR_KEPT.lock().ok().and_then(|mut k| k.take()).map(|(_, img)| img);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
+}
+
 /// The Dragon Kit's background as one picture, `w`×`h` pixels: each layer
 /// (an icon above, drawn in one colour with its own see-through amount,
 /// `0xRRGGBBAA`) over the last, the 1600×1000 page scaled to cover the
 /// picture. Drawn once and kept: the window shows it stretched to cover it,
 /// which the graphics card does for free on every frame of a resize.
-pub fn decor_image(w: u32, h: u32, layers: &[(&str, u32)]) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    use std::sync::{Arc, Mutex};
-    type Key = (u32, u32, Vec<(String, u32)>);
-    static KEPT: Mutex<Option<(Key, Arc<gpui::RenderImage>)>> = Mutex::new(None);
-    let key: Key = (w, h, layers.iter().map(|(n, c)| (n.to_string(), *c)).collect());
-    if let Some((k, image)) = KEPT.lock().ok()?.as_ref() {
+pub fn decor_image(window: &mut Window, w: u32, h: u32, layers: &[(&str, u32)]) -> Option<Arc<gpui::RenderImage>> {
+    let key: DecorKey = (w, h, layers.iter().map(|(n, c)| (n.to_string(), *c)).collect());
+    if let Some((k, image)) = DECOR_KEPT.lock().ok()?.as_ref() {
         if *k == key {
             return Some(image.clone());
         }
@@ -259,7 +268,10 @@ pub fn decor_image(w: u32, h: u32, layers: &[(&str, u32)]) -> Option<std::sync::
     // GPUI's RenderImage wants BGRA (as built above).
     let buf = image::RgbaImage::from_raw(w, h, bytes)?;
     let image = Arc::new(gpui::RenderImage::new([image::Frame::new(buf)]));
-    *KEPT.lock().ok()? = Some((key, image.clone()));
+    let old = DECOR_KEPT.lock().ok()?.replace((key, image.clone())).map(|(_, old)| old);
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
     Some(image)
 }
 

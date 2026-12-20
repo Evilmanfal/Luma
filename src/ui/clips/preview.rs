@@ -28,11 +28,12 @@ impl Drop for HoverPreview {
 const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// The mouse came onto a tile: after a short pause, play its preview.
-pub(super) fn hover_start(this: &mut AppView, path: PathBuf, cx: &mut Context<AppView>) {
+pub(super) fn hover_start(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Context<AppView>) {
     if this.hover_preview.as_ref().map(|h| h.path == path).unwrap_or(false) {
         return;
     }
-    // Replaces any other preview (dropping it stops its decoder).
+    // Replaces any other preview (stopping its decoder and dropping its texture).
+    hover_stop(this, window);
     this.hover_preview = Some(start_preview(path, 480, HOVER_DELAY, cx));
 }
 
@@ -104,7 +105,7 @@ pub fn hero_stop(this: &mut AppView, window: &mut Window) {
 }
 
 /// The mouse left the tile: stop its preview and free its picture.
-pub(super) fn hover_stop(this: &mut AppView, window: &mut Window) {
+pub fn hover_stop(this: &mut AppView, window: &mut Window) {
     if let Some(mut h) = this.hover_preview.take() {
         if perf_log() {
             crate::paths::log("perf preview: stop");

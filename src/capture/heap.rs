@@ -41,6 +41,22 @@ impl Data {
         Data(p)
     }
 
+    /// Allocates `len` bytes on the packet heap and fills them directly from `r`.
+    /// On read error or panic, the `Data` wrapper frees the allocation cleanly.
+    pub fn read_from(r: &mut impl std::io::Read, len: usize) -> std::io::Result<Data> {
+        let size = HEAD.checked_add(len).expect("packet too large");
+        let p = sys::alloc(size).cast::<Header>();
+        let data = unsafe {
+            p.as_ptr().write(Header { refs: AtomicUsize::new(1), len });
+            Data(p)
+        };
+        if len > 0 {
+            let buf = unsafe { std::slice::from_raw_parts_mut(data.0.as_ptr().cast::<u8>().add(HEAD), len) };
+            r.read_exact(buf)?;
+        }
+        Ok(data)
+    }
+
     fn header(&self) -> &Header {
         unsafe { self.0.as_ref() }
     }
@@ -176,5 +192,16 @@ mod tests {
             }
         });
         assert_eq!(d.header().refs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn read_from_streams_and_handles_short_read() {
+        let mut src = std::io::Cursor::new(b"abcdef".as_slice());
+        let a = Data::read_from(&mut src, 4).unwrap();
+        assert_eq!(&*a, b"abcd");
+        let empty = Data::read_from(&mut src, 0).unwrap();
+        assert!(empty.is_empty());
+        let err = Data::read_from(&mut src, 4);
+        assert!(err.is_err());
     }
 }
