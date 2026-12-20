@@ -23,7 +23,7 @@ use gpui::{
 
 use super::icons::icon;
 use super::settings_page::animating;
-use super::theme::{self, button, icon_button, primary, rgb, ACCENT, ACCENT_HOVER, BORDER_2, MUTED, PANEL, PANEL_2, SOFT, TEXT};
+use super::theme::{self, button, icon_button, primary, rgb, ACCENT, ACCENT_HOVER, BORDER, BORDER_2, MUTED, PANEL, PANEL_2, SOFT, SURFACE, TEXT};
 use super::{AppView, Tip};
 
 /// Number of live falling snowflakes (airy and lightweight).
@@ -1298,7 +1298,7 @@ pub fn apply_whats_new_override(app: &mut crate::settings::App) -> bool {
     true
 }
 
-/// Restores the theme saved before the Winter Wonderland override (including
+/// Restores the theme saved before the v1.1 seasonal override (including
 /// custom palettes and hidden kits) and clears the saved snapshot.
 pub fn restore_previous_theme(app: &mut crate::settings::App) -> bool {
     let Some(prev) = app.winter_prev_theme.take() else { return false };
@@ -1309,23 +1309,99 @@ pub fn restore_previous_theme(app: &mut crate::settings::App) -> bool {
     true
 }
 
+/// True when the v1.1 featured theme override popup is currently visible.
+pub fn is_promo_open(this: &AppView) -> bool {
+    !this.whats_new.is_open()
+        && this.welcome.is_none()
+        && this.settings.app.winter_prev_theme.is_some()
+        && matches!(this.settings.app.theme.as_str(), theme::WINTER_KEY | theme::ANIME_KEY)
+}
+
+/// Cycles between the two v1.1 featured themes (Winter Wonderland ↔ Anime · Tokyo City)
+/// while keeping the user's saved previous theme snapshot intact.
+pub fn cycle_promo_theme(this: &mut AppView, cx: &mut Context<AppView>) {
+    let next = if this.settings.app.theme == theme::WINTER_KEY { theme::ANIME_KEY } else { theme::WINTER_KEY };
+    this.settings.app.theme = next.to_string();
+    theme::set_theme(next, this.settings.app.animate());
+    crate::settings::save(&this.settings);
+    cx.notify();
+}
+
 thread_local! {
     static POPUP_SHOWN_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static POPUP_POS: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    static POPUP_DRAG: std::cell::Cell<Option<(f32, f32, f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+fn reset_popup_state() {
+    POPUP_SHOWN_AT.set(None);
+    POPUP_POS.set(None);
+    POPUP_DRAG.set(None);
 }
 
 const POPUP_IN_SECS: f32 = 0.28;
+const POPUP_W: f32 = 380.0;
+const POPUP_EST_H: f32 = 340.0;
 
-/// Floating bottom-right popup shown after closing What's new when Luma
-/// switched the user to Winter Wonderland, letting them keep it or restore
-/// their previous theme (preset, custom, or hidden kit) in one click.
+fn promo_toggle(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    enabled: bool,
+    cx: &mut Context<AppView>,
+    toggle: impl Fn(&mut AppView) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let active = on && enabled;
+    let track = div()
+        .w(px(34.))
+        .h(px(20.))
+        .flex_none()
+        .rounded(px(99.))
+        .p(px(3.))
+        .bg(rgb(if active { ACCENT } else { PANEL_2 }))
+        .border_1()
+        .border_color(rgb(if active { ACCENT } else { BORDER_2 }))
+        .flex()
+        .items_center()
+        .when(active, |d| d.justify_end())
+        .child(div().size(px(12.)).rounded(px(99.)).bg(rgb(if active { theme::ON_ACCENT } else { MUTED })));
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgb(PANEL_2))))
+        .when(!enabled, |d| d.opacity(0.5))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if enabled {
+                toggle(this);
+                crate::settings::save(&this.settings);
+                cx.notify();
+            }
+        }))
+        .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(label))
+        .child(track)
+}
+
+/// Centered, moveable popup shown after closing What's new in v1.1, letting
+/// users try both featured themes (Winter Wonderland ↔ Anime · Tokyo City),
+/// toggle their snow/village or sakura/skyline effects live, or restore their
+/// previous theme in one click.
 pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     if this.whats_new.is_open() || this.welcome.is_some() {
         return None;
     }
-    if this.settings.app.theme != theme::WINTER_KEY {
+    let is_winter_theme = this.settings.app.theme == theme::WINTER_KEY;
+    let is_anime_theme = this.settings.app.theme == theme::ANIME_KEY;
+    if !is_winter_theme && !is_anime_theme {
         if this.settings.app.winter_prev_theme.take().is_some() {
             crate::settings::save(&this.settings);
-            POPUP_SHOWN_AT.set(None);
+            reset_popup_state();
         }
         return None;
     }
@@ -1347,8 +1423,24 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
         1.0
     };
 
-    let bottom_px = if this.toast.is_some() { 84.0 } else { 26.0 };
-    let slide = 14.0 * (1.0 - t);
+    let vp = window.viewport_size();
+    let vp_w = f32::from(vp.width).max(1000.0);
+    let vp_h = f32::from(vp.height).max(620.0);
+    let (pos_x, pos_y) = POPUP_POS.get().unwrap_or_else(|| {
+        let cx_pos = ((vp_w - POPUP_W) * 0.5).max(12.0);
+        let cy_pos = ((vp_h - POPUP_EST_H) * 0.5).max(super::HEADER_H + 12.0);
+        (cx_pos, cy_pos)
+    });
+    let clamped_x = pos_x.clamp(12.0, (vp_w - POPUP_W - 12.0).max(12.0));
+    let clamped_y = pos_y.clamp(super::HEADER_H + 12.0, (vp_h - 100.0).max(super::HEADER_H + 12.0));
+    let dragging = POPUP_DRAG.get().is_some();
+    let slide = if dragging { 0.0 } else { 10.0 * (1.0 - t) };
+
+    let (title_text, keep_label, page_idx, featured_name) = if is_winter_theme {
+        ("Winter Wonderland is on", "Keep Winter", "1 / 2", "Winter Wonderland")
+    } else {
+        ("Anime · Tokyo City is on", "Keep Tokyo City", "2 / 2", "Anime · Tokyo City")
+    };
 
     let swatch = |color: u32, size_px: f32| {
         div()
@@ -1360,12 +1452,89 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
             .border_color(gpui::rgba(0xffffff28))
     };
 
+    // Theme switcher bar (< Winter Wonderland / Anime · Tokyo City >)
+    let arrow_btn = |id: &'static str, ic: &'static str| {
+        icon_button(id, ic, 28.)
+            .tooltip(|_, cx| cx.new(|_| Tip("Switch theme (← / →)".into())).into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| cycle_promo_theme(this, cx)))
+    };
+
+    let switcher_row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .p(px(5.))
+        .rounded(px(11.))
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(arrow_btn("promo-theme-prev", "chevron-left"))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).truncate().child(featured_name))
+                .child(
+                    div()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(99.))
+                        .bg(theme::rgba((ACCENT << 8) | 0x22))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(ACCENT_HOVER))
+                        .child(page_idx),
+                ),
+        )
+        .child(arrow_btn("promo-theme-next", "chevron-right"));
+
+    // Live ambient effect toggles for the currently previewed theme
+    let can_animate = this.settings.app.animate();
+    let effects_box = if is_winter_theme {
+        div()
+            .p(px(4.))
+            .rounded(px(11.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(promo_toggle("promo-winter-snow", "Snowfall", this.settings.app.winter_snow, can_animate, cx, |t| {
+                t.settings.app.winter_snow = !t.settings.app.winter_snow;
+            }))
+            .child(promo_toggle("promo-winter-village", "Winter village", this.settings.app.winter_village, true, cx, |t| {
+                t.settings.app.winter_village = !t.settings.app.winter_village;
+            }))
+    } else {
+        div()
+            .p(px(4.))
+            .rounded(px(11.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(promo_toggle("promo-anime-sakura", "Falling sakura", this.settings.app.anime_sakura, can_animate, cx, |t| {
+                t.settings.app.anime_sakura = !t.settings.app.anime_sakura;
+            }))
+            .child(promo_toggle("promo-anime-skyline", "Tokyo skyline", this.settings.app.anime_skyline, true, cx, |t| {
+                t.settings.app.anime_skyline = !t.settings.app.anime_skyline;
+            }))
+    };
+
     let old_card = div()
         .flex()
         .items_center()
         .gap(px(10.))
         .px(px(12.))
-        .py(px(9.))
+        .py(px(8.))
         .rounded(px(11.))
         .bg(gpui::rgb(preview.panel))
         .border_1()
@@ -1386,8 +1555,8 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .child(div().text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(gpui::rgb(preview.text)).opacity(0.62).child("Previous theme"))
-                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::BOLD).text_color(gpui::rgb(preview.text)).truncate().child(preview.name)),
+                .child(div().text_size(px(10.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(gpui::rgb(preview.text)).opacity(0.62).child("Previous theme"))
+                .child(div().text_size(px(12.5)).font_weight(gpui::FontWeight::BOLD).text_color(gpui::rgb(preview.text)).truncate().child(preview.name)),
         )
         .child(
             div()
@@ -1395,7 +1564,7 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
                 .py(px(3.))
                 .rounded(px(99.))
                 .bg(gpui::rgba((preview.accent << 8) | 0x26))
-                .text_size(px(11.))
+                .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(gpui::rgb(preview.accent))
                 .child("Saved"),
@@ -1405,43 +1574,45 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
         .flex_1()
         .h(px(34.))
         .text_size(px(13.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| {
             if restore_previous_theme(&mut this.settings.app) {
                 crate::settings::save(&this.settings);
-                POPUP_SHOWN_AT.set(None);
+                reset_popup_state();
                 cx.notify();
             }
         }));
 
-    let keep_btn = primary("winter-promo-keep", "Keep Winter")
+    let keep_btn = primary("winter-promo-keep", keep_label)
         .h(px(34.))
         .px(px(14.))
         .text_size(px(13.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| {
             this.settings.app.winter_prev_theme = None;
             crate::settings::save(&this.settings);
-            POPUP_SHOWN_AT.set(None);
+            reset_popup_state();
             cx.notify();
         }));
 
-    let card = div()
-        .id("winter-promo-popup")
-        .absolute()
-        .bottom(px(bottom_px - slide))
-        .right(px(28.))
-        .w(px(348.))
-        .p(px(16.))
-        .rounded(px(16.))
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(BORDER_2))
-        .shadow_lg()
-        .opacity(t)
-        .occlude()
+    // Subtle top drag handle covering the header bar so the user can move the popup anywhere.
+    let drag_header = div()
+        .id("promo-drag-handle")
         .flex()
         .flex_col()
-        .gap(px(12.))
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .gap(px(10.))
+        .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let gx = f32::from(e.position.x);
+                let gy = f32::from(e.position.y);
+                POPUP_DRAG.set(Some((gx, gy, clamped_x, clamped_y)));
+                cx.notify();
+            }),
+        )
+        .child(div().flex().justify_center().child(div().w(px(36.)).h(px(4.)).rounded(px(99.)).bg(rgb(BORDER_2))))
         .child(
             div()
                 .flex()
@@ -1458,7 +1629,7 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon("sparkle", 17., rgb(ACCENT_HOVER))),
+                        .child(icon(if is_winter_theme { "snowflake" } else { "blossom" }, 19., rgb(ACCENT_HOVER))),
                 )
                 .child(
                     div()
@@ -1467,23 +1638,76 @@ pub fn promo_popup(this: &mut AppView, window: &mut Window, cx: &mut Context<App
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child("Winter Wonderland is on"))
-                        .child(div().text_size(px(12.)).line_height(px(17.)).text_color(rgb(SOFT)).child("Try out the new seasonal theme, or switch right back to your old look.")),
+                        .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child(title_text))
+                        .child(div().text_size(px(12.)).line_height(px(16.)).text_color(rgb(SOFT)).child("Use ← / → to switch featured themes, drag to move, or restore your old look.")),
                 )
                 .child(
-                    icon_button("winter-promo-close", "x", 26.).on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.app.winter_prev_theme = None;
-                        crate::settings::save(&this.settings);
-                        POPUP_SHOWN_AT.set(None);
-                        cx.notify();
-                    })),
+                    icon_button("winter-promo-close", "x", 26.)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.app.winter_prev_theme = None;
+                            crate::settings::save(&this.settings);
+                            reset_popup_state();
+                            cx.notify();
+                        })),
                 ),
-        )
+        );
+
+    let card = div()
+        .id("winter-promo-popup")
+        .absolute()
+        .left(px(clamped_x))
+        .top(px(clamped_y + slide))
+        .w(px(POPUP_W))
+        .p(px(16.))
+        .pt(px(10.))
+        .rounded(px(16.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .shadow_lg()
+        .opacity(t)
+        .occlude()
+        .flex()
+        .flex_col()
+        .gap(px(11.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(drag_header)
+        .child(switcher_row)
+        .child(effects_box)
         .child(old_card)
         .child(div().flex().items_center().gap(px(8.)).child(restore_btn).child(keep_btn))
-        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("You can toggle snowfall anytime in Settings → App → Look."));
+        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Change these anytime in Settings → App → Look."));
 
-    Some(card.into_any_element())
+    if dragging {
+        let overlay = div()
+            .id("promo-drag-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(CursorStyle::ClosedHand)
+            .on_mouse_move(cx.listener(move |_, e: &MouseMoveEvent, _, cx| {
+                let drag = POPUP_DRAG.get();
+                if let Some((gx, gy, sx, sy)) = drag {
+                    let nx = (sx + (f32::from(e.position.x) - gx)).clamp(12.0, (vp_w - POPUP_W - 12.0).max(12.0));
+                    let ny = (sy + (f32::from(e.position.y) - gy)).clamp(super::HEADER_H + 12.0, (vp_h - 100.0).max(super::HEADER_H + 12.0));
+                    POPUP_POS.set(Some((nx, ny)));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    POPUP_DRAG.set(None);
+                    cx.notify();
+                }),
+            )
+            .child(card);
+        Some(overlay.into_any_element())
+    } else {
+        Some(card.into_any_element())
+    }
 }
 
 #[cfg(test)]
@@ -1601,6 +1825,21 @@ mod tests {
         assert!(apply_whats_new_override(&mut winter_app));
         assert!(winter_app.winter_prev_theme.is_none());
         assert!(winter_app.winter_promo_applied);
+    }
+
+    #[test]
+    fn switching_between_featured_themes_keeps_saved_previous() {
+        let mut app = crate::settings::App::default();
+        app.theme = "dracula".into();
+        assert!(apply_whats_new_override(&mut app));
+        assert_eq!(app.theme, theme::WINTER_KEY);
+        assert_eq!(app.winter_prev_theme.as_ref().map(|p| p.key.as_str()), Some("dracula"));
+
+        // Switch from Winter Wonderland to Anime · Tokyo City while popup is open.
+        app.theme = theme::ANIME_KEY.into();
+        assert!(restore_previous_theme(&mut app));
+        assert_eq!(app.theme, "dracula");
+        assert!(app.winter_prev_theme.is_none());
     }
 
     #[test]

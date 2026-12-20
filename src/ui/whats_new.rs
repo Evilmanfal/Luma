@@ -86,6 +86,8 @@ fn icon_for(name: &str) -> &'static str {
         "search" => "search",
         "camera" => "camera",
         "volume" => "volume",
+        "snowflake" => "snowflake",
+        "blossom" => "blossom",
         _ => "sparkle",
     }
 }

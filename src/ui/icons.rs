@@ -23,6 +23,9 @@ fn source(name: &str) -> Option<String> {
         "play" => filled(r#"<path d="M8 5v14l11-7z"/>"#),
         // Luma's four-point star.
         "sparkle" => filled(r#"<path d="M12 1.5C12.9 8.2 15.8 11.1 22.5 12 15.8 12.9 12.9 15.8 12 22.5 11.1 15.8 8.2 12.9 1.5 12 8.2 11.1 11.1 8.2 12 1.5z"/>"#),
+        // Theme star-override glyphs shared with mark.rs.
+        "snowflake" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::SNOWFLAKE),
+        "blossom" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::BLOSSOM),
         "pause" => filled(r#"<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>"#),
         "copy" => stroke(r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>"#),
         "upload" => stroke(r#"<path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/>"#),
