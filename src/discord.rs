@@ -21,7 +21,8 @@ pub const APP_ID: &str = "1578554634153230386";
 /// address, so the version is in it: each release's is fetched again (GitHub
 /// ignores it), and a new logo shows.
 const ICON: &str = concat!("https://raw.githubusercontent.com/Evilmanfal/Luma/main/assets/luma.png?v=", env!("CARGO_PKG_VERSION"));
-const DOWNLOAD: &str = "https://github.com/Evilmanfal/Luma/releases";
+/// The "Get Luma" button: Luma's website.
+const DOWNLOAD: &str = "https://evilmanfal.github.io/Luma/";
 
 /// What the status says.
 #[derive(Clone, PartialEq, Debug)]
