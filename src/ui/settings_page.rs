@@ -179,6 +179,23 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Reports, "Bug Reports & Logs", ""),
 ];
 
+/// The icon before a section's name in the sidebar.
+fn section_icon(sec: Section) -> &'static str {
+    match sec {
+        Section::Recorder => "record",
+        Section::Audio => "mic",
+        Section::Hotkeys => "keyboard",
+        Section::AutoClip => "bolt",
+        Section::Games => "gamepad",
+        Section::Storage => "drive",
+        Section::ClipsPage => "film",
+        Section::Alerts => "bell",
+        Section::Medal => "users",
+        Section::App => "app-window",
+        Section::Reports => "bug",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HotkeyField {
     SaveClip,
@@ -523,14 +540,16 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .id(SharedString::from(format!("sec-{sec:?}")))
                 .flex()
                 .items_center()
+                .gap(px(space::MD))
                 .h(px(38.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .text_size(px(14.))
+                .px(px(space::MD))
+                .rounded(px(radius::MD))
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .when(active, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(SOFT)).hover(|s| s.bg(rgb(SURFACE))))
+                .child(super::icons::icon(section_icon(sec), 17., rgb(if active { ACCENT } else { MUTED })))
                 .child(label.to_string())
                 .active(|s| s.bg(rgb(BORDER)))
                 .on_click(cx.listener(move |this, _, _, cx| {
