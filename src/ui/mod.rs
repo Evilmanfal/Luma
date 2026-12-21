@@ -333,7 +333,7 @@ struct EditorResume {
 
 /// How long the editor keeps its clip after you've left it: going straight
 /// back doesn't have to load it again.
-const EDITOR_KEPT: Duration = Duration::from_secs(10);
+const EDITOR_KEPT: Duration = Duration::from_secs(90);
 
 /// The app's one view. It lives on while its window is closed (Luma in the
 /// tray), and a new window shows it again.
