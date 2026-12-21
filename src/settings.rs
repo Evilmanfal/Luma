@@ -204,9 +204,9 @@ pub struct Hotkey {
 impl Hotkey {
     pub const NONE: Hotkey = Hotkey { mods: 0, vk: 0 };
 
-    pub fn label(&self) -> String {
+    pub fn parts(&self) -> Vec<String> {
         if self.vk == 0 {
-            return "Not set".into();
+            return Vec::new();
         }
         let mut parts = Vec::new();
         if self.mods & 2 != 0 {
@@ -222,7 +222,14 @@ impl Hotkey {
             parts.push("Win".to_string());
         }
         parts.push(vk_name(self.vk));
-        parts.join(" + ")
+        parts
+    }
+
+    pub fn label(&self) -> String {
+        if self.vk == 0 {
+            return "Not set".into();
+        }
+        self.parts().join(" + ")
     }
 }
 

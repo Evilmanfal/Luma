@@ -323,6 +323,34 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
 fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
     let base = div().flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
     let Some(c) = clip else {
+        if !this.library.clips.is_empty() {
+            let empty_group = this.filter_group.as_ref().and_then(|g| this.library.group(g)).filter(|g| this.library.group_count(&g.id) == 0).map(|g| g.name.clone());
+            let only_group = this.filter_games.is_empty() && !this.favorites_only && !this.external_only && this.search.read(cx).text().is_empty();
+            let (heading, hint, show_clear) = if let Some(name) = empty_group.filter(|_| only_group) {
+                (format!("No clips in {name}"), "Drag clips onto its chip, or add them from a clip's menu.".to_string(), false)
+            } else {
+                ("No clips match".to_string(), "Try clearing a filter or searching for something else.".to_string(), true)
+            };
+            return base
+                .flex()
+                .flex_col()
+                .justify_end()
+                .p(px(28.))
+                .gap(px(8.))
+                .child(div().text_size(px(40.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(heading))
+                .child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(hint))
+                .when(show_clear, |d| {
+                    d.child(div().pt(px(6.)).child(button("hero-clear-filters", "Clear filters").on_click(cx.listener(|this, _, _, cx| {
+                        this.filter_games.clear();
+                        this.favorites_only = false;
+                        this.external_only = false;
+                        super::groups::clear_filter(this);
+                        this.search.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    }))))
+                })
+                .into_any_element();
+        }
         let hint = format!(
             "Press {} in a game to save the last {} seconds. Clips go to {}.",
             this.settings.hotkeys.save_clip.label(),

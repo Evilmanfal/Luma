@@ -215,6 +215,7 @@ pub(in crate::ui) fn show_setting(this: &mut AppView, sec: Section, label: &str)
     this.page = crate::ui::Page::Settings;
     this.settings_section = sec;
     this.settings_menu = None;
+    this.cancel_rebind();
     FIND.with(|x| *x.borrow_mut() = Some((label.to_string(), Instant::now(), false)));
     FIND_AT.set(None);
 }
@@ -223,6 +224,7 @@ pub(in crate::ui) fn show_setting(this: &mut AppView, sec: Section, label: &str)
 fn open_found(this: &mut AppView, f: &Found, window: &mut Window, cx: &mut Context<AppView>) {
     this.settings_section = f.section;
     this.settings_menu = None;
+    this.cancel_rebind();
     if f.section == Section::Medal {
         this.medal.load_connections(cx);
     }
@@ -275,6 +277,7 @@ pub(super) fn search_nav(this: &mut AppView, window: &mut Window, cx: &mut Conte
         // Emptied without picking a result: back to where the search began.
         if let Some((before, _)) = PREVIEW.with(|p| p.borrow_mut().take()) {
             this.settings_section = before;
+            this.cancel_rebind();
             FIND.with(|f| *f.borrow_mut() = None);
             BODY_SCROLL.with(|h| h.set_offset(gpui::Point::default()));
         }
@@ -296,6 +299,7 @@ pub(super) fn search_nav(this: &mut AppView, window: &mut Window, cx: &mut Conte
         if now != shown {
             this.settings_section = top.section;
             this.settings_menu = None;
+            this.cancel_rebind();
             if top.section == Section::Medal && shown.as_ref().map(|s| s.0) != Some(Section::Medal) {
                 this.medal.load_connections(cx);
             }

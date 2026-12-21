@@ -407,6 +407,15 @@ fn commit_custom(this: &mut AppView, id: &str, range: CustomRange, pick: &impl F
 
 /// A switch bound to a setting.
 pub(super) fn switch(id: &str, label: &str, hint: &str, on: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
+    switch_enabled(id, label, hint, on, true, cx, flip)
+}
+
+/// A switch that can be disabled when overridden by another setting:
+/// dimmed, default cursor, no click or pulse.
+fn switch_enabled(id: &str, label: &str, hint: &str, on: bool, enabled: bool, cx: &mut Context<AppView>, flip: impl Fn(&mut AppView) + 'static) -> impl IntoElement {
+    if !enabled {
+        return setting_row(label.to_string(), hint).child(knob_for("", false)).id(SharedString::from(id.to_string())).opacity(0.5);
+    }
     let key = id.to_string();
     setting_row(label.to_string(), hint).child(knob_for(id, on)).id(SharedString::from(id.to_string())).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
         // (On the line between two rows, both would get it.)
@@ -418,12 +427,21 @@ pub(super) fn switch(id: &str, label: &str, hint: &str, on: bool, cx: &mut Conte
 }
 
 impl AppView {
+    pub(crate) fn cancel_rebind(&mut self) {
+        if self.rebinding.take().is_some() {
+            self.hotkeys.cancel_capture();
+        }
+    }
+
     fn start_rebind(&mut self, field: HotkeyField, cx: &mut Context<Self>) {
         self.rebinding = Some(field);
         let rx = self.hotkeys.capture_next();
         cx.spawn(async move |this, cx| {
             if let Ok(key) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.rebinding != Some(field) {
+                        return;
+                    }
                     // Escape clears the hotkey.
                     let key = if key.vk == 0x1B { Hotkey::NONE } else { key };
                     let h = &mut this.settings.hotkeys;
@@ -463,7 +481,14 @@ pub(super) fn hotkey_row(this: &AppView, label: &str, hint: &str, field: HotkeyF
             keycaps(key).into_any_element()
         }).child(
             button(SharedString::from(format!("hk-{field:?}")), if waiting { "Cancel" } else { "Change" })
-                .on_click(cx.listener(move |this, _, _, cx| this.start_rebind(field, cx))),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.rebinding == Some(field) {
+                        this.cancel_rebind();
+                        cx.notify();
+                    } else {
+                        this.start_rebind(field, cx);
+                    }
+                })),
         ),
     )
 }
@@ -511,6 +536,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_section = sec;
                     this.settings_menu = None;
+                    this.cancel_rebind();
                     if sec == Section::Medal {
                         this.medal.load_connections(cx);
                     }
@@ -902,7 +928,7 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         .child(label)
         .child(super::icons::icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.settings_menu != Some(id) && this.just_closed_menu() {
+            if this.settings_menu != Some(id) && this.just_closed_menu(id) {
                 return;
             }
             this.settings_menu = if this.settings_menu == Some(id) { None } else { Some(id) };
@@ -934,9 +960,9 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             .border_color(rgb(BORDER_2))
             .shadow_lg()
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 this.settings_menu = None;
-                this.closed_menu();
+                this.closed_menu(id);
                 cx.notify();
             }));
         for (i, (label, value)) in options.into_iter().enumerate() {
@@ -1149,6 +1175,7 @@ fn hotkeys_card(this: &AppView, cx: &mut Context<AppView>) -> Div {
                         .child("Edit all")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings_section = Section::Hotkeys;
+                            this.cancel_rebind();
                             cx.notify();
                         })),
                 ),
@@ -1625,19 +1652,21 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     if ov.injected_overlay {
         let mut row = div().flex().flex_wrap().gap(px(6.)).pt(px(6.));
         for gm in crate::games::GAMES.iter().filter(|g| !g.anti_cheat) {
-            for exe in gm.exes {
-                let on = ov.inject_allow.iter().any(|a| a == exe);
-                let exe_s = exe.to_string();
-                row = row.child(chip(SharedString::from(format!("inj-{exe}")), gm.name.to_string(), on).on_click(cx.listener(move |this, _, _, cx| {
-                    let list = &mut this.settings.overlay.inject_allow;
-                    if let Some(i) = list.iter().position(|a| a == &exe_s) {
-                        list.remove(i);
-                    } else {
-                        list.push(exe_s.clone());
+            let on = gm.exes.iter().any(|exe| ov.inject_allow.iter().any(|a| a == exe));
+            let exes = gm.exes;
+            row = row.child(chip(SharedString::from(format!("inj-{}", gm.name)), gm.name.to_string(), on).on_click(cx.listener(move |this, _, _, cx| {
+                let list = &mut this.settings.overlay.inject_allow;
+                if exes.iter().any(|exe| list.iter().any(|a| a == exe)) {
+                    list.retain(|a| !exes.iter().any(|exe| a == exe));
+                } else {
+                    for &exe in exes {
+                        if !list.iter().any(|a| a == exe) {
+                            list.push(exe.to_string());
+                        }
                     }
-                    this.save_settings(cx);
-                })));
-            }
+                }
+                this.save_settings(cx);
+            })));
         }
         inj = inj.child(row).child(muted("Games with anti-cheat (Valorant, League, CS2, Fortnite, Apex…) can't be picked; they always use the regular overlay."));
         if let Some(n) = &this.inject_note {
@@ -1997,7 +2026,7 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
             group("Look")
                 .child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx)))
                 .when(a.theme == super::theme::WINTER_KEY, |d| {
-                    d.child(switch(
+                    d.child(switch_enabled(
                         "winter-snow",
                         "Snowfall",
                         if !a.animate() {
@@ -2006,11 +2035,10 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                             "Lightweight snow particles that settle along the bottom edge"
                         },
                         a.winter_snow && a.animate(),
+                        a.animate(),
                         cx,
                         |t| {
-                            if t.settings.app.animate() {
-                                t.settings.app.winter_snow = !t.settings.app.winter_snow;
-                            }
+                            t.settings.app.winter_snow = !t.settings.app.winter_snow;
                         },
                     ))
                     .child(switch(
@@ -2025,7 +2053,7 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                     ))
                 })
                 .when(a.theme == super::theme::ANIME_KEY, |d| {
-                    d.child(switch(
+                    d.child(switch_enabled(
                         "anime-sakura",
                         "Falling sakura",
                         if !a.animate() {
@@ -2034,11 +2062,10 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                             "Lightweight sakura petals drifting across the window"
                         },
                         a.anime_sakura && a.animate(),
+                        a.animate(),
                         cx,
                         |t| {
-                            if t.settings.app.animate() {
-                                t.settings.app.anime_sakura = !t.settings.app.anime_sakura;
-                            }
+                            t.settings.app.anime_sakura = !t.settings.app.anime_sakura;
                         },
                     ))
                     .child(switch(
@@ -2054,16 +2081,15 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                 })
                 .child(custom_theme(this, cx))
                 .child(app_icon_row(window, cx))
-                .child(switch(
+                .child(switch_enabled(
                     "animations",
                     "Animations",
                     if a.performance_mode { "Off while Performance mode is on" } else { "Switches slide, menus fade and drop open, buttons flash, clips slide in and out, and themes fade over" },
                     a.animate(),
+                    !a.performance_mode,
                     cx,
                     |t| {
-                        if !t.settings.app.performance_mode {
-                            t.settings.app.animations = !t.settings.app.animations;
-                        }
+                        t.settings.app.animations = !t.settings.app.animations;
                     },
                 )),
         )
@@ -2077,16 +2103,15 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                     cx,
                     |t| t.settings.app.performance_mode = !t.settings.app.performance_mode,
                 ))
-                .child(switch(
+                .child(switch_enabled(
                     "smoothscroll",
                     "Smooth scrolling",
                     if a.performance_mode { "Off while Performance mode is on" } else { "The mouse wheel glides instead of jumping" },
                     a.smooth_scrolling && !a.performance_mode,
+                    !a.performance_mode,
                     cx,
                     |t| {
-                        if !t.settings.app.performance_mode {
-                            t.settings.app.smooth_scrolling = !t.settings.app.smooth_scrolling;
-                        }
+                        t.settings.app.smooth_scrolling = !t.settings.app.smooth_scrolling;
                     },
                 ))
                 .child(switch("gamemode", "Disable Windows Game Mode", "Game Mode can make recordings stutter on some PCs", a.disable_game_mode, cx, |t| {
@@ -2159,7 +2184,7 @@ fn voice(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("").child(g).into_any_element()
 }
 
-fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+fn advanced(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     page("")
         .child(
             group("")
@@ -2182,7 +2207,11 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     this.notify("Settings reset", true, cx);
                 })))),
         )
-        .child(muted(format!("Luma v{} · data in {}", env!("CARGO_PKG_VERSION"), crate::paths::data_dir().display())))
+        .child(muted(if this.settings.app.streamer_mode {
+            format!("Luma v{} · data folder hidden by streamer mode", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!("Luma v{} · data in {}", env!("CARGO_PKG_VERSION"), crate::paths::data_dir().display())
+        }))
         .into_any_element()
 }
 
@@ -2190,10 +2219,10 @@ fn advanced(_this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 fn medal_app_group(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     let st = this.settings.storage.clone();
     if !crate::medal_local::installed() {
-        return group("Medal app on this PC").child(muted("The Medal app isn't installed here, so there's nothing to share with."));
+        return group("").child(muted("The Medal app isn't installed here, so there's nothing to share with."));
     }
     let from_medal = this.library.clips.iter().filter(|c| c.source == "medal").count();
-    group("Medal app on this PC")
+    group("")
         .child(switch("show-medal", "Show Medal's clips in Luma", &format!("Clips you recorded with Medal appear in your library ({from_medal} now). Their files stay in Medal's folder"), st.show_medal_clips, cx, |t| {
             t.settings.storage.show_medal_clips = !t.settings.storage.show_medal_clips
         }))

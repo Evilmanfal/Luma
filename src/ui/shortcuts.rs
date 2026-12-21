@@ -76,14 +76,22 @@ fn keycap(k: &str) -> AnyElement {
     }
 }
 
-/// A shortcut: its keys ("Ctrl+Z"; "Left / Right" for either) and what it does.
-fn line(keys: &str, what: &str) -> Div {
+/// Parses a static shortcut spec like `"Shift+Left / Shift+Right"` into
+/// alternatives (`" / "`), each a chord of trimmed keycap labels (`"+"`).
+fn parse_static(keys: &str) -> Vec<Vec<String>> {
+    keys.split(" / ")
+        .map(|alt| alt.split('+').map(|k| k.trim().to_string()).collect())
+        .collect()
+}
+
+/// A shortcut: its keycap alternatives (each a chord of keycaps) and what it does.
+fn line(alts: &[Vec<String>], what: &str) -> Div {
     let mut caps = div().flex().items_center().gap(px(4.)).flex_none();
-    for (i, alt) in keys.split(" / ").enumerate() {
+    for (i, chord) in alts.iter().enumerate() {
         if i > 0 {
             caps = caps.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("or"));
         }
-        for (j, k) in alt.split('+').enumerate() {
+        for (j, k) in chord.iter().enumerate() {
             if j > 0 {
                 caps = caps.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("+"));
             }
@@ -101,10 +109,9 @@ fn line(keys: &str, what: &str) -> Div {
 }
 
 /// The parts of the sheet: a title and its shortcuts. `page` picks which comes first.
-fn parts(this: &AppView) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
+fn parts(this: &AppView) -> Vec<(&'static str, Vec<(Vec<Vec<String>>, &'static str)>)> {
     let hk = &this.settings.hotkeys;
-    let set = |k: crate::settings::Hotkey| (k.vk != 0).then(|| k.label());
-    let mut game: Vec<(String, &'static str)> = Vec::new();
+    let mut game: Vec<(Vec<Vec<String>>, &'static str)> = Vec::new();
     for (k, what) in [
         (hk.save_clip, "Save a clip"),
         (hk.bookmark, "Bookmark a moment"),
@@ -112,11 +119,12 @@ fn parts(this: &AppView) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
         (hk.toggle_session, "Start or stop a full recording"),
         (hk.toggle_recording, "Turn recording on or off"),
     ] {
-        if let Some(label) = set(k) {
-            game.push((label, what));
+        let chord = k.parts();
+        if !chord.is_empty() {
+            game.push((vec![chord], what));
         }
     }
-    let s = |k: &str, w: &'static str| (k.to_string(), w);
+    let s = |k: &str, w: &'static str| (parse_static(k), w);
     let clips = vec![
         s("Left / Right / Up / Down", "Move between clips"),
         s("Enter", "Open the clip"),
@@ -257,4 +265,33 @@ pub fn sheet(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>)
             .child(panel)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_static;
+    use crate::settings::Hotkey;
+
+    #[test]
+    fn hotkey_parts_preserve_combos_and_symbols() {
+        // Ctrl + F10 -> ["Ctrl", "F10"] (no padding)
+        assert_eq!(Hotkey { mods: 2, vk: 0x79 }.parts(), vec!["Ctrl", "F10"]);
+        // Num + -> ["Num +"] (not split on '+')
+        assert_eq!(Hotkey { mods: 0, vk: 0x6B }.parts(), vec!["Num +"]);
+        // Ctrl + Num + -> ["Ctrl", "Num +"]
+        assert_eq!(Hotkey { mods: 2, vk: 0x6B }.parts(), vec!["Ctrl", "Num +"]);
+        // Play / Pause -> ["Play / Pause"] (not split on " / ")
+        assert_eq!(Hotkey { mods: 0, vk: 0xB3 }.parts(), vec!["Play / Pause"]);
+        // Unbound -> empty
+        assert!(Hotkey::NONE.parts().is_empty());
+    }
+
+    #[test]
+    fn parse_static_splits_alts_and_trims() {
+        assert_eq!(
+            parse_static("Shift+Left / Shift+Right"),
+            vec![vec!["Shift", "Left"], vec!["Shift", "Right"]]
+        );
+        assert_eq!(parse_static("Ctrl + F10"), vec![vec!["Ctrl", "F10"]]);
+    }
 }

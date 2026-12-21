@@ -647,6 +647,9 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
+        if let Some((task, _)) = self.export.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -704,10 +707,13 @@ fn speed_control(ed: &Editor, id: &'static str, up: bool, cx: &mut Context<AppVi
     let current = ed.speed;
     let btn = button(id, speed_label(current))
         .min_w(px(52.))
-        .when(current != 1.0, |d| d.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
+        .when(current != 1.0, |d| d.border_1().border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
         .tooltip(|_, cx| cx.new(|_| Tip("Playback speed".into())).into())
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
+            if !this.editor.as_ref().is_some_and(|e| e.speed_open) && this.just_closed_menu(id) {
+                return;
+            }
             if let Some(ed) = this.editor.as_mut() {
                 ed.speed_open = !ed.speed_open;
             }
@@ -749,10 +755,11 @@ fn speed_control(ed: &Editor, id: &'static str, up: bool, cx: &mut Context<AppVi
                     })),
             );
         }
-        let menu = menu.occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        let menu = menu.occlude().on_mouse_down_out(cx.listener(move |this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
                 ed.speed_open = false;
             }
+            this.closed_menu(id);
             cx.notify();
         }));
         let place = div().absolute().left_0();
@@ -942,6 +949,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     ..Default::default()
                 });
                 this.notify(format!("Exported {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), true, cx);
+            }
+            Err(e) if e == "cancelled" => {
+                let _ = std::fs::remove_file(out.with_extension("part.mp4"));
+                this.notify("Export cancelled", true, cx);
             }
             Err(e) => {
                 let _ = std::fs::remove_file(out.with_extension("part.mp4"));

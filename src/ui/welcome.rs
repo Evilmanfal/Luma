@@ -35,6 +35,7 @@ pub fn first_start() -> bool {
 fn close(this: &mut AppView, skipped: bool, cx: &mut Context<AppView>) {
     this.welcome = None;
     this.settings_menu = None;
+    this.cancel_rebind();
     this.settings.app.welcomed = true;
     this.save_settings(cx);
     if skipped {
@@ -46,6 +47,7 @@ fn go(this: &mut AppView, step: usize, cx: &mut Context<AppView>) {
     this.welcome = Some(step);
     this.settings_menu = None;
     this.custom_edit = None;
+    this.cancel_rebind();
     cx.notify();
 }
 

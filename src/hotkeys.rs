@@ -181,6 +181,11 @@ impl HotkeyWatcher {
         *self.capture.lock() = Some(tx);
         rx
     }
+
+    /// Disarms an in-progress key capture without binding a key.
+    pub fn cancel_capture(&self) {
+        *self.capture.lock() = None;
+    }
 }
 
 impl Drop for HotkeyWatcher {

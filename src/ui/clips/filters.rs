@@ -37,7 +37,7 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
         .child(label)
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
         .on_click(cx.listener(|this, _, window, cx| {
-            if !this.games_open && this.just_closed_menu() {
+            if !this.games_open && this.just_closed_menu("games") {
                 return;
             }
             this.games_open = !this.games_open;
@@ -58,7 +58,7 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
         let panel = if open {
             panel.on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.games_open = false;
-                this.closed_menu();
+                this.closed_menu("games");
                 cx.notify();
             }))
         } else {
@@ -238,7 +238,7 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         .child(sort.label())
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
         .on_click(cx.listener(|this, _, _, cx| {
-            if !this.view_open && this.just_closed_menu() {
+            if !this.view_open && this.just_closed_menu("view") {
                 return;
             }
             this.view_open = !this.view_open;
@@ -293,7 +293,7 @@ fn view_dropdown(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppView>)
         let panel = if open {
             panel.on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.view_open = false;
-                this.closed_menu();
+                this.closed_menu("view");
                 cx.notify();
             }))
         } else {
