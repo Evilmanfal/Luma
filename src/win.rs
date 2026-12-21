@@ -139,22 +139,23 @@ pub fn processes() -> Vec<Process> {
     out
 }
 
-/// The biggest visible top-level window of a process (its main game window),
-/// minimized ones counted at their normal size.
-pub fn main_window_of(pid: u32) -> Option<Hwnd> {
-    struct Search {
-        pid: u32,
-        best: Option<(Hwnd, i64)>,
+/// The biggest visible top-level window of each process in `pids` (single `EnumWindows` pass).
+pub fn main_windows_of(pids: &[u32]) -> std::collections::HashMap<u32, Hwnd> {
+    use std::collections::HashMap;
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    struct Search<'a> {
+        pids: &'a [u32],
+        best: HashMap<u32, (Hwnd, i64)>,
     }
     unsafe extern "system" fn cb(h: HWND, lp: isize) -> i32 {
         let s = &mut *(lp as *mut Search);
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, &mut pid);
-        if pid == s.pid && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
+        if s.pids.contains(&pid) && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
             let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             GetWindowRect(h, &mut r);
-            // Minimized (alt-tabbed out of a game): its size is a tiny title
-            // bar, so measure the size it has when it's back on screen.
             if IsIconic(h) != 0 {
                 let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
                 wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -163,15 +164,21 @@ pub fn main_window_of(pid: u32) -> Option<Hwnd> {
                 }
             }
             let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-            if area > 200 * 200 && s.best.map(|(_, a)| area > a).unwrap_or(true) {
-                s.best = Some((h as Hwnd, area));
+            if area > 200 * 200 && s.best.get(&pid).map(|(_, a)| area > *a).unwrap_or(true) {
+                s.best.insert(pid, (h as Hwnd, area));
             }
         }
         1
     }
-    let mut s = Search { pid, best: None };
+    let mut s = Search { pids, best: HashMap::new() };
     unsafe { EnumWindows(Some(cb), &mut s as *mut Search as isize) };
-    s.best.map(|(h, _)| h)
+    s.best.into_iter().map(|(pid, (h, _))| (pid, h)).collect()
+}
+
+/// The biggest visible top-level window of a process (its main game window),
+/// minimized ones counted at their normal size.
+pub fn main_window_of(pid: u32) -> Option<Hwnd> {
+    main_windows_of(&[pid]).remove(&pid)
 }
 
 /// The monitor rectangle a window is on: (x, y, w, h).

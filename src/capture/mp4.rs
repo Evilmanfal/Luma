@@ -114,38 +114,42 @@ impl Track {
     }
 }
 
-/// Where each NAL unit in `data` is (without its start code). None when it
-/// doesn't begin with one.
-fn nal_units(data: &[u8]) -> Option<Vec<(usize, usize)>> {
-    let mut starts = Vec::new();
+/// Calls `f(from, to)` for each NAL unit in `data` (without its start code).
+/// Returns `false` when `data` doesn't begin with a start code. Zero allocations.
+fn for_each_nal(data: &[u8], mut f: impl FnMut(usize, usize) -> Result<()>) -> Result<bool> {
+    let len = data.len();
     let mut i = 0;
-    while i + 2 < data.len() {
-        // (Most bytes are looked at once in three.)
-        match data[i + 2] {
-            0 => i += 1,
-            1 if data[i] == 0 && data[i + 1] == 0 => {
-                starts.push(i);
-                i += 3;
+    let find_start = |mut i: usize| -> Option<usize> {
+        while i + 2 < len {
+            match data[i + 2] {
+                0 => i += 1,
+                1 if data[i] == 0 && data[i + 1] == 0 => return Some(i),
+                _ => i += 3,
             }
-            _ => i += 3,
         }
+        None
+    };
+    let Some(mut cur) = find_start(i) else { return Ok(false) };
+    if data[..cur].iter().any(|&b| b != 0) {
+        return Ok(false);
     }
-    if starts.first().is_none_or(|&s| data[..s].iter().any(|b| *b != 0)) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (k, &s) in starts.iter().enumerate() {
-        let from = s + 3;
-        let mut to = starts.get(k + 1).copied().unwrap_or(data.len());
+    loop {
+        let from = cur + 3;
+        i = from;
+        let next = find_start(i);
+        let mut to = next.unwrap_or(len);
         // Zeros after a unit belong to the next start code (or pad it).
         while to > from && data[to - 1] == 0 {
             to -= 1;
         }
         if to > from {
-            out.push((from, to));
+            f(from, to)?;
+        }
+        match next {
+            Some(n) => cur = n,
+            None => return Ok(true),
         }
     }
-    Some(out)
 }
 
 /// Whether a unit describes the stream rather than a picture. Those are in the
@@ -169,12 +173,16 @@ fn put(out: &mut impl Write, data: &[u8], codec: Option<Codec>) -> Result<u32> {
         }
         // H.264 and HEVC: each unit's length before it, not a start code.
         Some(codec) => {
-            for (a, b) in nal_units(data).context("a picture without start codes")? {
+            let ok = for_each_nal(data, |a, b| {
                 if !describes(codec, &data[a..b]) {
                     out.write_all(&((b - a) as u32).to_be_bytes())?;
                     out.write_all(&data[a..b])?;
                     size += 4 + b - a;
                 }
+                Ok(())
+            })?;
+            if !ok {
+                return Err(anyhow!("a picture without start codes"));
             }
         }
     }
@@ -493,9 +501,14 @@ mod tests {
     #[test]
     fn finds_units() {
         let data = [0, 0, 0, 1, 0x67, 5, 0, 0, 1, 0x68, 0, 0, 3, 1, 0, 0, 0, 1, 0x65, 9, 9];
-        let units: Vec<&[u8]> = nal_units(&data).unwrap().into_iter().map(|(a, b)| &data[a..b]).collect();
+        let mut units: Vec<&[u8]> = Vec::new();
+        assert!(for_each_nal(&data, |a, b| {
+            units.push(&data[a..b]);
+            Ok(())
+        })
+        .unwrap());
         assert_eq!(units, [&[0x67, 5][..], &[0x68, 0, 0, 3, 1], &[0x65, 9, 9]]);
-        assert!(nal_units(&[0, 0, 0, 2, 0x65, 1]).is_none(), "lengths, not start codes");
+        assert!(!for_each_nal(&[0, 0, 0, 2, 0x65, 1], |_, _| Ok(())).unwrap(), "lengths, not start codes");
         let mut out = Vec::new();
         assert_eq!(put(&mut out, &data, Some(Codec::H264)).unwrap() as usize, out.len());
         // (Only the picture: the first two describe the stream.)

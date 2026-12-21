@@ -9,7 +9,7 @@
 //! closely enough counts as a kill.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ pub fn kill_region(game: &str) -> (f32, f32, f32, f32) {
 
 /// Set by the "teach" hotkey: the next probe becomes an example.
 pub static TEACH: AtomicBool = AtomicBool::new(false);
+/// Bumped whenever templates are added or cleared so `vision::run` skips periodic disk reads.
+static TEMPLATES_GEN: AtomicU64 = AtomicU64::new(0);
 /// Last teach result for the UI.
 pub static LAST_TEACH: Mutex<Option<String>> = Mutex::new(None);
 
@@ -56,6 +58,7 @@ pub fn template_count(game: &str) -> usize {
 
 pub fn clear_templates(game: &str) {
     let _ = std::fs::remove_dir_all(templates_dir(game));
+    TEMPLATES_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// BGRA region → small grayscale vector, mean 0 / unit length (for correlation).
@@ -125,23 +128,40 @@ fn save_template(game: &str, bgra: &[u8], w: u32, h: u32) -> Result<PathBuf, Str
     let gray: Vec<u8> = small_gray(bgra, w, h).into_iter().map(|v| v.clamp(0.0, 255.0) as u8).collect();
     let path = templates_dir(game).join(format!("{}.png", crate::paths::unix_now()));
     image::save_buffer(&path, &gray, TW as u32, TH as u32, image::ColorType::L8).map_err(|e| e.to_string())?;
+    TEMPLATES_GEN.fetch_add(1, Ordering::Relaxed);
     Ok(path)
 }
 
 pub fn run(game: String, tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicBool>, shared: Arc<VideoShared>) {
     let region = kill_region(&game);
-    shared.probe_regions.lock().push(region);
     let mut templates = load_templates(&game);
+    let mut seen_gen = TEMPLATES_GEN.load(Ordering::Relaxed);
+    let mut probing = false;
+    let set_probing = |on: bool, probing: &mut bool| {
+        if on && !*probing {
+            shared.probe_regions.lock().push(region);
+            *probing = true;
+        } else if !on && *probing {
+            shared.probe_regions.lock().retain(|r| *r != region);
+            *probing = false;
+        }
+    };
     let mut last_hit: Option<Instant> = None;
     let mut was_matching = false;
     let mut last_probe_time = 0i64;
-    let mut reload_at = Instant::now() + Duration::from_secs(5);
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(100));
-        if Instant::now() > reload_at {
+        let gen = TEMPLATES_GEN.load(Ordering::Relaxed);
+        if gen != seen_gen {
+            seen_gen = gen;
             templates = load_templates(&game);
-            reload_at = Instant::now() + Duration::from_secs(5);
         }
+        let want_probe = !templates.is_empty() || TEACH.load(Ordering::Relaxed);
+        set_probing(want_probe, &mut probing);
+        if !want_probe {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(100));
         let probe = {
             let p = shared.probes.lock();
             match p.as_ref() {
@@ -159,6 +179,7 @@ pub fn run(game: String, tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicB
         if TEACH.swap(false, Ordering::Relaxed) {
             let msg = match save_template(&game, &px, w, h) {
                 Ok(_) => {
+                    seen_gen = TEMPLATES_GEN.load(Ordering::Relaxed);
                     templates = load_templates(&game);
                     format!("Learned a kill notice for {game} ({} examples)", templates.len())
                 }
@@ -182,7 +203,7 @@ pub fn run(game: String, tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicB
         }
         was_matching = matching;
     }
-    shared.probe_regions.lock().retain(|r| *r != region);
+    set_probing(false, &mut probing);
 }
 
 #[cfg(test)]

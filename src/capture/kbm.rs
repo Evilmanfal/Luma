@@ -19,7 +19,6 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows_numerics::Vector2;
 
 use super::d3d::{texture_size, Gpu};
-use super::inputs;
 
 /// What's printed on a key.
 #[derive(Clone, Copy)]
@@ -47,6 +46,12 @@ const ROWS: &[&[Key]] = &[
 /// Medal's "held" blue.
 const BLUE: u32 = 0x1f52e0;
 
+struct CachedGeo {
+    key: (u32, u32, u8),
+    arrow: ID2D1PathGeometry1,
+    body: ID2D1PathGeometry1,
+}
+
 pub struct KbmOverlay {
     factory: ID2D1Factory1,
     dc: ID2D1DeviceContext,
@@ -55,6 +60,10 @@ pub struct KbmOverlay {
     text_size: f32,
     /// The frame texture Direct2D draws into, with its D2D target (rebuilt when the texture changes).
     target: Option<(ID3D11Texture2D, ID2D1Bitmap1)>,
+    /// Pre-encoded UTF-16 labels indexed by (row, col) to avoid per-frame allocations.
+    labels: Vec<Vec<Option<Vec<u16>>>>,
+    /// Cached D2D path geometries (Shift arrow & mouse body) for `(fw, fh, corner)`.
+    geo: Option<CachedGeo>,
     fill: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     white: ID2D1SolidColorBrush,
@@ -88,6 +97,17 @@ impl KbmOverlay {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = Self::text_format(&dw, 15.0)?;
             let brush = |rgb: u32, a: f32| dc.CreateSolidColorBrush(&color(rgb, a), None);
+            let labels = ROWS
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&(cap, _, _)| match cap {
+                            Cap::Text(t) => Some(t.encode_utf16().collect()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
             Ok(KbmOverlay {
                 fill: brush(0x111113, 0.8)?,
                 line: brush(0xffffff, 0.95)?,
@@ -99,6 +119,8 @@ impl KbmOverlay {
                 text_size: 15.0,
                 dw,
                 target: None,
+                labels,
+                geo: None,
             })
         }
     }
@@ -132,10 +154,9 @@ impl KbmOverlay {
     }
 
     /// Draws the overlay onto `tex` (a BGRA frame) in `corner`
-    /// (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
-    pub fn draw(&mut self, tex: &ID3D11Texture2D, corner: u8) -> Result<()> {
+    /// (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right) with `held`.
+    pub fn draw(&mut self, tex: &ID3D11Texture2D, corner: u8, held: &[bool; 256]) -> Result<()> {
         let (fw, fh) = texture_size(tex);
-        let held = inputs::snapshot();
         unsafe {
             if self.target.as_ref().map(|(t, _)| t != tex).unwrap_or(true) {
                 let surface: IDXGISurface = tex.cast()?;
@@ -171,11 +192,37 @@ impl KbmOverlay {
                 3 => (fw as f32 - margin - total_w, fh as f32 - margin - kb_h),
                 _ => (margin, fh as f32 - margin - kb_h),
             };
+            let mx = x0 + kb_w + mouse_gap;
+            let mh = 4.55 * u;
+            let my = y0 + (kb_h - mh) * 0.4;
+            let mid = mx + mouse_w / 2.0;
+            let split = my + mh * 0.42;
             let size = (15.0 * s).max(7.0);
             if (size - self.text_size).abs() > 0.1 {
                 self.text = Self::text_format(&self.dw, size)?;
                 self.text_size = size;
             }
+            if self.geo.as_ref().map(|g| g.key != (fw, fh, corner)).unwrap_or(true) {
+                let arrow_w = key_w(2.15);
+                let acx = x0 + arrow_w / 2.0;
+                let acy = y0 + 3.0 * (u + gap) + u / 2.0;
+                let arrow = self.path(
+                    pt(acx, acy - 0.25 * u),
+                    &[&[pt(acx + 0.25 * u, acy)], &[pt(acx + 0.11 * u, acy)], &[pt(acx + 0.11 * u, acy + 0.22 * u)], &[pt(acx - 0.11 * u, acy + 0.22 * u)], &[pt(acx - 0.11 * u, acy)], &[pt(acx - 0.25 * u, acy)]],
+                )?;
+                let k = 0.55;
+                let body = self.path(
+                    pt(mx, split),
+                    &[
+                        &[pt(mx, my + (split - my) * (1.0 - k)), pt(mid - mouse_w / 2.0 * k, my), pt(mid, my)],
+                        &[pt(mid + mouse_w / 2.0 * k, my), pt(mx + mouse_w, my + (split - my) * (1.0 - k)), pt(mx + mouse_w, split)],
+                        &[pt(mx + mouse_w, my + mh * 0.66)],
+                        &[pt(mx + mouse_w, my + mh * 1.02), pt(mx, my + mh * 1.02), pt(mx, my + mh * 0.66)],
+                    ],
+                )?;
+                self.geo = Some(CachedGeo { key: (fw, fh, corner), arrow, body });
+            }
+            let geo = self.geo.as_ref().unwrap();
 
             let (_, bmp) = self.target.as_ref().unwrap();
             self.dc.SetTarget(bmp);
@@ -183,9 +230,9 @@ impl KbmOverlay {
 
             // Keyboard.
             let mut y = y0;
-            for row in ROWS {
+            for (ri, row) in ROWS.iter().enumerate() {
                 let mut x = x0;
-                for &(cap, vk, width) in *row {
+                for (ci, &(cap, vk, width)) in row.iter().enumerate() {
                     let w = key_w(width);
                     let r = rrect(x, y, x + w, y + u, radius);
                     let lit = held[vk as usize];
@@ -193,9 +240,10 @@ impl KbmOverlay {
                     self.dc.DrawRoundedRectangle(&r, &self.line, stroke, None);
                     let (cx, cy) = (x + w / 2.0, y + u / 2.0);
                     match cap {
-                        Cap::Text(t) => {
-                            let text: Vec<u16> = t.encode_utf16().collect();
-                            self.dc.DrawText(&text, &self.text, &r.rect, &self.white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        Cap::Text(_) => {
+                            if let Some(text) = self.labels.get(ri).and_then(|r| r.get(ci)).and_then(|t| t.as_deref()) {
+                                self.dc.DrawText(text, &self.text, &r.rect, &self.white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            }
                         }
                         Cap::Lock => {
                             // Shackle, then the body over its lower half.
@@ -204,11 +252,7 @@ impl KbmOverlay {
                             self.dc.FillRoundedRectangle(&rrect(cx - 0.21 * u, cy - 0.06 * u, cx + 0.21 * u, cy + 0.24 * u, 2.0 * s), &self.white);
                         }
                         Cap::Arrow => {
-                            let a = self.path(
-                                pt(cx, cy - 0.25 * u),
-                                &[&[pt(cx + 0.25 * u, cy)], &[pt(cx + 0.11 * u, cy)], &[pt(cx + 0.11 * u, cy + 0.22 * u)], &[pt(cx - 0.11 * u, cy + 0.22 * u)], &[pt(cx - 0.11 * u, cy)], &[pt(cx - 0.25 * u, cy)]],
-                            )?;
-                            self.dc.FillGeometry(&a, &self.white, None);
+                            self.dc.FillGeometry(&geo.arrow, &self.white, None);
                         }
                         Cap::Blank => {}
                     }
@@ -219,31 +263,16 @@ impl KbmOverlay {
 
             // Mouse: an egg-shaped body, two top buttons split down the middle,
             // a pill-shaped wheel where they meet the body, two side buttons on the left.
-            let mx = x0 + kb_w + mouse_gap;
-            let mh = 4.55 * u;
-            let my = y0 + (kb_h - mh) * 0.4;
-            let mid = mx + mouse_w / 2.0;
-            let split = my + mh * 0.42;
-            let k = 0.55; // how square the curves are
-            let body = self.path(
-                pt(mx, split),
-                &[
-                    &[pt(mx, my + (split - my) * (1.0 - k)), pt(mid - mouse_w / 2.0 * k, my), pt(mid, my)],
-                    &[pt(mid + mouse_w / 2.0 * k, my), pt(mx + mouse_w, my + (split - my) * (1.0 - k)), pt(mx + mouse_w, split)],
-                    &[pt(mx + mouse_w, my + mh * 0.66)],
-                    &[pt(mx + mouse_w, my + mh * 1.02), pt(mx, my + mh * 1.02), pt(mx, my + mh * 0.66)],
-                ],
-            )?;
-            self.dc.FillGeometry(&body, &self.fill, None);
+            self.dc.FillGeometry(&geo.body, &self.fill, None);
             // Held buttons: the body's top half on that side, in blue.
             for (vk, l, r) in [(0x01usize, mx, mid), (0x02usize, mid, mx + mouse_w)] {
                 if held[vk] {
                     self.dc.PushAxisAlignedClip(&rect(l, my, r, split), D2D1_ANTIALIAS_MODE_ALIASED);
-                    self.dc.FillGeometry(&body, &self.blue, None);
+                    self.dc.FillGeometry(&geo.body, &self.blue, None);
                     self.dc.PopAxisAlignedClip();
                 }
             }
-            self.dc.DrawGeometry(&body, &self.line, stroke, None);
+            self.dc.DrawGeometry(&geo.body, &self.line, stroke, None);
             // Where the buttons meet the body, and the gap between the two buttons.
             self.dc.FillRectangle(&rect(mx, split - stroke / 2.0, mx + mouse_w, split + stroke / 2.0), &self.line);
             let notch = 0.07 * u;

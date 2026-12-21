@@ -663,7 +663,8 @@ const FADE_OUT: f32 = 0.3;
 
 fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_enabled: bool, mut corner: u32) {
     let hwnd = create_window();
-    let shared = Shared::open();
+    // Opened lazily only after the in-game hook is injected (saves 409 KB when unused).
+    let mut shared: Option<Shared> = None;
     let mut live: Option<Live> = None;
     loop {
         // Pump this thread's window messages.
@@ -716,6 +717,9 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
         if disconnected {
             break;
         }
+        if shared.is_none() && SHARED_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+            shared = Shared::open();
+        }
         if let Some(l) = live.as_mut() {
             let now = Instant::now();
             if now >= l.until {
@@ -762,6 +766,7 @@ pub fn inject_blocked(game: &crate::games::RunningGame, allow: &[String]) -> Opt
     None
 }
 
+static SHARED_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static INJECTED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
 
 /// The in-game overlay DLL, built into luma.exe (see build.rs).
@@ -807,6 +812,7 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
     if INJECTED.lock().contains(&pid) {
         return Ok(());
     }
+    SHARED_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let dll = hook_dll_path()?;
     let path = wide(&dll.to_string_lossy());
     unsafe {

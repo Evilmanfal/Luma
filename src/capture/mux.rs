@@ -72,8 +72,16 @@ fn write_directly(tmp: &Path, clip: &ClipData) -> Result<()> {
 
 /// Windows' writer's descriptions of these tracks: the file it makes of the
 /// first picture (a keyframe) and a bit of sound each. Beside `path`, for a
-/// moment.
+/// moment. Cached by `(video, audio)` formats to skip MF startup on every clip.
 pub fn sample(path: &Path, video: &StreamFormat, first: &Packet, audio: &[(StreamFormat, &'static str)]) -> Result<Vec<u8>> {
+    use parking_lot::Mutex;
+    type SampleCache = Mutex<Vec<(StreamFormat, Vec<StreamFormat>, Vec<u8>)>>;
+    static CACHE: std::sync::OnceLock<SampleCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let audio_fmts: Vec<StreamFormat> = audio.iter().map(|(f, _)| f.clone()).collect();
+    if let Some((_, _, bytes)) = cache.lock().iter().find(|(v, a, _)| v == video && a == &audio_fmts) {
+        return Ok(bytes.clone());
+    }
     let twice = |p: &Packet| (0..2).map(|i| Packet { time: i * p.dur.max(1), ..p.clone() }).collect::<Vec<_>>();
     // (What's in it doesn't matter: sound is described by its format.)
     let sound = Packet { data: Data::copy_from(&[0x21, 0x10, 4, 0x60, 0x8c, 0x1c]), time: 0, dur: SEC * 1024 / 48_000, key: true };
@@ -85,13 +93,24 @@ pub fn sample(path: &Path, video: &StreamFormat, first: &Packet, audio: &[(Strea
     };
     // (Ends in ".part.mp4": the clips folder's scan leaves those alone.)
     let file = path.with_extension("sample.part.mp4");
-    let sample = write_by_windows(&file, &moment).and_then(|_| Ok(std::fs::read(&file)?));
+    let sample = write_by_windows_inner(&file, &moment, false).and_then(|_| Ok(std::fs::read(&file)?));
     let _ = std::fs::remove_file(&file);
+    if let Ok(ref bytes) = sample {
+        let mut g = cache.lock();
+        if g.len() >= 8 {
+            g.remove(0);
+        }
+        g.push((video.clone(), audio_fmts, bytes.clone()));
+    }
     sample
 }
 
 /// Writes `clip` to `tmp` with Media Foundation's sink writer, in pass-through.
 pub fn write_by_windows(tmp: &Path, clip: &ClipData) -> Result<()> {
+    write_by_windows_inner(tmp, clip, true)
+}
+
+fn write_by_windows_inner(tmp: &Path, clip: &ClipData, name_tracks: bool) -> Result<()> {
     unsafe {
         let attrs = {
             let mut a = None;
@@ -141,9 +160,11 @@ pub fn write_by_windows(tmp: &Path, clip: &ClipData) -> Result<()> {
         }
         writer.Finalize().context("finish MP4")?;
     }
-    let names: Vec<&str> = clip.audio.iter().map(|(_, _, n)| *n).collect();
-    if let Err(e) = name_audio_tracks(tmp, &names) {
-        crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+    if name_tracks {
+        let names: Vec<&str> = clip.audio.iter().map(|(_, _, n)| *n).collect();
+        if let Err(e) = name_audio_tracks(tmp, &names) {
+            crate::paths::log(format!("couldn't name the audio tracks: {e:#}"));
+        }
     }
     Ok(())
 }

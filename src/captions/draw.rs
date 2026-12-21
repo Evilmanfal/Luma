@@ -109,14 +109,30 @@ fn wrap(text: &str, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
         rows
     };
     let full = fill(usize::MAX);
+    if full.len() <= 1 {
+        return full;
+    }
     let letters = text.chars().count();
-    (letters / full.len()..letters).map(fill).find(|r| r.len() == full.len()).unwrap_or(full)
+    let (mut lo, mut hi) = (letters / full.len(), letters);
+    let mut best = full.clone();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let r = fill(mid);
+        if r.len() == full.len() {
+            best = r;
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    best
 }
 
 struct Font {
     dc: HDC,
     font: HFONT,
     old: HGDIOBJ,
+    utf16_buf: std::cell::RefCell<Vec<u16>>,
 }
 
 impl Font {
@@ -130,12 +146,14 @@ impl Font {
             let old = SelectObject(dc, font as _);
             // A little air between letters, which the dark edge takes up.
             SetTextCharacterExtra(dc, (size * 0.03).round() as i32);
-            Font { dc, font, old }
+            Font { dc, font, old, utf16_buf: std::cell::RefCell::new(Vec::new()) }
         }
     }
 
     fn width(&self, s: &str) -> i32 {
-        let t: Vec<u16> = s.encode_utf16().collect();
+        let mut t = self.utf16_buf.borrow_mut();
+        t.clear();
+        t.extend(s.encode_utf16());
         let mut sz = SIZE { cx: 0, cy: 0 };
         unsafe { GetTextExtentPoint32W(self.dc, t.as_ptr(), t.len() as i32, &mut sz) };
         sz.cx

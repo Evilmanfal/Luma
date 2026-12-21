@@ -216,6 +216,9 @@ pub struct Library {
     /// `sync_folders`): the External filter has them as well.
     #[serde(skip)]
     also_external: std::collections::HashSet<PathBuf>,
+    /// Monotonic counter bumped whenever the library changes (for UI caches).
+    #[serde(skip)]
+    pub version: u64,
 }
 
 fn index_path() -> PathBuf {
@@ -230,7 +233,8 @@ impl Library {
         std::fs::read(index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    pub fn save(&self) {
+    pub fn save(&mut self) {
+        self.version = self.version.wrapping_add(1);
         #[derive(Serialize)]
         struct Saved<'a> {
             clips: Vec<&'a Clip>,
@@ -293,6 +297,7 @@ impl Library {
         }
         self.clips = known.into_values().collect();
         self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Shows the clips kept for the added folders `dirs` straight away (Luma
@@ -302,6 +307,7 @@ impl Library {
         self.away = away;
         self.clips.extend(shown);
         self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Whether the clip's file is in an added folder: shown from there, or
@@ -358,6 +364,7 @@ impl Library {
         }
         if changed {
             self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+            self.version = self.version.wrapping_add(1);
         }
         changed
     }
@@ -643,6 +650,7 @@ impl Library {
         }
         if changed {
             self.clips.sort_by(|a, b| b.created.cmp(&a.created));
+            self.version = self.version.wrapping_add(1);
         }
         changed
     }
@@ -667,7 +675,11 @@ impl Library {
     pub fn drop_medal(&mut self) -> bool {
         let n = self.clips.len();
         self.clips.retain(|c| c.source != "medal");
-        n != self.clips.len()
+        let changed = n != self.clips.len();
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// Space used by Luma's own clips (not the Medal app's or an added folder's).

@@ -272,8 +272,9 @@ fn run(ask: &Ask, sound: &[(usize, Vec<f32>)], gpu: bool, progress: &AtomicU32, 
         for (k, s) in sound {
             input.write_all(&(*k as u32).to_le_bytes())?;
             input.write_all(&(s.len() as u32).to_le_bytes())?;
-            let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-            input.write_all(&bytes)?;
+            // Windows is always little-endian: write the f32 slice directly with no duplicate Vec<u8>.
+            let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * std::mem::size_of::<f32>()) };
+            input.write_all(bytes)?;
         }
         input.write_all(&u32::MAX.to_le_bytes())?;
         input.flush()

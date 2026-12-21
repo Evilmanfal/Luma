@@ -13,11 +13,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
     bounds, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size, Context, Corners, CursorStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Path,
-    PathBuilder, Pixels, Window,
+    PathBuilder, Pixels, RenderImage, Window,
 };
 
 use super::theme::{self, rgb, ACCENT, BORDER_2, MUTED, PANEL, PANEL_2, SOFT, TEXT};
@@ -654,7 +655,8 @@ impl SakuraState {
         }
         self.ensure_drift_mesh(origin_x, base_y, w);
 
-        // 1. Falling notched sakura petals (depth-layered with 3D tumble).
+        // 1. Falling notched sakura petals (depth-layered from pre-rasterized sprite atlas).
+        let atlas = petal_atlas();
         for p in &self.petals {
             let cx = origin_x + p.x * w;
             let cy = origin_y + p.y;
@@ -663,10 +665,11 @@ impl SakuraState {
             }
             let sz = 4.2 + 4.4 * p.z;
             let a = (0.34 + 0.56 * p.z) * alpha_scale;
-            let scale_x = 0.42 + 0.58 * p.tumble.cos().abs();
-            if let Some(path) = build_petal_path(cx, cy, sz, scale_x, p.angle) {
-                window.paint_path(path, with_alpha(p.shade, a));
+            if a <= 0.02 {
+                continue;
             }
+            let scale_x = 0.42 + 0.58 * p.tumble.cos().abs();
+            paint_petal_sprite(window, atlas, cx, cy, sz, scale_x, p.angle, p.shade, a);
         }
 
         // 2. If docked, paint the folding fan behind the front petal drift rim.
@@ -749,7 +752,7 @@ impl SakuraState {
             }
         }
 
-        // 5. Buoyant swirling gust petals lifted off the bottom drift.
+        // 5. Buoyant swirling gust petals lifted off the bottom drift (from pre-rasterized sprite atlas).
         for g in &self.gust_petals {
             let fade = (1.0 - (g.life / g.max_life).powi(2)).clamp(0.0, 1.0);
             let a = fade * 0.92 * alpha_scale;
@@ -757,9 +760,7 @@ impl SakuraState {
                 continue;
             }
             let scale_x = 0.38 + 0.62 * g.tumble.cos().abs();
-            if let Some(path) = build_petal_path(origin_x + g.x, origin_y + g.y, g.size, scale_x, g.angle) {
-                window.paint_path(path, with_alpha(g.shade, a));
-            }
+            paint_petal_sprite(window, atlas, origin_x + g.x, origin_y + g.y, g.size, scale_x, g.angle, g.shade, a);
         }
 
         // 6. Held or tossed pixel-art Sakura Folding Fan (Sensu).
@@ -869,6 +870,112 @@ fn paint_pixel_sprite(window: &mut Window, sprite: &[&[u8; 16]; 16], x: f32, y: 
             window.paint_quad(fill(bounds(point(px(rx), px(ry)), size(px(rw), px(rh))), with_alpha(color, alpha)));
         }
     }
+}
+
+/// Pre-rasterized notched sakura petal sprite atlas: eliminates per-frame `lyon`
+/// Bézier tessellation (~1,140–8,000 path builds/sec).
+const ATLAS_ANGLES: usize = 12;
+const ATLAS_TUMBLES: [f32; 2] = [0.55, 1.0];
+const ATLAS_ALPHAS: [f32; 3] = [0.42, 0.68, 0.92];
+const ATLAS_PX: u32 = 24;
+
+fn petal_atlas() -> Option<&'static Arc<RenderImage>> {
+    static ATLAS: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    ATLAS.get_or_init(|| {
+        // Sample the exact notched sakura petal polyline (in local units matching `build_petal_path`).
+        let poly = petal_polyline();
+        let n = ATLAS_PX as usize;
+        let half = n as f32 * 0.5;
+        let unit_px = n as f32 * 0.43; // fits ±1.0 with AA margin
+        let mut frames = Vec::with_capacity(PETAL_SHADES.len() * ATLAS_ALPHAS.len() * ATLAS_TUMBLES.len() * ATLAS_ANGLES);
+        for &shade in &PETAL_SHADES {
+            let r = ((shade >> 16) & 0xff) as u8;
+            let g = ((shade >> 8) & 0xff) as u8;
+            let b = (shade & 0xff) as u8;
+            for &alpha in &ATLAS_ALPHAS {
+                for &sx in &ATLAS_TUMBLES {
+                    for ai in 0..ATLAS_ANGLES {
+                        let angle = ai as f32 * std::f32::consts::TAU / ATLAS_ANGLES as f32;
+                        let (sa, ca) = angle.sin_cos();
+                        let mut buf = image::RgbaImage::new(ATLAS_PX, ATLAS_PX);
+                        for py in 0..n {
+                            for px_i in 0..n {
+                                // 2x2 supersampling for crisp anti-aliased edges.
+                                let mut hits = 0u32;
+                                for sy_o in [0.25f32, 0.75] {
+                                    for sx_o in [0.25f32, 0.75] {
+                                        let dx = (px_i as f32 + sx_o - half) / unit_px;
+                                        let dy = (py as f32 + sy_o - half) / unit_px;
+                                        // Inverse rotate, then un-foreshorten X.
+                                        let lx = (dx * ca + dy * sa) / sx;
+                                        let ly = -dx * sa + dy * ca;
+                                        if point_in_poly(lx, ly, &poly) {
+                                            hits += 1;
+                                        }
+                                    }
+                                }
+                                if hits > 0 {
+                                    let a = (alpha * hits as f32 / 4.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    // GPUI RenderImage expects straight BGRA.
+                                    buf.put_pixel(px_i as u32, py as u32, image::Rgba([b, g, r, a]));
+                                }
+                            }
+                        }
+                        frames.push(image::Frame::new(buf));
+                    }
+                }
+            }
+        }
+        Some(Arc::new(RenderImage::new(frames)))
+    }).as_ref()
+}
+
+fn petal_polyline() -> Vec<(f32, f32)> {
+    let quad = |p0: (f32, f32), c: (f32, f32), p1: (f32, f32), out: &mut Vec<(f32, f32)>| {
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let u = 1.0 - t;
+            out.push((u * u * p0.0 + 2.0 * u * t * c.0 + t * t * p1.0, u * u * p0.1 + 2.0 * u * t * c.1 + t * t * p1.1));
+        }
+    };
+    let mut pts = vec![(0.0, 0.92)];
+    quad((0.0, 0.92), (-0.98, 0.16), (-0.56, -0.58), &mut pts);
+    pts.push((0.0, -0.26));
+    pts.push((0.56, -0.58));
+    quad((0.56, -0.58), (0.98, 0.16), (0.0, 0.92), &mut pts);
+    pts
+}
+
+fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn paint_petal_sprite(window: &mut Window, atlas: Option<&'static Arc<RenderImage>>, cx: f32, cy: f32, sz: f32, scale_x: f32, angle: f32, shade: u32, alpha: f32) {
+    let Some(atlas) = atlas else {
+        if let Some(path) = build_petal_path(cx, cy, sz, scale_x, angle) {
+            window.paint_path(path, with_alpha(shade, alpha));
+        }
+        return;
+    };
+    let si = PETAL_SHADES.iter().position(|&s| s == shade).unwrap_or(0);
+    let ai = if alpha < 0.55 { 0 } else if alpha < 0.80 { 1 } else { 2 };
+    let ti = if scale_x < 0.77 { 0 } else { 1 };
+    let ang_norm = angle.rem_euclid(std::f32::consts::TAU);
+    let ri = ((ang_norm / std::f32::consts::TAU * ATLAS_ANGLES as f32).round() as usize) % ATLAS_ANGLES;
+    let frame_idx = ((si * ATLAS_ALPHAS.len() + ai) * ATLAS_TUMBLES.len() + ti) * ATLAS_ANGLES + ri;
+    let draw_sz = sz * 2.35;
+    let b = bounds(point(px(cx - draw_sz * 0.5), px(cy - draw_sz * 0.5)), size(px(draw_sz), px(draw_sz)));
+    let _ = window.paint_image(b, Corners::all(px(0.)), atlas.clone(), frame_idx, false);
 }
 
 /// Builds a rotated, flutter-foreshortened notched sakura petal path.

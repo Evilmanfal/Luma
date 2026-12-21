@@ -35,7 +35,7 @@ pub struct Track {
     overflowed: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamFormat {
     Video { codec: crate::settings::Codec, width: u32, height: u32, fps: u32, bitrate: u32, seq_header: Vec<u8> },
     Aac { rate: u32, channels: u32, bitrate: u32, user_data: Vec<u8> },

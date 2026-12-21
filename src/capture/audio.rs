@@ -333,6 +333,7 @@ struct Output {
     /// Where it goes in the replay buffer (see `Ring::add`).
     kind: u8,
     pending: Vec<i16>,
+    packets: Vec<Packet>,
     /// The time of `pending`'s first frame (48 kHz frames on the clock).
     at: i64,
     failed: bool,
@@ -342,7 +343,7 @@ impl Output {
     fn new(kind: u8, at: i64, ring: &Mutex<Ring>) -> Result<Output> {
         let aac = Aac::new()?;
         ring.lock().set_audio_format(kind, aac.format());
-        Ok(Output { aac, kind, pending: Vec::new(), at, failed: false })
+        Ok(Output { aac, kind, pending: Vec::new(), packets: Vec::new(), at, failed: false })
     }
 
     fn push(&mut self, sound: &[[f32; 2]]) {
@@ -354,11 +355,11 @@ impl Output {
 
     fn encode(&mut self, ring: &Mutex<Ring>) {
         const CHUNK: usize = (RATE / 100 * CHANNELS) as usize; // 10 ms
-        let mut packets = Vec::new();
+        self.packets.clear();
         let mut used = 0;
         while self.pending.len() - used >= CHUNK {
             let time = self.at * SEC / RATE as i64;
-            if let Err(e) = self.aac.encode(&self.pending[used..used + CHUNK], time, &mut packets) {
+            if let Err(e) = self.aac.encode(&self.pending[used..used + CHUNK], time, &mut self.packets) {
                 // That bit is lost; a new encoder carries on with the rest.
                 if !std::mem::replace(&mut self.failed, true) {
                     crate::paths::log(format!("the sound encoder failed ({e:#}): starting another"));
@@ -371,9 +372,9 @@ impl Output {
             self.at += (CHUNK / CHANNELS as usize) as i64;
         }
         self.pending.drain(..used);
-        if !packets.is_empty() {
+        if !self.packets.is_empty() {
             let mut r = ring.lock();
-            for p in packets {
+            for p in self.packets.drain(..) {
                 r.add(self.kind, p);
             }
         }
@@ -537,7 +538,7 @@ unsafe fn chat_elsewhere(main: &str) -> Result<Option<(u32, String)>> {
             if pid == 0 || state == AudioSessionStateExpired {
                 continue;
             }
-            let exe = crate::win::process_path(pid).and_then(|p| p.rsplit('\\').next().map(|n| n.to_ascii_lowercase())).unwrap_or_default();
+            let exe = crate::launchers::process_path(pid).and_then(|p| p.rsplit('\\').next().map(|n| n.to_ascii_lowercase())).unwrap_or_default();
             if !CHAT_APPS.contains(&exe.as_str()) {
                 continue;
             }

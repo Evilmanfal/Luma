@@ -120,8 +120,13 @@ fn compact(s: &str) -> String {
 }
 
 fn known_game(name: &str) -> Option<String> {
+    static COMPACT_GAMES: std::sync::OnceLock<Vec<(String, &'static str)>> = std::sync::OnceLock::new();
+    let table = COMPACT_GAMES.get_or_init(|| crate::games::GAMES.iter().map(|g| (compact(g.name), g.name)).collect());
     let n = compact(name);
-    crate::games::GAMES.iter().find(|g| compact(g.name) == n || (g.name == "Overwatch 2" && n == "overwatch")).map(|g| g.name.to_string())
+    table
+        .iter()
+        .find(|(c, g)| *c == n || (*g == "Overwatch 2" && n == "overwatch"))
+        .map(|(_, g)| (*g).to_string())
 }
 
 /// The game a file is of: a folder it's in, or its own name, when those say

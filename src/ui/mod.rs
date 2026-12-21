@@ -477,9 +477,8 @@ impl AppView {
         theme::set_custom(&settings.app.custom_theme);
         theme::set_theme(&settings.app.theme, false);
         let mut library = Library::load();
-        library.rescan(std::path::Path::new(settings.clips_dir()));
         library.show_folders(&settings.storage.folders);
-        library.save();
+        // Rescan asynchronously so startup doesn't block the UI thread on disk I/O.
         // A buffer on hold when Luma last ended (its file would go unused).
         let _ = std::fs::remove_dir_all(crate::capture::hold_dir());
 
@@ -699,6 +698,19 @@ impl AppView {
         .detach();
         this.sync_medal_clips(cx);
         this.push_to_medal(cx);
+        // Run initial clips-folder scan off the UI thread; save only if changed.
+        {
+            let dir = PathBuf::from(this.settings.clips_dir());
+            let known: Vec<PathBuf> = this.library.clips.iter().chain(&this.library.staged).filter(|c| c.source != crate::folders::SOURCE).map(|c| c.path.clone()).collect();
+            spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
+                if changed.unwrap_or(false) {
+                    let dir = PathBuf::from(this.settings.clips_dir());
+                    this.library.rescan(&dir);
+                    this.library.save();
+                    cx.notify();
+                }
+            });
+        }
         this.apply_system_settings();
         this.restart_voice();
         // "Clip that" heard: save a clip.
@@ -1216,24 +1228,32 @@ impl AppView {
             self.folder_check_running = true;
             let dir = PathBuf::from(self.settings.clips_dir());
             let known: Vec<PathBuf> = self.library.clips.iter().chain(&self.library.staged).filter(|c| c.source != crate::folders::SOURCE).map(|c| c.path.clone()).collect();
-            spawn_job(cx, move || anyhow::Ok(crate::library::folder_changed(&dir, &known)), |this, changed, cx| {
-                this.folder_check_running = false;
-                if changed.unwrap_or(false) {
-                    let dir = PathBuf::from(this.settings.clips_dir());
-                    this.library.rescan(&dir);
-                    this.library.save();
-                    this.picked.retain(|p| p.exists());
-                    cx.notify();
-                }
-            });
-        }
-        if self.settings.storage.show_medal_clips || self.settings.storage.add_to_medal {
-            let stamp = crate::medal_local::db_stamp();
-            if stamp.is_some() && stamp != self.medal_db_seen {
-                self.medal_db_seen = stamp;
-                self.sync_medal_clips(cx);
-                self.check_medal_deletes(cx);
-            }
+            let check_medal = self.settings.storage.show_medal_clips || self.settings.storage.add_to_medal;
+            spawn_job(
+                cx,
+                move || {
+                    let changed = crate::library::folder_changed(&dir, &known);
+                    let stamp = if check_medal { crate::medal_local::db_stamp() } else { None };
+                    anyhow::Ok((changed, stamp))
+                },
+                |this, r, cx| {
+                    this.folder_check_running = false;
+                    let Ok((changed, stamp)) = r else { return };
+                    if changed {
+                        let dir = PathBuf::from(this.settings.clips_dir());
+                        this.library.rescan(&dir);
+                        this.library.save();
+                        this.picked.retain(|p| this.library.clips.iter().any(|c| &c.path == p));
+                        cx.notify();
+                    }
+                    if stamp.is_some() && stamp != this.medal_db_seen {
+                        this.medal_db_seen = stamp;
+                        this.sync_medal_clips(cx);
+                        this.check_medal_deletes(cx);
+                        this.push_to_medal(cx);
+                    }
+                },
+            );
         }
     }
 
@@ -1432,7 +1452,7 @@ impl AppView {
             this.forget_deleted_in_medal(cx);
             if n > 0 {
                 crate::paths::log(format!("deleted {n} clip(s) that were deleted in Medal"));
-                this.picked.retain(|p| p.exists());
+                this.picked.retain(|p| this.library.clips.iter().any(|c| &c.path == p));
                 if this.popout.as_ref().map(|p| !p.exists()).unwrap_or(false) {
                     this.popout = None;
                 }
@@ -1504,7 +1524,7 @@ impl AppView {
                 let dir = PathBuf::from(this.settings.clips_dir());
                 this.library.rescan(&dir);
                 this.library.save();
-                this.picked.retain(|p| p.exists());
+                this.picked.retain(|p| this.library.clips.iter().any(|c| &c.path == p));
             }
             let st = &this.settings.storage;
             if !st.auto_delete {
@@ -1636,7 +1656,10 @@ impl AppView {
             self.recorder.stop();
             crate::system::trim_memory();
         }
-        self.detect_game(cx);
+        // Check every second while a game is open; relax to every 3 s when idle.
+        if self.game.is_some() || self.detected.game.is_some() || self.ticks % 3 == 0 {
+            self.detect_game(cx);
+        }
         let hold = if self.settings.recording.record_desktop || self.recorder.session_running().is_some() { games::HOLD_SHORT } else { games::HOLD };
         let game = self.game_hold.settle(self.game.as_ref(), &self.detected, hold, Instant::now());
         // Medal's "auto focus": the game closed, bring Luma up. (Straight
@@ -1846,10 +1869,8 @@ impl AppView {
         if !self.in_tray && self.ticks % 3 == 0 {
             self.refresh_clips(cx);
         }
-        // Luma clips (new ones and edits) are added to Medal every 30 seconds.
-        if self.ticks % 30 == 15 {
-            self.push_to_medal(cx);
-        }
+        // Luma clips (new ones and edits) are pushed to Medal on startup,
+        // window show, clip save, settings change, and Medal DB stamp change.
         self.watch_mic();
         // No room left would cost all of a full recording, not just its end:
         // it's finished while there still is some.

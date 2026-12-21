@@ -1,8 +1,13 @@
 //! Direct3D 11 device, Windows Graphics Capture source, and the GPU
 //! BGRA → NV12 converter (with scaling) that feeds the video encoder.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{anyhow, Context, Result};
+use parking_lot::{Condvar, Mutex};
 use windows::core::Interface;
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -135,13 +140,14 @@ pub enum Source {
     Window(isize),
 }
 
-/// A Windows Graphics Capture session that we poll for the newest frame.
+/// A Windows Graphics Capture session that signals a condvar on new frames.
 pub struct Capture {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     device: IDirect3DDevice,
     size: (i32, i32),
+    arrived: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Capture {
@@ -158,12 +164,32 @@ impl Capture {
         let device = gpu.winrt_device()?;
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+        let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = arrived.clone();
+        let _ = pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(move |_, _| {
+            let (lock, cv) = &*signal;
+            *lock.lock() = true;
+            cv.notify_one();
+            Ok(())
+        }));
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Windows 11: no yellow border around what's being captured.
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Capture { _item: item, pool, session, device, size: (size.Width, size.Height) })
+        Ok(Capture { _item: item, pool, session, device, size: (size.Width, size.Height), arrived })
+    }
+
+    /// Waits up to `timeout` for WGC's `FrameArrived` event.
+    pub fn wait_frame(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.arrived;
+        let mut ready = lock.lock();
+        if !*ready {
+            cv.wait_for(&mut ready, timeout);
+        }
+        let was = *ready;
+        *ready = false;
+        was
     }
 
     /// Copies the newest captured frame (if any arrived) into `dst`,
@@ -176,6 +202,7 @@ impl Capture {
             }
         }
         let Some(frame) = newest else { return Ok(false) };
+        *self.arrived.0.lock() = false;
         let content = frame.ContentSize()?;
         if (content.Width, content.Height) != self.size && content.Width > 0 && content.Height > 0 {
             self.size = (content.Width, content.Height);
@@ -218,6 +245,10 @@ pub struct Converter {
     enumr: ID3D11VideoProcessorEnumerator,
     in_size: (u32, u32),
     out_size: (u32, u32),
+    /// Cached input view keyed by `src` raw pointer (keeps a COM ref so the address can't be reused).
+    in_view: std::cell::RefCell<Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    /// Cached output views keyed by `dst` raw pointer (keeps a COM ref so the address can't be reused).
+    out_views: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
 }
 
 impl Converter {
@@ -257,7 +288,16 @@ impl Converter {
             let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { YCbCr: D3D11_VIDEO_COLOR_YCbCrA { Y: 0.0625, Cb: 0.5, Cr: 0.5, A: 1.0 } } };
             vctx.VideoProcessorSetOutputBackgroundColor(&proc_, true, &black);
         }
-        Ok(Converter { vdev, vctx, proc_, enumr, in_size, out_size })
+        Ok(Converter {
+            vdev,
+            vctx,
+            proc_,
+            enumr,
+            in_size,
+            out_size,
+            in_view: std::cell::RefCell::new(None),
+            out_views: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
     /// For pictures out of one of our own videos (NV12) instead of the
@@ -278,20 +318,46 @@ impl Converter {
 
     pub fn convert(&self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
         unsafe {
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+            let src_key = src.as_raw() as usize;
+            let in_view = {
+                let mut cached = self.in_view.borrow_mut();
+                match cached.as_ref() {
+                    Some((k, _, v)) if *k == src_key => v.clone(),
+                    _ => {
+                        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                            FourCC: 0,
+                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                        };
+                        let mut v = None;
+                        self.vdev.CreateVideoProcessorInputView(src, &self.enumr, &in_desc, Some(&mut v))?;
+                        let v = v.ok_or_else(|| anyhow!("no input view"))?;
+                        *cached = Some((src_key, src.clone(), v.clone()));
+                        v
+                    }
+                }
             };
-            let mut in_view = None;
-            self.vdev.CreateVideoProcessorInputView(src, &self.enumr, &in_desc, Some(&mut in_view))?;
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+            let dst_key = dst.as_raw() as usize;
+            let out_view = {
+                let mut cache = self.out_views.borrow_mut();
+                if let Some((_, _, v)) = cache.iter().find(|(k, _, _)| *k == dst_key) {
+                    v.clone()
+                } else {
+                    let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                    };
+                    let mut v = None;
+                    self.vdev.CreateVideoProcessorOutputView(dst, &self.enumr, &out_desc, Some(&mut v))?;
+                    let v = v.ok_or_else(|| anyhow!("no output view"))?;
+                    // Cap cache so dynamically changing targets never leak.
+                    if cache.len() >= 16 {
+                        cache.remove(0);
+                    }
+                    cache.push((dst_key, dst.clone(), v.clone()));
+                    v
+                }
             };
-            let mut out_view = None;
-            self.vdev.CreateVideoProcessorOutputView(dst, &self.enumr, &out_desc, Some(&mut out_view))?;
-            let out_view = out_view.ok_or_else(|| anyhow!("no output view"))?;
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -299,7 +365,7 @@ impl Converter {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: std::mem::ManuallyDrop::new(in_view),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
@@ -307,7 +373,7 @@ impl Converter {
             };
             let streams = [stream];
             let r = self.vctx.VideoProcessorBlt(&self.proc_, &out_view, 0, &streams);
-            // Release the input view we handed over in ManuallyDrop.
+            // Release the cloned input view reference handed over in ManuallyDrop.
             let [mut s] = streams;
             std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
             r?;

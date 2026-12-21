@@ -73,6 +73,6 @@ fn poll() {
                 s.last_down[vk as usize].store(now + 1, Ordering::Relaxed);
             }
         }
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(Duration::from_millis(12));
     }
 }

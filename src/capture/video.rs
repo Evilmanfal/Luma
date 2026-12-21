@@ -290,14 +290,18 @@ fn nv12_to_sample(gpu: &Gpu, staging: &ID3D11Texture2D, src: &ID3D11Texture2D, w
         buf.Lock(&mut dst, None, None)?;
         let pitch = map.RowPitch as usize;
         let base = map.pData as *const u8;
-        for row in 0..h as usize {
-            std::ptr::copy_nonoverlapping(base.add(row * pitch), dst.add(row * w as usize), w as usize);
-        }
-        // The UV plane follows the Y plane at `pitch * height` in the mapped texture.
-        let uv_src = base.add(pitch * h as usize);
-        let uv_dst = dst.add((w * h) as usize);
-        for row in 0..(h / 2) as usize {
-            std::ptr::copy_nonoverlapping(uv_src.add(row * pitch), uv_dst.add(row * w as usize), w as usize);
+        if pitch == w as usize {
+            std::ptr::copy_nonoverlapping(base, dst, size);
+        } else {
+            for row in 0..h as usize {
+                std::ptr::copy_nonoverlapping(base.add(row * pitch), dst.add(row * w as usize), w as usize);
+            }
+            // The UV plane follows the Y plane at `pitch * height` in the mapped texture.
+            let uv_src = base.add(pitch * h as usize);
+            let uv_dst = dst.add((w * h) as usize);
+            for row in 0..(h / 2) as usize {
+                std::ptr::copy_nonoverlapping(uv_src.add(row * pitch), uv_dst.add(row * w as usize), w as usize);
+            }
         }
         buf.Unlock()?;
         buf.SetCurrentLength(size as u32)?;
@@ -487,6 +491,9 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     let mut kbm: Option<super::kbm::KbmOverlay> = None;
     let mut kbm_failed = false;
     let mut composite: Option<ID3D11Texture2D> = None;
+    let mut last_kbm_held: [bool; 256] = [false; 256];
+    let mut last_kbm_overlay: u8 = 0;
+    let mut last_kbm_size: (u32, u32) = (0, 0);
 
     // What to capture next, when to (re)try, and how often that failed.
     let mut switching: Option<(Source, Instant, u32)> = None;
@@ -562,10 +569,14 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
             }
             let mut fresh = capture.latest(&gpu, frame_tex)?;
             if cfg.vfr {
-                // Variable frame rate: wait (up to a second) until the screen changes.
+                // Variable frame rate: sleep on WGC's FrameArrived condvar (up to a second).
                 let waited = Instant::now();
-                while !fresh && waited.elapsed() < Duration::from_secs(1) && running.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(2));
+                while !fresh && running.load(Ordering::Relaxed) {
+                    let Some(rem) = Duration::from_secs(1).checked_sub(waited.elapsed()) else { break };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    capture.wait_frame(rem.min(Duration::from_millis(250)));
                     fresh = capture.latest(&gpu, frame_tex)?;
                 }
                 *index = (*index).max((clock.elapsed().as_nanos() as i64 / 100) / frame_dur);
@@ -594,25 +605,42 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
             side_jobs(&gpu, src, &shared, &mut probes, clock)?;
             let overlay = shared.input_overlay.load(Ordering::Relaxed);
             let mut drawn = false;
-            if overlay > 0 && !kbm_failed {
-                let r = (|| -> Result<()> {
-                    if kbm.is_none() {
-                        kbm = Some(super::kbm::KbmOverlay::new(&gpu)?);
-                    }
-                    if composite.as_ref().map(|c| texture_size(c) != size).unwrap_or(true) {
-                        composite = Some(gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, false)?);
-                    }
-                    let c = composite.as_ref().unwrap();
-                    unsafe { gpu.context.CopyResource(c, src) };
-                    kbm.as_mut().unwrap().draw(c, overlay - 1)?;
-                    Ok(())
-                })();
-                match r {
-                    Ok(()) => drawn = true,
-                    Err(e) => {
-                        // Never let the overlay stop a recording.
-                        crate::paths::log(format!("keyboard & mouse overlay off: {e:#}"));
-                        kbm_failed = true;
+            if overlay == 0 {
+                if kbm.is_some() || composite.is_some() {
+                    kbm = None;
+                    composite = None;
+                    last_kbm_overlay = 0;
+                    last_kbm_size = (0, 0);
+                }
+            } else if !kbm_failed {
+                let held = super::inputs::snapshot();
+                let need_composite = composite.as_ref().map(|c| texture_size(c) != size).unwrap_or(true);
+                let dirty = fresh || need_composite || last_kbm_overlay != overlay || last_kbm_size != size || last_kbm_held != held;
+                if !dirty {
+                    drawn = true;
+                } else {
+                    let r = (|| -> Result<()> {
+                        if kbm.is_none() {
+                            kbm = Some(super::kbm::KbmOverlay::new(&gpu)?);
+                        }
+                        if need_composite {
+                            composite = Some(gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, false)?);
+                        }
+                        let c = composite.as_ref().unwrap();
+                        unsafe { gpu.context.CopyResource(c, src) };
+                        kbm.as_mut().unwrap().draw(c, overlay - 1, &held)?;
+                        last_kbm_held = held;
+                        last_kbm_overlay = overlay;
+                        last_kbm_size = size;
+                        Ok(())
+                    })();
+                    match r {
+                        Ok(()) => drawn = true,
+                        Err(e) => {
+                            // Never let the overlay stop a recording.
+                            crate::paths::log(format!("keyboard & mouse overlay off: {e:#}"));
+                            kbm_failed = true;
+                        }
                     }
                 }
             }
