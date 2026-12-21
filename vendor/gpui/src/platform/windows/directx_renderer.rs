@@ -534,7 +534,10 @@ impl DirectXRenderer {
             &self.devices.device_context,
             sprites,
         )?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        // LUMA PATCH: freed since this frame was drawn: nothing to show.
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.mono_sprites.draw_with_texture(
             &self.devices.device_context,
             &texture_view,
@@ -558,7 +561,10 @@ impl DirectXRenderer {
             &self.devices.device_context,
             sprites,
         )?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        // LUMA PATCH: freed since this frame was drawn: nothing to show.
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.poly_sprites.draw_with_texture(
             &self.devices.device_context,
             &texture_view,
