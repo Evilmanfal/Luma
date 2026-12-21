@@ -4,8 +4,7 @@
 
 use std::path::PathBuf;
 
-use gpui::AnimationExt;
-use gpui::{anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window};
+use gpui::{anchored, canvas, deferred, div, img, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window};
 
 use super::icons::icon;
 use super::images;
@@ -45,6 +44,27 @@ fn tag_of(c: &Clip) -> (&'static str, bool) {
         "medal" => ("From Medal", false),
         _ => ("Clip", false),
     }
+}
+
+/// A clip's name as the page shows it. One that was never named has a file
+/// name for a title ("Marathon 2026-12-21 02-07-20"), which says the game and
+/// day over again: that reads "Clip at 2:07 AM" ("Kill at…") instead.
+pub fn shown_title(c: &Clip) -> String {
+    let name = c.file_name();
+    if !c.title.is_empty() || !stamped(&name) {
+        return c.display_title();
+    }
+    // (The name's own time: a copied file's date is when it was copied.)
+    let time = &name[name.len() - 8..];
+    let hour: u32 = time[..2].parse().unwrap_or(0);
+    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    format!("{} at {h12}:{} {}", tag_of(c).0, &time[3..5], if hour < 12 { "AM" } else { "PM" })
+}
+
+/// Whether a file name ends in the date and time Luma gives its own clips.
+fn stamped(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 19 && b[b.len() - 19..].iter().zip(b"0000-00-00 00-00-00").all(|(x, p)| if *p == b'0' { x.is_ascii_digit() } else { x == p })
 }
 
 /// "Valorant · 4 min ago · Kill, Kill, Ace"
@@ -91,10 +111,6 @@ fn cover_top(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
     }
 }
 
-fn small_tag(text: impl Into<SharedString>) -> Div {
-    div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgba(0x000000b3)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
-}
-
 /// The clips the Clips page shows (game filter, favourites, search), in the
 /// order picked in the View dropdown.
 fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
@@ -114,7 +130,7 @@ fn shown_places(this: &AppView, cx: &gpui::App) -> Vec<usize> {
         .filter(|(_, c)| !this.favorites_only || c.favorite)
         .filter(|(_, c)| !this.external_only || this.library.is_external(c))
         .filter(|(_, c)| this.filter_group.as_ref().is_none_or(|g| c.groups.contains(g)))
-        .filter(|(_, c)| query.is_empty() || c.display_title().to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+        .filter(|(_, c)| query.is_empty() || c.display_title().to_lowercase().contains(&query) || shown_title(c).to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
     match Sort::of(this) {
         Sort::Newest => list.sort_by_key(|(_, c)| std::cmp::Reverse(c.created)),
@@ -184,34 +200,25 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
     let grid = GridShape::fit(page_w, this.settings.clips.large_grid);
 
-    // The big clip leaves room for the filters, a month heading and two rows
-    // of the grid below it, between 300 px (small windows) and 470 px. It
-    // fills the row beside "Recent", cropped to fit.
-    // Leave room for the filters, month heading and a full row of the grid
-    // below, while keeping the top area tall enough to show more of the hero
-    // clip and four full Recent clips cleanly inside the bordered panel.
-    let below = 20. + 36. + 20. + 34. + grid.row_h + 28.;
-    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(404., 500.);
+    // The big clip gets 45% of the row and its details with "Recent" the
+    // rest. It keeps a video's shape, unless that would leave no room for
+    // "Recent" (a narrow window) or for the library (a low one).
+    let hero_w = (page_w - HERO_GAP) * 0.45;
+    let hero_h = (hero_w * 9. / 16.).min((viewport_h - super::HEADER_H) * 0.5).max(HERO_MIN_H);
     this.hero_h = hero_h;
 
     // "Recent" (the last three days) includes the big clip. The big clip is
     // the one last hovered in "Recent", else the newest (whatever the sort
-    // order); other clips open in the popout. "Recent" can be hidden, and the
-    // big clip then takes its room.
+    // order); other clips open in the popout. "Recent" can be hidden.
     // Both can be turned off in Settings, leaving just the filters and the grid.
     let show_top = !this.settings.clips.hide_top;
     let show_recent = show_top && !this.settings.clips.hide_recent;
-    // Hidden or shown a moment ago: "Recent" slides out (or in) while the big
-    // clip grows (or shrinks) into its room.
-    let slide = RECENT_SLIDE.get().filter(|(_, _, at)| at.elapsed() < RECENT_SLIDE_TIME && this.settings.app.animate()).map(|(h, n, _)| (h, n));
-    let leaving = show_top && slide.is_some_and(|(hidden, _)| hidden);
-    let recent = if show_recent || leaving { recent_clips(this) } else { Vec::new() };
+    let recent = if show_recent { recent_clips(this) } else { Vec::new() };
     let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animate())
         | menu_fx_note("view", this.view_open, this.settings.app.animate())
         | menu_fx_note("more", this.more_open, this.settings.app.animate())
         | chips_fading(this.settings.app.animate());
-    if slide.is_some() || menus_moving {
-        // Keep drawing until the slide ends (and then once more, to drop the list).
+    if menus_moving {
         window.request_animation_frame();
     }
     if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
@@ -242,19 +249,6 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     });
 
-    // Every clip is in the grid below, the big one and "Recent" ones too.
-    let hero_path = this.hero_path.clone();
-
-    // With "Recent" hidden, a button on the big clip's corner brings it back.
-    let show_recent_btn = (show_top && !show_recent && !leaving).then(|| {
-        div().absolute().top(px(14.)).right(px(14.)).occlude().child(
-            icon_button("recent-show", "sidebar", 36.)
-                .bg(rgba(0x0a0a0bb0))
-                .tooltip(|_, cx| cx.new(|_| Tip("Show recent clips".into())).into())
-                .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, false, cx))),
-        )
-    });
-
     // Where the filters row is, to show a Select button once it's scrolled away.
     let (top_cell, handle) = (this.filters_top.clone(), this.scroll.handle.clone());
     this.groups_ui.set_viewport_h(viewport_h);
@@ -275,33 +269,18 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         .when(show_top, |d| {
             d.child(
                 div()
-                    .relative()
                     .flex()
+                    .gap(px(HERO_GAP))
                     .h(px(hero_h))
                     .flex_none()
-                    .child(featured(this, newest.as_ref(), cx))
-                    .when(show_recent || leaving, |d| {
-                        // "Recent" with the gap before it, in a box that narrows (or
-                        // widens) while the list slides out to the right (or in).
-                        let list = tonight(this, recent, hero_path.as_deref(), open.as_deref(), cx);
-                        let w = RECENT_W + 24.;
-                        let holder = div().flex_none().h_full().overflow_hidden().flex().justify_end().child(div().relative().w(px(w)).h_full().pl(px(24.)).child(list));
-                        match slide {
-                            Some((hidden, n)) => d.child(holder.with_animation(SharedString::from(format!("recent-slide-{n}-{hidden}")), gpui::Animation::new(RECENT_SLIDE_TIME), move |h, t| {
-                                let e = 1. - (1. - t).powi(3);
-                                let open = if hidden { 1. - e } else { e };
-                                h.w(px(w * open)).opacity(open)
-                            })),
-                            None => d.child(holder.w(px(w))),
-                        }
-                    })
-                    .children(show_recent_btn),
+                    .child(featured(this, newest.as_ref(), cx).when(newest.is_some(), |d| d.flex_none().flex_basis(px(hero_w))))
+                    .children(newest.as_ref().map(|c| beside(this, c, show_recent.then_some(recent), open.as_deref(), cx))),
             )
         })
         .child(filters_row)
         .child(groups_row)
         .child({
-            let grid = strip(this, &shown, grid, newest.as_ref().map(|c| c.path.as_path()), open.as_deref(), cx);
+            let grid = strip(this, &shown, grid, open.as_deref(), cx);
             super::groups::grid_fade(this, grid)
         })
         .children(drag_overlay(this, window, cx))
@@ -319,9 +298,10 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
     show_in_popout(this, path, window, cx);
 }
 
-/// The big clip view: the newest clip at the top of the page.
-fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> AnyElement {
-    let base = div().flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(PANEL_2));
+/// The newest clip's picture at the top of the page (or what to do while
+/// there are no clips). Its details are beside it, not over it.
+fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> Stateful<Div> {
+    let base = div().id("featured").flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(SURFACE));
     let Some(c) = clip else {
         let hint = format!(
             "Press {} in a game to save the last {} seconds. Clips go to {}.",
@@ -330,62 +310,81 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
             if this.settings.app.streamer_mode { "your clips folder".to_string() } else { this.settings.storage.clips_dir.clone() }
         );
         return base
-            .flex()
             .flex_col()
             .justify_end()
             .p(px(28.))
             .gap(px(8.))
-            .child(div().text_size(px(40.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child("No clips yet"))
-            .child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(hint))
-            .into_any_element();
+            .child(div().text_size(px(26.)).font_family(DISPLAY).font_weight(gpui::FontWeight::BOLD).child("No clips yet"))
+            .child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(hint));
     };
     let path = c.path.clone();
-    let key = path.to_string_lossy().to_string();
-    let (info, actions) = clip_details(this, c, false, cx);
-    // Its own clicks (buttons, tags, title) stay with it: the picture behind opens the popout.
-    let bottom = div().absolute().left(px(28.)).right(px(28.)).bottom(px(24.)).flex().items_end().gap(px(24.)).occlude().child(info).child(actions);
-    let open_it = div().id("featured-open").absolute().top_0().left_0().right_0().bottom_0().cursor_pointer().on_click(cx.listener({
-        let path = path.clone();
-        move |this, _, window, cx| open_clip(this, path.clone(), window, cx)
-    }));
-
-    // The "…" menu shows on the popout while it's open, else on the big clip.
-    let (_, mt) = menu_fx("more");
-    let more_shown = if this.more_open { mt } else { 1. - mt };
-    let more_menu = (this.popout.is_none() && more_shown > 0.).then(|| more_menu(this, c, &key, more_shown, cx));
-
+    let path_r = c.path.clone();
     // A sharp large picture (Medal's own for Medal clips); the small one shows until it's ready.
     let hero_pic = match &c.thumb {
         Some(t) => {
             images::touch(t, cx);
             Some(t.clone())
         }
-        None => images::clip_hero(&c.path, c.screenshot, cx),
-    };
-    let hero = match hero_pic {
-        Some(p) => img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover).into_any_element(),
-        None => match images::clip_thumb(&c.path, c.screenshot, cx) {
-            Some(p) => img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => div().size_full().rounded(px(14.)).bg(rgb(PANEL_2)).into_any_element(),
-        },
+        None => images::clip_hero(&c.path, c.screenshot, cx).or_else(|| images::clip_thumb(&c.path, c.screenshot, cx)),
     };
     // Playing by itself (muted) over the still picture, once its first frame is in.
     let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
-    base.id(SharedString::from(format!("featured-{key}")))
-        .child(hero)
+    base.cursor_pointer()
+        .children(hero_pic.map(|p| img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
-        // Darken the bottom so the text reads on any picture.
-        .child(div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(14.)).bg(linear_gradient(180., linear_color_stop(rgba(0x00000000), 0.45), linear_color_stop(rgba(0x000000d9), 1.0))))
-        .child(open_it)
-        .child(bottom)
-        // The same ring marks this clip in the Tonight list and the grid.
-        .child(accent_ring(14.))
-        .children(more_menu)
+        .when(!c.screenshot && c.duration > 0.0, |d| d.child(tile_badge(duration(c.play_length())).absolute().left(px(10.)).bottom(px(10.))))
+        // Says that a click plays it.
+        .when(!c.screenshot, |d| {
+            d.group("featured").child(
+                div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(
+                    div()
+                        .size(px(60.))
+                        .rounded(px(99.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0xf4f1ece6))
+                        .group_hover("featured", |s| s.bg(rgb(ACCENT)))
+                        .child(icon("play", 26., rgb(BG))),
+                ),
+            )
+        })
+        .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
+}
+
+/// Beside the big picture: its details and buttons, and under them "Recent"
+/// (`None` while it's hidden).
+fn beside(this: &mut AppView, c: &Clip, recent: Option<Vec<Clip>>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+    let (info, actions) = clip_details(this, c, false, cx);
+    // The "…" menu shows on the popout while it's open, else here.
+    let (_, mt) = menu_fx("more");
+    let more_shown = if this.more_open { mt } else { 1. - mt };
+    let menu = (this.popout.is_none() && more_shown > 0.).then(|| {
+        let menu = clip_menu(this, c, cx).occlude();
+        let menu = if this.more_open { menu } else { menu.relative().child(div().absolute().top_0().left_0().size_full().occlude()) };
+        div().absolute().right_0().top(px(44. - 8. * (1. - more_shown))).child(
+            deferred(anchored().anchor(gpui::Corner::TopRight).snap_to_window_with_margin(px(8.)).child(menu.opacity(more_shown))).with_priority(1),
+        )
+    });
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .p(px(14.))
+        .rounded(px(14.))
+        .bg(rgba((PANEL << 8) | 0xd6))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(div().flex_none().flex().child(info))
+        .child(div().flex_none().flex().mt(px(12.)).child(div().relative().child(actions).children(menu)))
+        .child(recent_list(this, recent, &c.path.clone(), open, cx))
         .into_any_element()
 }
 
-/// The orange ring around the clip shown big at the top, and around the
-/// same clip in the lists.
+/// The orange ring around a clip that's open or picked.
 fn accent_ring(radius: f32) -> Div {
     div().absolute().top_0().left_0().right_0().bottom_0().rounded(px(radius)).border_2().border_color(rgb(ACCENT))
 }
@@ -423,13 +422,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         // Hover the name for a pencil; click it to type a new one right there.
         None => {
             let path = path.clone();
-            let title = c.display_title();
-            // Long names get a smaller font; past that, they end in "…".
-            let (size, line) = match title.chars().count() {
-                0..=28 => (40., 42.),
-                29..=44 => (32., 36.),
-                _ => (26., 30.),
-            };
+            let title = shown_title(c);
             // The pencil sits in the row's right padding, out of the text's
             // way: the text is the row's only child, so it's measured
             // against the room there is and the "…" lands where it's cut.
@@ -439,17 +432,17 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
                 .relative()
                 .flex()
                 .items_center()
-                .h(px(42.))
+                .h(px(34.))
                 .min_w(px(0.))
                 .max_w_full()
                 .pl(px(6.))
                 .pr(px(38.))
                 .mx(px(-6.))
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .cursor_text()
                 .hover(|s| s.bg(rgba(0xf4f1ec1a)))
-                .child(div().min_w(px(0.)).text_size(px(size)).line_height(px(line)).font_weight(gpui::FontWeight::EXTRA_BOLD).truncate().child(title))
-                .child(div().absolute().right(px(8.)).top(px(10.)).invisible().group_hover("big-title", |s| s.visible()).child(icon("pencil", 22., rgb(SOFT))))
+                .child(div().min_w(px(0.)).text_size(px(24.)).line_height(px(32.)).font_family(DISPLAY).font_weight(gpui::FontWeight::BOLD).truncate().child(title))
+                .child(div().absolute().right(px(8.)).top(px(8.)).invisible().group_hover("big-title", |s| s.visible()).child(icon("pencil", 18., rgb(SOFT))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     close_menus(this);
@@ -460,7 +453,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
     };
 
     // The trigger tag only when it says something ("Kill", "Screenshot"…), not a plain "Clip".
-    let mut tags = div().flex().gap(px(8.)).mb(px(10.)).when(tag != "Clip", |d| {
+    let mut tags = div().flex().flex_none().gap(px(6.)).when(tag != "Clip", |d| {
         d.child(
             div()
                 .px(px(8.))
@@ -469,18 +462,15 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::BOLD)
                 .when(hot, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-                .when(!hot, |d| d.bg(rgba(0x00000080)))
+                .when(!hot, |d| d.bg(rgb(PANEL_2)))
                 .child(tag),
         )
     });
-    if !c.screenshot && c.duration > 0.0 {
-        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x00000080)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(duration(c.play_length())));
-    }
     if c.favorite {
-        tags = tags.child(div().flex().items_center().px(px(6.)).rounded(px(6.)).bg(rgba(0x00000080)).child(icon("star-filled", 13., rgb(GOLD))));
+        tags = tags.child(div().flex().items_center().px(px(6.)).rounded(px(6.)).bg(rgb(PANEL_2)).child(icon("star-filled", 13., rgb(GOLD))));
     }
     if c.medal_id.is_some() {
-        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgba(0x00000080)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child("On Medal"));
+        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgb(PANEL_2)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child("On Medal"));
     }
 
     // Upload button: upload, progress, or copy the Medal link once it's up.
@@ -492,7 +482,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
             div()
                 .flex()
                 .gap(px(8.))
-                .child(icon_button("f-link", "link", 44.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal share link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+                .child(icon_button("f-link", "link", 38.).tooltip(|_, cx| cx.new(|_| Tip("Copy Medal share link".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
                     if crate::win::copy_text_to_clipboard(&url) {
                         this.notify("Medal share link copied", true, cx);
                     } else {
@@ -505,14 +495,14 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .h(px(44.))
+                        .h(px(38.))
                         .px(px(14.))
                         .rounded(px(10.))
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::BOLD)
                         .cursor_pointer()
                         .when(public, |d| d.bg(rgba(0xff5a3c33)).text_color(rgb(TEXT)).border_1().border_color(rgb(ACCENT)))
-                        .when(!public, |d| d.bg(rgba(0x0a0a0bb0)).text_color(rgb(TEXT)).hover(|s| s.bg(rgba(0x0a0a0bd8))))
+                        .when(!public, |d| d.bg(rgb(PANEL_2)).text_color(rgb(TEXT)).hover(|s| s.bg(rgb(BORDER))))
                         .child(icon(if public { "check" } else { "upload" }, 16., rgb(TEXT)))
                         .child(if public { "On profile" } else { "Post to profile" })
                         .tooltip(move |_, cx| {
@@ -526,7 +516,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
                 .into_any_element()
         }
         (None, Some((p, false, _))) => progress_button(*p, trimming),
-        _ => icon_button("f-up", "upload", 44.).tooltip(|_, cx| cx.new(|_| Tip("Get a Medal share link".into())).into()).on_click(cx.listener({
+        _ => labelled("f-up", "upload", "Share").tooltip(|_, cx| cx.new(|_| Tip("Get a Medal share link".into())).into()).on_click(cx.listener({
             let path = path.clone();
             move |this, _, _, cx| {
                 if !this.medal.signed_in() {
@@ -549,16 +539,16 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
             .flex()
             .items_center()
             .gap(px(6.))
-            .h(px(44.))
+            .h(px(38.))
             .px(px(14.))
             .rounded(px(10.))
             .text_size(px(13.))
             .font_weight(gpui::FontWeight::BOLD)
             .cursor_pointer()
-            .bg(rgba(0x0a0a0bb0))
+            .bg(rgb(PANEL_2))
             .border_1()
             .border_color(rgb(BORDER_2))
-            .hover(|s| s.bg(rgba(0x0a0a0bd8)))
+            .hover(|s| s.bg(rgb(BORDER)))
             .child(icon("check", 16., rgb(TEXT)))
             .child(format!("Save trim ({})", duration(c.play_length())))
             .tooltip(|_, cx| cx.new(|_| Tip("Keep only the trim. The full clip goes to the Recycle Bin".into())).into())
@@ -572,13 +562,13 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         .gap(px(8.))
         .flex_none()
         .children(save_trim)
-        .when(in_popout && !c.screenshot, |d| d.child(super::editor::loop_button("f-loop", 44., this.settings.clips.loop_play, cx)))
+        .when(in_popout && !c.screenshot, |d| d.child(super::editor::loop_button("f-loop", 38., this.settings.clips.loop_play, cx)))
         .child(
             div()
                 .id("f-edit")
                 .flex()
                 .items_center()
-                .h(px(44.))
+                .h(px(38.))
                 .px(px(18.))
                 .rounded(px(10.))
                 .bg(rgb(ACCENT))
@@ -595,7 +585,7 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         )
         .child(super::discord_copy::copy_button(this, &path, c.screenshot, in_popout, cx))
         .when(!c.screenshot, |d| d.child(upload_btn))
-        .child(icon_button("f-more", "more", 44.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
+        .child(icon_button("f-more", "more", 38.).bg(rgba(0xf4f1ec00 | (0x24 + ((0x3a - 0x24) as f32 * more_lit(this)).round() as u32))).on_click(cx.listener(|this, _, _, cx| {
             this.more_open = !this.more_open;
             this.context_menu = None;
             this.confirm_unupload = None;
@@ -607,9 +597,10 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
     let info = div()
         .flex_1()
         .min_w(px(0.))
-        .child(tags)
-        .child(title_el)
-        .child(div().mt(px(6.)).text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
+        // The labels sit beside the name: a line of their own would push
+        // "Recent" out of the row.
+        .child(div().flex().items_center().gap(px(12.)).child(div().min_w(px(0.)).child(title_el)).child(tags))
+        .child(div().mt(px(2.)).text_size(px(13.)).text_color(rgb(SOFT)).truncate().child(meta_line(c)))
         .child(tag_row(this, c, in_popout, cx))
         .children(upload_error.map(|e| div().mt(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(format!("Upload failed: {e}"))));
     (info, actions)
@@ -625,12 +616,12 @@ fn progress_button(p: u32, trimming: bool) -> AnyElement {
     div()
         .id("f-up")
         .relative()
-        .h(px(44.))
+        .h(px(38.))
         .w(px(W))
         .flex_none()
         .rounded(px(INNER + 1.))
         .overflow_hidden()
-        .bg(rgba(0x0a0a0bb0))
+        .bg(rgb(PANEL_2))
         .border_1()
         .border_color(rgb(BORDER_2))
         // GPUI clips children to a rectangle, not to the rounded corners,
@@ -663,11 +654,6 @@ fn progress_button(p: u32, trimming: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// The "…" menu under the big clip.
-fn more_menu(this: &AppView, c: &Clip, _key: &str, shown: f32, cx: &mut Context<AppView>) -> AnyElement {
-    more_holder(clip_menu(this, c, cx), this.more_open, shown, 28.).into_any_element()
-}
-
 /// How lit the "…" button is (0 closed, 1 with its menu open), fading between.
 fn more_lit(this: &AppView) -> f32 {
     let (_, t) = menu_fx("more");
@@ -678,7 +664,6 @@ fn more_lit(this: &AppView) -> f32 {
 /// lower than its place. While fading out it can't be clicked.
 fn more_holder(menu: Stateful<Div>, open: bool, shown: f32, right: f32) -> Div {
     let menu = if open { menu } else { menu.relative().child(div().absolute().top_0().left_0().size_full().occlude()) };
-    // (Over the big clip, its clicks aren't the picture's.)
     div().absolute().right(px(right)).bottom(px(80. - 8. * (1. - shown))).opacity(shown).occlude().child(menu)
 }
 
@@ -819,33 +804,6 @@ fn toggle_favorite(this: &mut AppView, path: &std::path::Path) {
     this.library.save();
 }
 
-/// The little star on a thumbnail: one click to (un)favourite, like Medal's.
-fn star_button(c: &Clip, id: SharedString, cx: &mut Context<AppView>) -> Stateful<Div> {
-    let path = c.path.clone();
-    let fav = c.favorite;
-    div()
-        .id(id)
-        .absolute()
-        .left(px(6.))
-        .top(px(6.))
-        .size(px(26.))
-        .rounded(px(99.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x0a0a0b99))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0x0a0a0bdd)))
-        .child(if fav { icon("star-filled", 14., rgb(GOLD)) } else { icon("star", 14., rgba(0xf4f1ecd0)) })
-        .tooltip(move |_, cx| cx.new(|_| Tip(if fav { "Remove favourite".into() } else { "Favourite".into() })).into())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            // Don't also select the clip underneath.
-            cx.stop_propagation();
-            toggle_favorite(this, &path);
-            cx.notify();
-        }))
-}
-
 /// A grid tile's star, top right: gold on a favourite, else shown on hover
 /// to make it one.
 fn tile_star(c: &Clip, cx: &mut Context<AppView>) -> Stateful<Div> {
@@ -883,78 +841,71 @@ fn open_context_menu(this: &mut AppView, path: PathBuf, at: Point<Pixels>, cx: &
 }
 
 /// "Recent": the newest clips from today, yesterday and the day before, as
-/// many as fit beside the big clip.
+/// many as fit under the big clip's details.
 fn recent_clips(this: &AppView) -> Vec<Clip> {
-    // Inside the bordered Recent card (28 px vertical padding + 40 px header),
-    // each row takes ~84 px (64 px picture + 12 px padding + 8 px gap),
-    // showing at least 4 clips cleanly (and more on taller windows).
-    let fits = (((this.hero_h - 60.) / 84.).floor() as usize).clamp(4, 6);
+    let fits = (((this.hero_h - DETAILS_H) / RECENT_ROW_H).floor() as usize).min(6);
     let now = crate::paths::unix_now();
     let days = [local_date(now), local_date(now - 86_400), local_date(now - 2 * 86_400)];
     this.library.clips.iter().filter(|c| days.contains(&local_date(c.created))).take(fits).cloned().collect()
 }
 
-/// The "Recent" list beside the big clip; hovering a clip makes it the big one.
-fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    // The heading, with a button that hides the list (the big clip takes its room).
-    let hide = div()
-        .id("recent-hide")
-        .size(px(30.))
-        .rounded(px(8.))
+/// "Recent" beside the big clip, at the foot of the panel; hovering a clip
+/// makes it the big one. Hidden, only a button that brings it back.
+fn recent_list(this: &mut AppView, list: Option<Vec<Clip>>, hero: &std::path::Path, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+    let quiet = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .h(px(26.))
+            .px(px(8.))
+            .mx(px(-8.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT)))
+            .child(label)
+    };
+    let foot = div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().justify_end();
+    let Some(list) = list else {
+        return foot.child(div().flex().child(quiet("recent-show", "Show recent clips").on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, false, cx))))).into_any_element();
+    };
+    // One clip is the big one already.
+    if list.len() < 2 {
+        return foot.into_any_element();
+    }
+    let head = div()
+        .flex_none()
+        .h(px(26.))
+        .mb(px(4.))
         .flex()
         .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(SURFACE)))
-        .child(icon("sidebar", 17., rgb(MUTED)))
-        .tooltip(|_, cx| cx.new(|_| Tip("Hide recent clips".into())).into())
-        .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx)));
-    let head = div().flex().items_center().justify_between().child(section("Recent")).child(hide);
-    let mut rows = div().id("recent-list").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(8.));
-    if list.is_empty() {
-        rows = rows.child(muted("Clips from today, yesterday and the day before show up here."));
-    }
+        .justify_between()
+        .child(caps("Recent"))
+        .child(quiet("recent-hide", "Hide").mr(px(0.)).on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx))));
+    let mut rows = div().flex_none().flex().flex_col();
     for c in list {
-        let is_sel = open == Some(c.path.as_path());
-        let is_hero = hero == Some(c.path.as_path());
+        let lit = open == Some(c.path.as_path()) || hero == c.path.as_path();
         let path = c.path.clone();
         let path_r = c.path.clone();
-        let (tag, _) = tag_of(&c);
-        let key = c.path.display().to_string();
         rows = rows.child(
             div()
-                .id(SharedString::from(format!("tn-{key}")))
-                .relative()
+                .id(SharedString::from(format!("tn-{}", c.path.display())))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(12.))
-                .p(px(6.))
+                .h(px(RECENT_ROW_H))
+                .px(px(6.))
                 .rounded(px(10.))
                 .cursor_pointer()
-                .when(is_sel, |d| d.bg(rgb(PANEL_2)))
-                .when(!is_sel, |d| d.bg(rgba((PANEL_2 << 8) | 0x66)).hover(|s| s.bg(rgb(PANEL_2))))
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .w(px(114.))
-                        .h(px(64.))
-                        .flex_none()
-                        .rounded(px(8.))
-                        .overflow_hidden()
-                        .child(cover(&c, 8., cx))
-                        .child(star_button(&c, SharedString::from(format!("tn-star-{key}")), cx).left(px(4.)).top(px(4.)).size(px(22.)))
-                        .when(!c.screenshot && c.duration > 0.0, |d| d.child(div().absolute().right(px(5.)).bottom(px(5.)).child(small_tag(duration(c.play_length()))))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .child(div().flex().min_w(px(0.)).child(rename_label(_this, &c, RenameSpot::Recent, 14., cx)))
-                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).truncate().child(format!("{tag} · {}", time_ago(c.created)))),
-                )
-                .when(is_hero, |d| d.child(accent_ring(10.)))
+                .when(lit, |d| d.bg(rgb(PANEL_2)))
+                .when(!lit, |d| d.hover(|s| s.bg(rgb(SURFACE))))
+                .child(div().flex().w(px(64.)).h(px(36.)).flex_none().child(cover(&c, 5., cx)))
+                .child(div().flex_1().flex().min_w(px(0.)).child(rename_label(this, &c, RenameSpot::Recent, 13., cx)))
+                .child(div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child(time_ago(c.created)))
                 .on_hover(cx.listener({
                     let path = c.path.clone();
                     move |this, hovered: &bool, _, cx| {
@@ -969,23 +920,16 @@ fn tonight(_this: &mut AppView, list: Vec<Clip>, hero: Option<&std::path::Path>,
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx))),
         );
     }
-    div()
-        .w(px(RECENT_W))
-        .h_full()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(rgba((PANEL << 8) | 0xd6))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .overflow_hidden()
-        .child(head)
-        .child(rows)
-        .into_any_element()
+    foot.child(head).child(rows).into_any_element()
 }
+
+/// The space between the big picture and its details, and the lowest the
+/// row gets: the details and two recent clips have to fit.
+const HERO_GAP: f32 = 24.;
+const HERO_MIN_H: f32 = 306.;
+/// About how tall the details, the buttons and "Recent"'s heading are.
+const DETAILS_H: f32 = 210.;
+const RECENT_ROW_H: f32 = 48.;
 
 /// Side padding of the Clips page.
 const PAGE_PAD: f32 = 28.;
@@ -1079,7 +1023,7 @@ fn tile_meta(c: &Clip) -> Div {
         .children(size.map(|s| div().flex_none().flex().child(dot()).child(s)))
 }
 
-fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&std::path::Path>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     if shown.is_empty() {
         if this.library.clips.is_empty() {
             return muted("No clips yet.").into_any_element();
@@ -1241,7 +1185,7 @@ fn strip(this: &mut AppView, shown: &[usize], shape: GridShape, hero: Option<&st
             let ringed = this.clips_ui.ring && this.clips_ui.focus.as_ref() == Some(&c.path);
             let mark = upload_mark(this, c);
             let picked = selecting && this.picked.contains(&c.path);
-            let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) || hero == Some(c.path.as_path()) };
+            let is_sel = if selecting { picked } else { open == Some(c.path.as_path()) };
             let path = c.path.clone();
             let path_r = c.path.clone();
             let id = SharedString::from(format!("st-{}", c.path.display()));
@@ -1715,7 +1659,7 @@ fn month_select(this: &AppView, month: (i32, u32), n: usize, shown: &[usize], cx
 /// Opens a box to type a clip's new name, at `spot`, with the old name
 /// selected so typing replaces it. Enter or clicking elsewhere keeps it; Esc doesn't.
 pub fn begin_rename(this: &mut AppView, path: PathBuf, spot: RenameSpot, window: &mut Window, cx: &mut Context<AppView>) {
-    let Some(name) = this.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title().to_string()) else { return };
+    let Some(name) = this.library.clips.iter().find(|c| c.path == path).map(shown_title) else { return };
     let input = cx.new(|cx| {
         let mut t = TextInput::new(cx, "Clip title", &name);
         t.select_everything(cx);
@@ -1732,7 +1676,7 @@ pub fn begin_rename(this: &mut AppView, path: PathBuf, spot: RenameSpot, window:
 fn commit_rename(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let Some((path, input)) = this.rename.take() else { return };
     let text = input.read(cx).text().trim().to_string();
-    let old = this.library.clips.iter().find(|c| c.path == path).map(|c| c.display_title().to_string());
+    let old = this.library.clips.iter().find(|c| c.path == path).map(shown_title);
     if old.as_deref() != Some(text.as_str()) {
         this.rename_clip(path, text, cx);
     }
@@ -1786,7 +1730,7 @@ fn rename_label(this: &AppView, c: &Clip, spot: RenameSpot, text_size: f32, cx: 
         .rounded(px(4.))
         .cursor_text()
         .hover(|s| s.bg(rgba(0xf4f1ec1f)))
-        .child(div().min_w(px(0.)).text_size(px(text_size)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+        .child(div().min_w(px(0.)).text_size(px(text_size)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(shown_title(c)))
         .child(div().absolute().right(px(3.)).top_0().bottom_0().flex().items_center().invisible().group_hover(group, |s| s.visible()).child(icon("pencil", text_size, rgb(SOFT))))
         .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
             // While picking clips (or Ctrl-clicking), the click picks the clip instead.
@@ -1797,4 +1741,19 @@ fn rename_label(this: &AppView, c: &Clip, spot: RenameSpot, text_size: f32, cx: 
             begin_rename(this, path.clone(), spot, window, cx);
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn unnamed_clips_read_as_a_time() {
+        let clip = |name: &str, title: &str| Clip { path: name.into(), title: title.into(), trigger: "kill".into(), ..Default::default() };
+        assert_eq!(shown_title(&clip("Marathon 2026-12-21 02-07-20.mp4", "")), "Kill at 2:07 AM");
+        assert_eq!(shown_title(&clip("Marathon 2026-12-21 00-30-00.mp4", "")), "Kill at 12:30 AM");
+        assert_eq!(shown_title(&clip("Marathon 2026-12-21 13-40-40.mp4", "")), "Kill at 1:40 PM");
+        assert_eq!(shown_title(&clip("Marathon 2026-12-21 13-40-40.mp4", "Best one")), "Best one");
+        assert_eq!(shown_title(&clip("My ace é.mp4", "")), "My ace é");
+    }
 }

@@ -2635,6 +2635,9 @@ impl AppView {
 
     /// The top bar: logo, page tabs, search, recording pill and the save buttons.
     fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The recorder: one button, showing the game and how full the buffer
+        // is. A click opens its menu, which saves a clip and has the rest.
+        let deck = self.recorder_button(f32::from(window.viewport_size().width), cx);
         // The active tab's highlight slides from tab to tab. Each tab's place
         // is measured as it's drawn; until it is, the active tab is lit by itself.
         let bounds = *self.tab_bounds.borrow();
@@ -2650,7 +2653,9 @@ impl AppView {
             _ => None,
         };
         let highlight = slide.map(|(x, w)| div().absolute().top_0().bottom_0().left(px(x)).w(px(w)).rounded(px(8.)).bg(rgb(PANEL_2)));
-        let tab = |id: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
+        // (Icons where there's room for them.)
+        let icons_on = f32::from(window.viewport_size().width) >= 1120.;
+        let tab = |id: &'static str, glyph: &'static str, label: &'static str, page: Page, active: bool, badge: Option<String>| {
             let cell = self.tab_bounds.clone();
             let ix = tab_index(page);
             let lit = active && slide.is_none();
@@ -2664,10 +2669,19 @@ impl AppView {
                 .py(px(8.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .child(gpui::canvas(move |b, _, _| cell.borrow_mut()[ix] = Some((f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0())
+                .child(gpui::canvas(
+                        move |b, window, _| {
+                            // Moved or resized (its icon came or went): draw the highlight again.
+                            if cell.borrow_mut()[ix].replace((f32::from(b.origin.x), f32::from(b.size.width))) != Some((f32::from(b.origin.x), f32::from(b.size.width))) {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    ).absolute().top_0().left_0().right_0().bottom_0())
                 .when(lit, |d| d.bg(rgb(PANEL_2)))
                 .when(active, |d| d.text_color(rgb(TEXT)))
                 .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
+                .when(icons_on, |d| d.child(icons::icon(glyph, 16., rgb(if active { ACCENT } else { MUTED }))))
                 .child(label)
                 .children(badge.map(|b| {
                     div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)).text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).child(b)
@@ -2685,84 +2699,6 @@ impl AppView {
                 }))
         };
         let unread = self.medal.unread();
-
-        // Recording pill: "Valorant · 30s", with a glowing dot while recording.
-        let st = self.recorder.state();
-        let rec = self.recorder.is_recording();
-        let session = self.recorder.session_running();
-        let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
-        let (pill_text, live): (String, bool) = if rec && self.recorder.session_starting() {
-            (format!("Starting {what}…"), true)
-        } else if let (true, Some(d)) = (rec, session) {
-            (format!("REC {what} · {}", duration(d.as_secs_f64())), true)
-        } else if rec && self.recorder.on_hold() {
-            // The game is away: what's in the buffer waits for it.
-            (format!("{what} · {:.0}s on hold", self.recorder.buffered_secs().min(self.clip_len() as f64).floor()), false)
-        } else if rec {
-            {
-                // Counts up while the buffer fills, then "Ready" once a full-length clip can be saved.
-                let (have, cap) = (self.recorder.buffered_secs(), self.clip_len() as f64);
-                if have >= cap { (format!("{what} · Ready"), true) } else { (format!("{what} · {:.0}s", have.floor()), true) }
-            }
-        } else if self.paused {
-            ("Paused".into(), false)
-        } else if !self.settings.recording.enabled {
-            ("Recording off".into(), false)
-        } else {
-            ("Waiting for a game".into(), false)
-        };
-        let dot = div()
-            .size(px(16.))
-            .flex_none()
-            .rounded(px(99.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(live, |d| d.bg(rgba(0xff5a3c33)))
-            .child(div().size(px(8.)).rounded(px(99.)).bg(rgb(if live { ACCENT } else { MUTED })));
-        let mem = self.recorder.ring.lock().memory_bytes();
-        let pill = div()
-            .id("rec-pill")
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(BORDER)))
-            .child({
-                let cell = self.rec_pill.clone();
-                gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if !this.rec_menu && this.just_closed_menu() {
-                    return;
-                }
-                this.rec_menu = !this.rec_menu;
-                this.settings_menu = None;
-                cx.notify();
-            }))
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(32.))
-            .pl(px(8.))
-            .pr(px(12.))
-            .rounded(px(99.))
-            .bg(rgb(PANEL_2))
-            .text_size(px(13.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(dot)
-            .child(pill_text)
-            // Just the status: recording starts by itself when a game opens, like Medal.
-            .tooltip({
-                let tip = if rec {
-                    format!("{} · {} in memory", st.encoder, crate::library::human_size(mem as u64))
-                } else if self.paused {
-                    format!("Paused with {}. Starts again when a game opens", self.settings.hotkeys.toggle_recording.label())
-                } else if !self.settings.recording.enabled {
-                    "Recording is off in Settings → Recorder".to_string()
-                } else {
-                    "Recording starts by itself when a game opens".to_string()
-                };
-                move |_, cx| cx.new(|_| Tip(tip.clone())).into()
-            });
 
         let search = div()
             .flex()
@@ -2858,11 +2794,11 @@ impl AppView {
                         gpui::canvas(move |b, _, _| cell.borrow_mut()[4] = Some((f32::from(b.origin.x), 0.)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
                     })
                     .children(highlight)
-                    .child(tab("nav-clips", "Clips", Page::Clips, self.page == Page::Clips, None))
+                    .child(tab("nav-clips", "film", "Clips", Page::Clips, self.page == Page::Clips, None))
                     // (A Medal clip plays in the Medal page's popout: no tab for it.)
-                    .when(self.editor_parked.is_some() || self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "Editor", Page::Editor, self.page == Page::Editor, None)))
-                    .child(tab("nav-medal", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
-                    .child(tab("nav-settings", "Settings", Page::Settings, self.page == Page::Settings, None)),
+                    .when(self.editor_parked.is_some() || self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "scissors", "Editor", Page::Editor, self.page == Page::Editor, None)))
+                    .child(tab("nav-medal", "users", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
+                    .child(tab("nav-settings", "sliders", "Settings", Page::Settings, self.page == Page::Settings, None)),
             )
             .child(div().flex_1())
             // A downloaded update: one click installs it and restarts Luma.
@@ -2891,53 +2827,108 @@ impl AppView {
                 )
             })
             .child(search.occlude())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .occlude()
-                    .child({
-                        // Under the pill, lined up with its right edge.
-                        let menu = self.rec_menu.then(|| {
-                            let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                                let _ = e;
-                                this.rec_menu = false;
-                                this.closed_menu();
-                                this.settings_menu = None;
-                                cx.notify();
-                            }));
-                            div().absolute().right_0().top(px(40.)).child(gpui::deferred(panel).with_priority(1))
-                        });
-                        div().relative().child(pill).children(menu)
-                    })
-                    .child(
-                        primary("save-now", "Save clip")
-                            // Its hotkey, as a small key cap after the label.
-                            .when(self.settings.hotkeys.save_clip.vk != 0, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .h(px(20.))
-                                        .px(px(6.))
-                                        .rounded(px(5.))
-                                        .bg(rgba(0x0a0a0b2e))
-                                        .text_size(px(11.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(self.settings.hotkeys.save_clip.label()),
-                                )
-                            })
-                            // Dimmed while nothing is recording (it would only say so).
-                            .when(!rec, |d| d.opacity(0.45))
-                            .tooltip({
-                                let k = self.settings.hotkeys.save_clip.label();
-                                let tip = if rec { format!("Saves the last seconds · {k}") } else { format!("Not recording right now · {k} saves once recording starts") };
-                                move |_, cx| cx.new(|_| Tip(tip.clone())).into()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.save_clip("hotkey", this.clip_len(), cx))),
-                    ),
-            )
+            .child(deck)
+    }
+
+    /// The recorder's button. Luma always holds the last moments of the game:
+    /// the strip shows them as marks, the newest at the right, lighting up
+    /// from there as the buffer fills. A click opens the recording menu.
+    fn recorder_button(&self, window_w: f32, cx: &mut Context<Self>) -> gpui::Div {
+        const MARKS: usize = 24;
+        // A narrow window has no room for the strip.
+        let strip = window_w >= 1040.;
+        let st = self.recorder.state();
+        let rec = self.recorder.is_recording();
+        let session = self.recorder.session_running();
+        let cap = (self.clip_len() as f64).max(1.);
+        let have = if rec { self.recorder.buffered_secs().min(cap) } else { 0. };
+        let what = if st.game.is_empty() { "Desktop".to_string() } else { st.game.clone() };
+        let hold = rec && self.recorder.on_hold();
+        let (name, state, live): (String, String, bool) = if rec && self.recorder.session_starting() {
+            (what, "Starting".into(), true)
+        } else if let (true, Some(d)) = (rec, session) {
+            (what, format!("REC {}", duration(d.as_secs_f64())), true)
+        } else if hold {
+            // The game is away: what's in the buffer waits for it.
+            (what, "On hold".into(), false)
+        } else if rec {
+            // Counts up while the buffer fills, then "Ready" once a full-length clip can be saved.
+            (what, if have >= cap { "Ready".into() } else { duration(have.floor()) }, true)
+        } else if self.paused {
+            ("Paused".into(), String::new(), false)
+        } else if !self.settings.recording.enabled {
+            ("Recording off".into(), String::new(), false)
+        } else {
+            ("Waiting for a game".into(), String::new(), false)
+        };
+        let mem = self.recorder.ring.lock().memory_bytes();
+        let tip = if rec {
+            format!("{} · {} in memory", st.encoder, crate::library::human_size(mem as u64))
+        } else if self.paused {
+            format!("Paused with {}. Starts again when a game opens", self.settings.hotkeys.toggle_recording.label())
+        } else if !self.settings.recording.enabled {
+            "Recording is off in Settings → Recording".to_string()
+        } else {
+            "Recording starts by itself when a game opens".to_string()
+        };
+        let lit = ((have / cap) * MARKS as f64).round() as usize;
+        let marks = (0..MARKS).map(|i| {
+            let on = MARKS - i <= lit;
+            // Brighter towards now; dim while the game is away.
+            let glow = 0.45 + 0.55 * (i as f32 / (MARKS - 1) as f32);
+            div()
+                .w(px(2.))
+                .h_full()
+                .rounded(px(1.))
+                .bg(rgb(if on { if hold { MUTED } else { ACCENT } } else { BORDER_2 }))
+                .when(on, |d| d.opacity(glow))
+        });
+        let status = div()
+            .id("rec-pill")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(36.))
+            .min_w(px(0.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .bg(rgb(if self.rec_menu { PANEL_2 } else { SURFACE }))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .hover(|s| s.bg(rgb(PANEL_2)))
+            .child({
+                let cell = self.rec_pill.clone();
+                gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
+            })
+            .child(div().size(px(8.)).flex_none().rounded(px(99.)).bg(rgb(if session.is_some() { RED } else if live { ACCENT } else { MUTED })))
+            .child(div().min_w(px(0.)).max_w(px(150.)).truncate().child(name))
+            .when(strip, |d| d.child(div().flex_none().w(px(94.)).h(px(14.)).flex().justify_between().children(marks)))
+            .when(!state.is_empty(), |d| d.child(div().flex_none().font_family(DISPLAY).text_color(rgb(if live { ACCENT } else { MUTED })).child(state)))
+            .child(div().flex_none().child(icons::icon(if self.rec_menu { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED))))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.rec_menu && this.just_closed_menu() {
+                    return;
+                }
+                this.rec_menu = !this.rec_menu;
+                this.settings_menu = None;
+                cx.notify();
+            }))
+            // (Not over its own open menu.)
+            .when(!self.rec_menu, |d| d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into()));
+        // Under the button, lined up with its right edge.
+        let menu = self.rec_menu.then(|| {
+            let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.rec_menu = false;
+                this.closed_menu();
+                this.settings_menu = None;
+                cx.notify();
+            }));
+            div().absolute().right_0().top(px(44.)).child(gpui::deferred(panel).with_priority(1))
+        });
+        div().flex_none().relative().occlude().child(status).children(menu)
     }
 }
 
@@ -3400,6 +3391,15 @@ fn window_buttons(window: &Window) -> gpui::Div {
 
 /// The height of the bar with the tabs at the top of the window.
 pub const HEADER_H: f32 = 56.;
+
+/// A length of time in a few letters: "30s", "2 min", "1:30".
+fn span_label(secs: u32) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{}:{:02}", s / 60, s % 60),
+    }
+}
 
 /// A page's tab, by position in the header (4 is the tab row itself).
 fn tab_index(page: Page) -> usize {

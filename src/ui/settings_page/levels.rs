@@ -73,7 +73,7 @@ pub(super) fn volume_slider(this: &AppView, k: usize, v: f32, cx: &mut Context<A
         .child(div().w(px(48.)).text_size(px(13.)).text_color(rgb(if muted { MUTED } else { SOFT })).child(if muted { "Muted".to_string() } else { format!("{:.0}%", v * 100.0) }))
 }
 
-/// The dropdown under the top bar's status pill: pause the replay buffer,
+/// The dropdown under the top bar's recorder: save a clip, pause the replay buffer,
 /// the quality, and the two volumes over their live sound levels.
 pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Stateful<Div> {
     let a = &this.settings.audio;
@@ -170,6 +170,30 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
         quality = quality.child(drop_in(list, "rec-quality"));
     }
 
+    // What it's opened for most: keep the last moments. With recording off,
+    // there's nothing to keep until it's on.
+    let rec = this.recorder.is_recording();
+    let key = &this.settings.hotkeys.save_clip;
+    let save = if this.settings.recording.enabled {
+        primary("rec-save", format!("Save last {}", crate::ui::span_label(this.clip_len())))
+            .when(key.vk != 0, |d| {
+                d.child(div().flex().items_center().h(px(20.)).px(px(6.)).rounded(px(5.)).bg(rgba(0x0a0a0b2e)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).child(key.label()))
+            })
+            // Dimmed while nothing is recording (it would only say so).
+            .when(!rec, |d| d.opacity(0.45))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rec_menu = false;
+                this.settings_menu = None;
+                this.save_clip("hotkey", this.clip_len(), cx);
+                cx.notify();
+            }))
+    } else {
+        primary("rec-turn-on", "Turn on recording").on_click(cx.listener(|this, _, _, cx| {
+            this.settings.recording.enabled = true;
+            this.save_settings(cx);
+        }))
+    };
+
     let mic_level = this.recorder.mic.level.load(std::sync::atomic::Ordering::Relaxed);
     let sys_level = this.recorder.system.level.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -201,6 +225,7 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
                 this.save_settings(cx);
             }
         }))
+        .child(save)
         .child(buttons)
         .child(quality)
         .child(rule())

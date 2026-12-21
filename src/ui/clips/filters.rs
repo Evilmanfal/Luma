@@ -151,8 +151,6 @@ pub(super) fn start_select(this: &mut AppView, cx: &mut Context<AppView>) {
 
 /// Hides or shows the "Recent" list beside the big clip (remembered).
 pub(super) fn set_recent_hidden(this: &mut AppView, hidden: bool, cx: &mut Context<AppView>) {
-    let n = RECENT_SLIDE.get().map(|s| s.1 + 1).unwrap_or(0);
-    RECENT_SLIDE.set(Some((hidden, n, std::time::Instant::now())));
     this.settings.clips.hide_recent = hidden;
     this.hero_pick = None;
     crate::settings::save(&this.settings);
@@ -197,16 +195,6 @@ pub(super) fn menu_fx(key: &'static str) -> (bool, f32) {
 /// A menu `shown` of the way in: faded, and a little above its place.
 fn menu_drop(panel: Stateful<Div>, shown: f32) -> Stateful<Div> {
     panel.opacity(shown).mt(px(-8. * (1. - shown)))
-}
-
-/// The "Recent" list's width.
-pub(super) const RECENT_W: f32 = 388.;
-/// How long "Recent" takes to slide out or in.
-pub(super) const RECENT_SLIDE_TIME: std::time::Duration = std::time::Duration::from_millis(320);
-
-thread_local! {
-    /// The last time "Recent" was hidden or shown: (hidden, its number, when).
-    pub(super) static RECENT_SLIDE: std::cell::Cell<Option<(bool, u32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The View dropdown's height, to open it above its button when there's no room below.

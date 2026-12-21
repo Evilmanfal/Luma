@@ -1492,7 +1492,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                     )
                     .child(master_slider(ed, cx))
                     .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", clock(pos), clock(dur))))
-                    .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(ed.clip.display_title()))
+                    .child(div().flex_1().text_size(px(14.)).text_color(rgb(SOFT)).truncate().child(super::clips::shown_title(&ed.clip)))
                     .child(speed_control(ed, "fs-speed", true, cx))
                     .child(muted("Esc to exit"))
                     .child(
@@ -2065,7 +2065,7 @@ fn title_editor(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
         .rounded(px(8.))
         .cursor_text()
         .hover(|s| s.bg(rgb(PANEL_2)))
-        .child(title(ed.clip.display_title()).max_w(px(560.)).truncate())
+        .child(title(super::clips::shown_title(&ed.clip)).max_w(px(560.)).truncate())
         .child(icon("pencil", 15., rgb(MUTED)))
         .on_click(cx.listener(|this, _, window, cx| begin_rename(this, window, cx)))
         .into_any_element()
@@ -2073,7 +2073,7 @@ fn title_editor(ed: &Editor, cx: &mut Context<AppView>) -> AnyElement {
 
 fn begin_rename(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let Some(ed) = this.editor.as_mut() else { return };
-    let name = ed.clip.display_title().to_string();
+    let name = super::clips::shown_title(&ed.clip);
     let input = cx.new(|cx| {
         let mut t = TextInput::new(cx, "Clip title", &name);
         t.select_everything(cx);
@@ -2091,7 +2091,7 @@ pub fn commit_title(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
     let Some(ed) = this.editor.as_mut() else { return };
     let Some(input) = ed.title_input.take() else { return };
     let text = input.read(cx).text().trim().to_string();
-    if text != ed.clip.display_title().to_string() {
+    if text != super::clips::shown_title(&ed.clip) {
         ed.clip.title = text.clone();
         ed.clip.title_from_medal = false;
         let path = ed.clip.path.clone();

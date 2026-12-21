@@ -128,7 +128,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.))
-                                        .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(c.display_title()))
+                                        .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(shown_title(c)))
                                         .child(div().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(format!(
                                             "{}{} · {}",
                                             if c.game.is_empty() { String::new() } else { format!("{} · ", c.game) },

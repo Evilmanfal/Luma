@@ -28,6 +28,8 @@ fn source(name: &str) -> Option<String> {
         "snowflake" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::SNOWFLAKE),
         "blossom" => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-72 -72 144 144" fill="#000" fill-rule="evenodd"><path d="{}"/></svg>"##, super::mark::BLOSSOM),
         "pause" => filled(r#"<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>"#),
+        "scissors" => stroke(r#"<circle cx="6" cy="7" r="2.6"/><circle cx="6" cy="17" r="2.6"/><path d="M8.2 8.4 20 17M8.2 15.6 20 7"/>"#),
+        "sliders" => stroke(r#"<path d="M4 8h9M19 8h1M4 16h2M12 16h8"/><circle cx="16" cy="8" r="2.6"/><circle cx="9" cy="16" r="2.6"/>"#),
         "copy" => stroke(r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>"#),
         "upload" => stroke(r#"<path d="M12 16V4m0 0-5 5m5-5 5 5M4 20h16"/>"#),
         "more" => filled(r#"<circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>"#),

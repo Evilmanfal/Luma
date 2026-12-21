@@ -359,6 +359,9 @@ pub fn rgba(c: u32) -> Rgba {
 
 /// The design's font, bundled in the exe (assets/fonts, SIL Open Font License).
 pub const FONT: &str = "Inter Tight";
+/// The big clip's name and the recorder's counter: Windows' own DIN, on
+/// every Windows Luma runs on.
+pub const DISPLAY: &str = "Bahnschrift";
 
 pub const BG: u32 = 0x0a0a0b;
 /// Inputs and quiet surfaces.
@@ -464,6 +467,27 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, size: f32
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xf4f1ec3a)))
         .child(super::icons::icon(name, (size * 0.41).round(), rgb(TEXT)))
+}
+
+/// A button that says what it does, with its icon before the words.
+pub fn labelled(id: impl Into<gpui::ElementId>, name: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(38.))
+        .px(px(13.))
+        .rounded(px(10.))
+        .bg(rgba(0xf4f1ec18))
+        .text_size(px(14.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xf4f1ec28)))
+        .child(super::icons::icon(name, 16., rgb(TEXT)))
+        .child(label.into())
 }
 
 /// A filter pill; the selected one is solid off-white.

@@ -318,7 +318,7 @@ pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, in_popout:
             .group("f-copy-making")
             .relative()
             .flex_none()
-            .size(px(44.))
+            .size(px(38.))
             .rounded(px(10.))
             .bg(rgba(0xf4f1ec24))
             .cursor_pointer()
@@ -349,7 +349,7 @@ pub fn copy_button(this: &mut AppView, path: &Path, screenshot: bool, in_popout:
                     .child(icon("x", 14., rgb(TEXT)))
                     .child(div().text_size(px(9.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Cancel?")),
             ),
-        None => icon_button("f-copy", "copy", 44.).when(open, |d| d.bg(rgba(0xf4f1ec3a))),
+        None => labelled("f-copy", "copy", "Copy").when(open, |d| d.bg(rgba(0xf4f1ec3a))),
     };
     let tip = if screenshot { "Copy to clipboard (paste into Discord)" } else { "Copy for Discord" };
     // No tooltip while it shows "Cancel?" (or a popout is open over it).
@@ -441,29 +441,27 @@ fn cancel_ask(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyElem
     float_over_button(this, panel, &format!("copy-ask-{}", path.display()))
 }
 
-/// `panel` above the copy button (its bottom-right at the button's
-/// top-right), drawn over everything, rising in as it opens.
+/// `panel` by the copy button, drawn over everything, sliding in as it opens:
+/// under it on the page, over it in the popout (whose buttons are at the
+/// bottom of the window).
 fn float_over_button(this: &AppView, panel: Stateful<Div>, key: &str) -> AnyElement {
+    let under = this.popout.is_none();
+    let gap = move |d: Stateful<Div>, by: f32| if under { d.mt(px(by)) } else { d.mb(px(by)) };
     let panel: AnyElement = if this.settings.app.animate() {
         panel
-            .with_animation(SharedString::from(key.to_string()), Animation::new(std::time::Duration::from_millis(160)), |d, t| {
+            .with_animation(SharedString::from(key.to_string()), Animation::new(std::time::Duration::from_millis(160)), move |d, t| {
                 let e = 1. - (1. - t).powi(3);
-                d.opacity(e).mb(px(8. + 6. * (1. - e)))
+                gap(d.opacity(e), 8. + 6. * (1. - e))
             })
             .into_any_element()
     } else {
-        panel.mb(px(8.)).into_any_element()
+        gap(panel, 8.).into_any_element()
     };
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .child(deferred(anchored().anchor(gpui::Corner::BottomRight).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1))
-        .into_any_element()
+    let (place, corner) = if under { (div().absolute().bottom_0().left_0(), gpui::Corner::TopLeft) } else { (div().absolute().top_0().right_0(), gpui::Corner::BottomRight) };
+    place.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1)).into_any_element()
 }
 
-/// The menu over the copy button: its bottom-right corner at the button's
-/// top-right, drawn over everything.
+/// The copy button's menu.
 fn copy_menu(this: &AppView, path: &Path, cx: &mut Context<AppView>) -> AnyElement {
     let size = this.library.clips.iter().find(|c| c.path == path).map(|c| std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(c.size_bytes)).unwrap_or(0);
     let item = |id: &'static str, ic: &'static str, title: &'static str, detail: String, kind: CopyKind| {
