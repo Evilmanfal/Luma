@@ -2700,12 +2700,23 @@ impl AppView {
         };
         let unread = self.medal.unread();
 
+        // Small until it's clicked, then it opens out to type in; a click
+        // anywhere else closes it up again.
+        let typing = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let (width, moving) = search_width(typing, self.settings.app.animate());
+        if moving {
+            window.request_animation_frame();
+        }
         let search = div()
+            .id("search")
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| this.search.read(cx).focus_handle(cx).focus(window)))
+            .when(typing, |d| d.on_mouse_down_out(cx.listener(|this, _, window, _| this.focus.focus(window))))
             .flex()
             .items_center()
             .gap(px(8.))
-            .w(px(260.))
-            .min_w(px(120.))
+            .w(px(width))
+            .min_w(px(100.))
             .flex_shrink()
             .h(px(36.))
             .px(px(12.))
@@ -2834,7 +2845,7 @@ impl AppView {
     /// the strip shows them as marks, the newest at the right, lighting up
     /// from there as the buffer fills. A click opens the recording menu.
     fn recorder_button(&self, window_w: f32, cx: &mut Context<Self>) -> gpui::Div {
-        const MARKS: usize = 24;
+        const MARKS: usize = 18;
         // A narrow window has no room for the strip.
         let strip = window_w >= 1040.;
         let st = self.recorder.state();
@@ -2887,13 +2898,13 @@ impl AppView {
             .id("rec-pill")
             .flex()
             .items_center()
-            .gap(px(8.))
-            .h(px(36.))
+            .gap(px(7.))
+            .h(px(32.))
             .min_w(px(0.))
-            .px(px(12.))
+            .px(px(10.))
             .rounded(px(10.))
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(px(12.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .bg(rgb(if self.rec_menu { PANEL_2 } else { SURFACE }))
             .border_1()
@@ -2904,10 +2915,10 @@ impl AppView {
                 gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
             })
             .child(div().size(px(8.)).flex_none().rounded(px(99.)).bg(rgb(if session.is_some() { RED } else if live { ACCENT } else { MUTED })))
-            .child(div().min_w(px(0.)).max_w(px(150.)).truncate().child(name))
-            .when(strip, |d| d.child(div().flex_none().w(px(94.)).h(px(14.)).flex().justify_between().children(marks)))
+            .child(div().min_w(px(0.)).max_w(px(130.)).truncate().child(name))
+            .when(strip, |d| d.child(div().flex_none().w(px(70.)).h(px(12.)).flex().justify_between().children(marks)))
             .when(!state.is_empty(), |d| d.child(div().flex_none().font_family(DISPLAY).text_color(rgb(if live { ACCENT } else { MUTED })).child(state)))
-            .child(div().flex_none().child(icons::icon(if self.rec_menu { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED))))
+            .child(div().flex_none().child(icons::icon(if self.rec_menu { "chevron-up" } else { "chevron-down" }, 12., rgb(MUTED))))
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.rec_menu && this.just_closed_menu() {
                     return;
@@ -2926,7 +2937,7 @@ impl AppView {
                 this.settings_menu = None;
                 cx.notify();
             }));
-            div().absolute().right_0().top(px(44.)).child(gpui::deferred(panel).with_priority(1))
+            div().absolute().right_0().top(px(40.)).child(gpui::deferred(panel).with_priority(1))
         });
         div().flex_none().relative().occlude().child(status).children(menu)
     }
@@ -3391,6 +3402,30 @@ fn window_buttons(window: &Window) -> gpui::Div {
 
 /// The height of the bar with the tabs at the top of the window.
 pub const HEADER_H: f32 = 56.;
+
+/// The search box's width, closed and while typing in it.
+const SEARCH_W: f32 = 130.;
+const SEARCH_OPEN_W: f32 = 300.;
+
+/// How wide the search box is now, and whether it's still opening or closing.
+fn search_width(open: bool, animate: bool) -> (f32, bool) {
+    const TIME: f32 = 0.18;
+    thread_local! {
+        /// Whether it was open, the width it set off from, and when.
+        static STATE: std::cell::Cell<(bool, f32, Option<Instant>)> = const { std::cell::Cell::new((false, SEARCH_W, None)) };
+    }
+    let (was, from, at) = STATE.get();
+    let t = at.map_or(1., |at| (at.elapsed().as_secs_f32() / TIME).min(1.));
+    let end = |open: bool| if open { SEARCH_OPEN_W } else { SEARCH_W };
+    let now = from + (end(was) - from) * (1. - (1. - t).powi(3));
+    if was != open {
+        // Turned round halfway: it goes on from where it is.
+        let at = animate.then(Instant::now);
+        STATE.set((open, now, at));
+        return (if animate { now } else { end(open) }, animate);
+    }
+    (now, t < 1.)
+}
 
 /// A length of time in a few letters: "30s", "2 min", "1:30".
 fn span_label(secs: u32) -> String {

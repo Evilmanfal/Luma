@@ -200,10 +200,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let page_w = (f32::from(viewport.width) - 2. * PAGE_PAD).max(400.);
     let grid = GridShape::fit(page_w, this.settings.clips.large_grid);
 
-    // The big clip gets 45% of the row and its details with "Recent" the
+    // The big clip gets 48% of the row and its details with "Recent" the
     // rest. It keeps a video's shape, unless that would leave no room for
     // "Recent" (a narrow window) or for the library (a low one).
-    let hero_w = (page_w - HERO_GAP) * 0.45;
+    let hero_w = (page_w - HERO_GAP) * 0.48;
     let hero_h = (hero_w * 9. / 16.).min((viewport_h - super::HEADER_H) * 0.5).max(HERO_MIN_H);
     this.hero_h = hero_h;
 
@@ -333,22 +333,6 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
         .children(hero_pic.map(|p| img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
         .when(!c.screenshot && c.duration > 0.0, |d| d.child(tile_badge(duration(c.play_length())).absolute().left(px(10.)).bottom(px(10.))))
-        // Says that a click plays it.
-        .when(!c.screenshot, |d| {
-            d.group("featured").child(
-                div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(
-                    div()
-                        .size(px(60.))
-                        .rounded(px(99.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0xf4f1ece6))
-                        .group_hover("featured", |s| s.bg(rgb(ACCENT)))
-                        .child(icon("play", 26., rgb(BG))),
-                ),
-            )
-        })
         .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
 }
