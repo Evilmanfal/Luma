@@ -172,7 +172,7 @@ thread_local! {
 }
 
 /// Notes whether a menu is open; true while it's still fading.
-pub(super) fn menu_fx_note(key: &'static str, open: bool, animate: bool) -> bool {
+pub(in crate::ui) fn menu_fx_note(key: &'static str, open: bool, animate: bool) -> bool {
     MENU_FX.with(|m| {
         let mut m = m.borrow_mut();
         let e = m.entry(key).or_insert((open, None));
@@ -184,7 +184,7 @@ pub(super) fn menu_fx_note(key: &'static str, open: bool, animate: bool) -> bool
 }
 
 /// Whether a menu is open, and how far its last change has got (0 to 1, eased).
-pub(super) fn menu_fx(key: &'static str) -> (bool, f32) {
+pub(in crate::ui) fn menu_fx(key: &'static str) -> (bool, f32) {
     MENU_FX.with(|m| {
         let (open, at) = m.borrow().get(key).copied().unwrap_or((false, None));
         let t = at.map(|at| (at.elapsed().as_secs_f32() / MENU_FX_TIME.as_secs_f32()).min(1.)).unwrap_or(1.);
@@ -193,7 +193,7 @@ pub(super) fn menu_fx(key: &'static str) -> (bool, f32) {
 }
 
 /// A menu `shown` of the way in: faded, and a little above its place.
-fn menu_drop(panel: Stateful<Div>, shown: f32) -> Stateful<Div> {
+pub(in crate::ui) fn menu_drop(panel: Stateful<Div>, shown: f32) -> Stateful<Div> {
     panel.opacity(shown).mt(px(-8. * (1. - shown)))
 }
 

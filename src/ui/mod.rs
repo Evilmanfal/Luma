@@ -2645,6 +2645,9 @@ impl AppView {
     fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The recorder: one button, showing the game and how full the buffer
         // is. A click opens its menu, which saves a clip and has the rest.
+        if clips::menu_fx_note("rec-menu", self.rec_menu, self.settings.app.animate()) {
+            window.request_animation_frame();
+        }
         let deck = self.recorder_button(f32::from(window.viewport_size().width), cx);
         // The active tab's highlight slides from tab to tab. Each tab's place
         // is measured as it's drawn; until it is, the active tab is lit by itself.
@@ -2855,6 +2858,9 @@ impl AppView {
     /// from there as the buffer fills. A click opens the recording menu.
     fn recorder_button(&self, window_w: f32, cx: &mut Context<Self>) -> gpui::Div {
         const MARKS: usize = 18;
+        // How far open its menu is (0 to 1), fading in and out like the filters' menus.
+        let (_, fx) = clips::menu_fx("rec-menu");
+        let shown = if self.rec_menu { fx } else { 1. - fx };
         // A narrow window has no room for the strip.
         let strip = window_w >= 1040.;
         let st = self.recorder.state();
@@ -2915,7 +2921,7 @@ impl AppView {
             .cursor_pointer()
             .text_size(px(type_scale::SM))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .bg(rgb(if self.rec_menu { PANEL_2 } else { SURFACE }))
+            .bg(rgb(settings_page::mix(SURFACE, PANEL_2, shown)))
             .border_1()
             .border_color(rgb(BORDER))
             .hover(|s| s.bg(rgb(PANEL_2)))
@@ -2927,7 +2933,8 @@ impl AppView {
             .child(div().min_w(px(0.)).max_w(px(130.)).truncate().child(name))
             .when(strip, |d| d.child(div().flex_none().w(px(70.)).h(px(12.)).flex().justify_between().children(marks)))
             .when(!state.is_empty(), |d| d.child(div().flex_none().font_family(DISPLAY).text_color(rgb(if live { ACCENT } else { MUTED })).child(state)))
-            .child(div().flex_none().child(icons::icon(if self.rec_menu { "chevron-up" } else { "chevron-down" }, 12., rgb(MUTED))))
+            // The arrow turns over as the menu opens.
+            .child(icons::icon("chevron-down", 12., rgb(MUTED)).with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5 * shown))))
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.rec_menu && this.just_closed_menu("rec-menu") {
                     return;
@@ -2939,14 +2946,20 @@ impl AppView {
             // (Not over its own open menu.)
             .when(!self.rec_menu, |d| d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into()));
         // Under the button, lined up with its right edge.
-        let menu = self.rec_menu.then(|| {
-            let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.rec_menu = false;
-                this.closed_menu("rec-menu");
-                this.settings_menu = None;
-                cx.notify();
-            }));
-            div().absolute().right_0().top(px(40.)).child(gpui::deferred(panel).with_priority(1))
+        let menu = (self.rec_menu || shown > 0.).then(|| {
+            let panel = settings_page::recording_menu(self, cx).occlude();
+            let panel = if self.rec_menu {
+                panel.on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.rec_menu = false;
+                    this.closed_menu("rec-menu");
+                    this.settings_menu = None;
+                    cx.notify();
+                }))
+            } else {
+                // On its way out: nothing in it can be clicked.
+                panel.child(div().absolute().top_0().left_0().size_full().occlude())
+            };
+            div().absolute().right_0().top(px(40.)).child(gpui::deferred(clips::menu_drop(panel, shown)).with_priority(1))
         });
         div().flex_none().relative().occlude().child(status).children(menu)
     }
