@@ -1585,7 +1585,7 @@ const ROW_GAP: f32 = 14.;
 const HEADER_ROW_H: f32 = 46.;
 const LANE_H: f32 = 26.;
 const TIMELINE_H: f32 = 46.;
-const CONTROLS_H: f32 = 36.;
+const CONTROLS_H: f32 = 52.;
 /// The audio and export panel: its width beside the video, its padding,
 /// and the space between it and the video (or between its two halves).
 const SIDE_PANEL_W: f32 = 340.;
