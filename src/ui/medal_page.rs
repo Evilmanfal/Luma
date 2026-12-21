@@ -2162,7 +2162,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .child(images::avatar(&avatar, 34., cx))
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(|this, _, _, cx| {
-            if !this.medal.menu_open && this.just_closed_menu() {
+            if !this.medal.menu_open && this.just_closed_menu("medal-menu") {
                 return;
             }
             this.medal.menu_open = !this.medal.menu_open;
@@ -2236,7 +2236,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.medal.menu_open = false;
-                this.closed_menu();
+                this.closed_menu("medal-menu");
                 cx.notify();
             }));
         holder = holder.child(div().absolute().right_0().top(px(50.)).child(gpui::deferred(menu).with_priority(1)));

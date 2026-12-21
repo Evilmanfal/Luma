@@ -303,6 +303,33 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
 fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> Stateful<Div> {
     let base = div().id("featured").flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(SURFACE));
     let Some(c) = clip else {
+        if !this.library.clips.is_empty() {
+            let empty_group = this.filter_group.as_ref().and_then(|g| this.library.group(g)).filter(|g| this.library.group_count(&g.id) == 0).map(|g| g.name.clone());
+            let only_group = this.filter_games.is_empty() && !this.favorites_only && !this.external_only && this.search.read(cx).text().is_empty();
+            let (heading, hint, show_clear) = if let Some(name) = empty_group.filter(|_| only_group) {
+                (format!("No clips in {name}"), "Drag clips onto its chip, or add them from a clip's menu.".to_string(), false)
+            } else {
+                ("No clips match".to_string(), "Try clearing a filter or searching for something else.".to_string(), true)
+            };
+            return base
+                .flex()
+                .flex_col()
+                .justify_end()
+                .p(px(28.))
+                .gap(px(8.))
+                .child(div().text_size(px(40.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(heading))
+                .child(div().text_size(px(14.)).text_color(rgb(SOFT)).child(hint))
+                .when(show_clear, |d| {
+                    d.child(div().flex().pt(px(6.)).child(button("hero-clear-filters", "Clear filters").on_click(cx.listener(|this, _, _, cx| {
+                        this.filter_games.clear();
+                        this.favorites_only = false;
+                        this.external_only = false;
+                        super::groups::clear_filter(this);
+                        this.search.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    }))))
+                });
+        }
         let hint = format!(
             "Press {} in a game to save the last {} seconds. Clips go to {}.",
             this.settings.hotkeys.save_clip.label(),
@@ -357,13 +384,13 @@ fn beside(this: &mut AppView, c: &Clip, recent: Option<Vec<Clip>>, open: Option<
         .h_full()
         .flex()
         .flex_col()
-        .p(px(14.))
-        .rounded(px(14.))
+        .p(px(space::LG))
+        .rounded(px(radius::LG))
         .bg(rgba((PANEL << 8) | 0xd6))
         .border_1()
         .border_color(rgb(BORDER))
         .child(div().flex_none().flex().child(info))
-        .child(div().flex_none().flex().mt(px(12.)).child(div().relative().child(actions).children(menu)))
+        .child(div().flex_none().flex().mt(px(space::MD)).child(div().relative().child(actions).children(menu)))
         .child(recent_list(this, recent, &c.path.clone(), open, cx))
         .into_any_element()
 }
@@ -437,24 +464,12 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
     };
 
     // The trigger tag only when it says something ("Kill", "Screenshot"…), not a plain "Clip".
-    let mut tags = div().flex().flex_none().gap(px(6.)).when(tag != "Clip", |d| {
-        d.child(
-            div()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .when(hot, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
-                .when(!hot, |d| d.bg(rgb(PANEL_2)))
-                .child(tag),
-        )
-    });
+    let mut tags = div().flex().flex_none().gap(px(6.)).when(tag != "Clip", |d| d.child(super::kit::badge(tag, hot)));
     if c.favorite {
-        tags = tags.child(div().flex().items_center().px(px(6.)).rounded(px(6.)).bg(rgb(PANEL_2)).child(icon("star-filled", 13., rgb(GOLD))));
+        tags = tags.child(super::kit::badge("", false).flex().items_center().child(icon("star-filled", 13., rgb(GOLD))));
     }
     if c.medal_id.is_some() {
-        tags = tags.child(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgb(PANEL_2)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child("On Medal"));
+        tags = tags.child(super::kit::badge("On Medal", false));
     }
 
     // Upload button: upload, progress, or copy the Medal link once it's up.
@@ -548,20 +563,8 @@ fn clip_details(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Context<
         .children(save_trim)
         .when(in_popout && !c.screenshot, |d| d.child(super::editor::loop_button("f-loop", 38., this.settings.clips.loop_play, cx)))
         .child(
-            div()
-                .id("f-edit")
-                .flex()
-                .items_center()
+            primary("f-edit", if c.screenshot { "Open" } else { "Edit" })
                 .h(px(38.))
-                .px(px(18.))
-                .rounded(px(10.))
-                .bg(rgb(ACCENT))
-                .text_color(rgb(ON_ACCENT))
-                .text_size(px(14.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                .child(if c.screenshot { "Open" } else { "Edit" })
                 .on_click(cx.listener({
                     let path = path.clone();
                     move |this, _, _, cx| this.open_editor(path.clone(), cx)
@@ -842,10 +845,10 @@ fn recent_list(this: &mut AppView, list: Option<Vec<Clip>>, hero: &std::path::Pa
             .flex()
             .items_center()
             .h(px(26.))
-            .px(px(8.))
-            .mx(px(-8.))
-            .rounded(px(6.))
-            .text_size(px(12.))
+            .px(px(space::SM))
+            .mx(px(-space::SM))
+            .rounded(px(radius::SM))
+            .text_size(px(type_scale::SM))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(MUTED))
             .cursor_pointer()
@@ -880,16 +883,16 @@ fn recent_list(this: &mut AppView, list: Option<Vec<Clip>>, hero: &std::path::Pa
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(space::MD))
                 .h(px(RECENT_ROW_H))
                 .px(px(6.))
-                .rounded(px(10.))
+                .rounded(px(radius::MD))
                 .cursor_pointer()
                 .when(lit, |d| d.bg(rgb(PANEL_2)))
                 .when(!lit, |d| d.hover(|s| s.bg(rgb(SURFACE))))
                 .child(div().flex().w(px(64.)).h(px(36.)).flex_none().child(cover(&c, 5., cx)))
                 .child(div().flex_1().flex().min_w(px(0.)).child(rename_label(this, &c, RenameSpot::Recent, 13., cx)))
-                .child(div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child(time_ago(c.created)))
+                .child(div().flex_none().text_size(px(type_scale::SM)).text_color(rgb(MUTED)).child(time_ago(c.created)))
                 .on_hover(cx.listener({
                     let path = c.path.clone();
                     move |this, hovered: &bool, _, cx| {

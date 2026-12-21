@@ -243,6 +243,7 @@ fn open_settings(this: &mut AppView, section: Section) {
     this.rec_menu = false;
     this.settings_menu = None;
     this.settings_section = section;
+    this.cancel_rebind();
     this.page = crate::ui::Page::Settings;
 }
 

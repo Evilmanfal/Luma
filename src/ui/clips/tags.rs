@@ -84,7 +84,7 @@ pub(super) fn tag_row(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Co
             let path = path.clone();
             move |this, _, window, cx| {
                 cx.stop_propagation();
-                if this.tag_open.is_none() && this.just_closed_menu() {
+                if this.tag_open.is_none() && this.just_closed_menu("tag") {
                     return;
                 }
                 if this.tag_open.as_ref() == Some(&path) {
@@ -102,7 +102,7 @@ pub(super) fn tag_row(this: &mut AppView, c: &Clip, in_popout: bool, cx: &mut Co
     if open {
         let panel = tag_picker(this, c, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.tag_open = None;
-            this.closed_menu();
+            this.closed_menu("tag");
             cx.notify();
         }));
         // Opens upward: the details sit at the bottom of the clip.

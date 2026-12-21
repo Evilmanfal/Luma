@@ -98,16 +98,26 @@ pub fn wrap(this: &mut AppView, body: impl IntoElement, window: &mut gpui::Windo
         let dead = 10.0;
         if window.is_window_active() && dy.abs() > dead {
             let now = std::time::Instant::now();
-            let dt = this.scroll.last_frame.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.05);
-            this.scroll.last_frame = Some(now);
-            let speed = (dy.abs() - dead) * 12.0;
-            let s = &this.scroll;
-            let before = s.pos();
-            s.set_pos(before + (speed * dt).copysign(dy));
-            if (s.pos() - before).abs() > 0.01 {
-                window.request_animation_frame();
+            let prev = this.scroll.last_frame.replace(now);
+            if let Some(t) = prev {
+                let dt = now.duration_since(t).as_secs_f32().min(0.05);
+                let speed = (dy.abs() - dead) * 12.0;
+                let s = &this.scroll;
+                let before = s.pos();
+                s.set_pos(before + (speed * dt).copysign(dy));
+                if (s.pos() - before).abs() > 0.01 {
+                    window.request_animation_frame();
+                } else {
+                    this.scroll.last_frame = None;
+                }
             } else {
-                this.scroll.last_frame = None;
+                let s = &this.scroll;
+                let can_move = (dy > 0.0 && s.pos() < s.max() - 0.01) || (dy < 0.0 && s.pos() > 0.01);
+                if can_move {
+                    window.request_animation_frame();
+                } else {
+                    this.scroll.last_frame = None;
+                }
             }
         } else {
             this.scroll.last_frame = None;

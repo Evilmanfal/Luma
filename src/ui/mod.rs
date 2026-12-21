@@ -13,6 +13,7 @@ mod groups;
 mod images;
 pub mod mark;
 pub mod icons;
+pub mod kit;
 mod medal_page;
 mod report_page;
 mod scroller;
@@ -151,7 +152,7 @@ pub struct AppView {
     pub rec_menu: bool,
     /// When a dropdown last closed from a click outside it. A click on its
     /// own button closes it that way first; the button then doesn't reopen it.
-    menu_closed_at: Option<Instant>,
+    menu_closed_at: Option<(&'static str, Instant)>,
     /// A redraw for the sound level meters is on its way.
     level_tick: bool,
     rec_pill: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -897,6 +898,7 @@ impl AppView {
     /// previews, decoded pictures) before the window closes. Recording,
     /// hotkeys, auto-clip, uploads and the tray carry on.
     fn to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_rebind();
         self.last_bounds = Some(window.window_bounds());
         self.in_tray = true;
         self.reopening = false;
@@ -1546,13 +1548,19 @@ impl AppView {
     }
 
     /// A dropdown closed because of a click outside it.
-    pub fn closed_menu(&mut self) {
-        self.menu_closed_at = Some(Instant::now());
+    pub fn closed_menu(&mut self, menu: &'static str) {
+        self.menu_closed_at = Some((menu, Instant::now()));
     }
 
-    /// A dropdown just closed from this same click: its button shouldn't reopen it.
-    pub fn just_closed_menu(&mut self) -> bool {
-        self.menu_closed_at.take().is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+    /// This dropdown just closed from this same click: its button shouldn't reopen it.
+    pub fn just_closed_menu(&mut self, menu: &'static str) -> bool {
+        if let Some((m, t)) = self.menu_closed_at {
+            if m == menu && t.elapsed() < Duration::from_millis(400) {
+                self.menu_closed_at = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Clipping was stopped by hand.
@@ -2687,6 +2695,7 @@ impl AppView {
                     div().px(px(6.)).rounded(px(999.)).bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)).text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).child(b)
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.cancel_rebind();
                     this.page = page;
                     if page == Page::Editor {
                         this.unpark_editor(window, cx);
@@ -2714,13 +2723,13 @@ impl AppView {
             .when(typing, |d| d.on_mouse_down_out(cx.listener(|this, _, window, _| this.focus.focus(window))))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(space::SM))
             .w(px(width))
             .min_w(px(100.))
             .flex_shrink()
             .h(px(36.))
-            .px(px(12.))
-            .rounded(px(10.))
+            .px(px(space::MD))
+            .rounded(px(radius::MD))
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
@@ -2902,9 +2911,9 @@ impl AppView {
             .h(px(32.))
             .min_w(px(0.))
             .px(px(10.))
-            .rounded(px(10.))
+            .rounded(px(radius::MD))
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(px(type_scale::SM))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .bg(rgb(if self.rec_menu { PANEL_2 } else { SURFACE }))
             .border_1()
@@ -2914,13 +2923,13 @@ impl AppView {
                 let cell = self.rec_pill.clone();
                 gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().right_0().bottom_0()
             })
-            .child(div().size(px(8.)).flex_none().rounded(px(99.)).bg(rgb(if session.is_some() { RED } else if live { ACCENT } else { MUTED })))
+            .child(div().size(px(8.)).flex_none().rounded(px(radius::PILL)).bg(rgb(if session.is_some() { RED } else if live { ACCENT } else { MUTED })))
             .child(div().min_w(px(0.)).max_w(px(130.)).truncate().child(name))
             .when(strip, |d| d.child(div().flex_none().w(px(70.)).h(px(12.)).flex().justify_between().children(marks)))
             .when(!state.is_empty(), |d| d.child(div().flex_none().font_family(DISPLAY).text_color(rgb(if live { ACCENT } else { MUTED })).child(state)))
             .child(div().flex_none().child(icons::icon(if self.rec_menu { "chevron-up" } else { "chevron-down" }, 12., rgb(MUTED))))
             .on_click(cx.listener(|this, _, _, cx| {
-                if !this.rec_menu && this.just_closed_menu() {
+                if !this.rec_menu && this.just_closed_menu("rec-menu") {
                     return;
                 }
                 this.rec_menu = !this.rec_menu;
@@ -2933,7 +2942,7 @@ impl AppView {
         let menu = self.rec_menu.then(|| {
             let panel = settings_page::recording_menu(self, cx).occlude().on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                 this.rec_menu = false;
-                this.closed_menu();
+                this.closed_menu("rec-menu");
                 this.settings_menu = None;
                 cx.notify();
             }));

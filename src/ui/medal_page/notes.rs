@@ -21,7 +21,7 @@ pub(super) fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> Any
         .hover(|s| s.bg(rgb(BORDER_2)))
         .child(icon("bell", 18., rgb(TEXT)))
         .on_click(cx.listener(|this, _, _, cx| {
-            if !this.medal.notes_open && this.just_closed_menu() {
+            if !this.medal.notes_open && this.just_closed_menu("medal-notes") {
                 return;
             }
             this.medal.notes_open = !this.medal.notes_open;
@@ -56,7 +56,7 @@ pub(super) fn notes_button(this: &mut AppView, cx: &mut Context<AppView>) -> Any
     if open {
         let panel = notes_panel(this, cx).occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.medal.notes_open = false;
-            this.closed_menu();
+            this.closed_menu("medal-notes");
             cx.notify();
         }));
         // Hangs from the bell's right edge.

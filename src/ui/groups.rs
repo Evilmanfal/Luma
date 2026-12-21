@@ -673,9 +673,13 @@ pub fn select_button(this: &mut AppView, bar: Bar, cx: &mut Context<AppView>) ->
     // Only the bar it was opened from shows the menu (both bars can be drawn at once).
     let open = this.groups_ui.pick_open == Some(bar);
     let cell = this.groups_ui.pick_btn[bar as usize].clone();
-    let btn = button(if bar == Bar::Page { "sel-group" } else { "sel-group-float" }, "Group")
+    let menu_id = if bar == Bar::Page { "sel-group" } else { "sel-group-float" };
+    let btn = button(menu_id, "Group")
         .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(move |this, _, _, cx| {
+            if this.groups_ui.pick_open != Some(bar) && this.just_closed_menu(menu_id) {
+                return;
+            }
             this.groups_ui.pick_open = if this.groups_ui.pick_open.is_some() { None } else { Some(bar) };
             if this.groups_ui.pick_open.is_none() {
                 this.groups_ui.naming = None;
@@ -701,8 +705,9 @@ pub fn select_button(this: &mut AppView, bar: Bar, cx: &mut Context<AppView>) ->
             .flex_col()
             .occlude()
             .children(lines)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 this.groups_ui.pick_open = None;
+                this.closed_menu(menu_id);
                 if this.groups_ui.naming.as_ref().is_some_and(|n| n.place == Place::Select) {
                     this.groups_ui.naming = None;
                 }

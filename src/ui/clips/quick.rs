@@ -60,7 +60,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
     let btn = button("quick-clips", "")
         .child(div().flex().items_center().gap(px(6.)).child("Clips").child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(SOFT))))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.quick_open && this.just_closed_menu() {
+            if !this.quick_open && this.just_closed_menu("quick") {
                 return;
             }
             this.quick_open = !this.quick_open;
@@ -220,7 +220,7 @@ pub fn quick_picker(this: &mut AppView, current: &std::path::Path, cx: &mut Cont
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.quick_open = false;
-                this.closed_menu();
+                this.closed_menu("quick");
                 cx.notify();
             }));
         holder = holder.child(div().absolute().right_0().top(px(44.)).child(deferred(panel).with_priority(1)));
