@@ -217,6 +217,87 @@ pub fn set_enabled(tkhd: &mut [u8], on: bool) {
     }
 }
 
+/// The boxes directly inside `b[start..end]`: (type, where its contents
+/// start, where it ends).
+fn spans(b: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut o = start;
+    while o + 8 <= end {
+        let size = u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+        if size < 8 || o + size > end {
+            break;
+        }
+        out.push(([b[o + 4], b[o + 5], b[o + 6], b[o + 7]], o + 8, o + size));
+        o += size;
+    }
+    out
+}
+
+/// Where an AAC track's bitrates (largest, then average: 4 bytes each) are
+/// in `b`, given its `trak`'s contents.
+fn aac_bitrates(b: &[u8], trak: (usize, usize)) -> Option<usize> {
+    let inside = |(s, e): (usize, usize), kind: &[u8; 4]| spans(b, s, e).into_iter().find(|c| &c.0 == kind).map(|c| (c.1, c.2));
+    let stsd = [b"mdia", b"minf", b"stbl", b"stsd"].into_iter().try_fold(trak, inside)?;
+    // The first sample description: its 28 bytes of sound fields, then boxes.
+    let entry = spans(b, stsd.0 + 8, stsd.1).into_iter().next()?;
+    let esds = inside((entry.1 + 28, entry.2), b"esds")?;
+    // ES descriptor (tag 3), then the decoder config (tag 4): type, stream
+    // type, buffer size, then the bitrates.
+    let mut p = esds.0 + 4;
+    let length = |p: &mut usize| -> Option<()> {
+        for _ in 0..4 {
+            let v = *b.get(*p)?;
+            *p += 1;
+            if v & 0x80 == 0 {
+                return Some(());
+            }
+        }
+        Some(())
+    };
+    (*b.get(p)? == 3).then_some(())?;
+    p += 1;
+    length(&mut p)?;
+    let flags = *b.get(p + 2)?;
+    p += 3;
+    if flags & 0x80 != 0 {
+        p += 2;
+    }
+    if flags & 0x40 != 0 {
+        p += 1 + *b.get(p)? as usize;
+    }
+    if flags & 0x20 != 0 {
+        p += 2;
+    }
+    (*b.get(p)? == 4).then_some(())?;
+    p += 1;
+    length(&mut p)?;
+    (p + 13 <= esds.1).then_some(p + 5)
+}
+
+/// Windows' players (Media Player, Films & TV, Explorer's preview) don't go
+/// by which tracks are turned on (see `plays`): they play the sound track
+/// that says it has the highest bitrate. A mic's track often does (noise
+/// takes more to describe), so they played only the mic. This lowers the
+/// turned-off tracks' bitrates below the lowest turned-on one's. `moov`: a
+/// whole `moov` box. (Luma reads every track all the same.)
+pub fn favor_playing_audio(moov: &mut [u8]) {
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    for t in spans(moov, 8, moov.len()).into_iter().filter(|c| &c.0 == b"trak") {
+        let Some(at) = aac_bitrates(moov, (t.1, t.2)) else { continue };
+        let Some(tkhd) = spans(moov, t.1, t.2).into_iter().find(|c| &c.0 == b"tkhd") else { continue };
+        let rate = u32::from_be_bytes(moov[at..at + 4].try_into().unwrap()).max(u32::from_be_bytes(moov[at + 4..at + 8].try_into().unwrap()));
+        if moov.get(tkhd.1 + 3).is_some_and(|f| f & 1 != 0) { on.push(rate) } else { off.push(at) }
+    }
+    let Some(lowest) = on.into_iter().min() else { return };
+    for at in off {
+        for slot in [at, at + 4] {
+            let v = u32::from_be_bytes(moov[slot..slot + 4].try_into().unwrap());
+            moov[slot..slot + 4].copy_from_slice(&v.min(lowest / 2).to_be_bytes());
+        }
+    }
+}
+
 /// A track's entry in the index. `like`: the same track's in the sample file.
 /// `enabled`: whether players play it (see `plays`).
 fn trak(t: &mut Track, like: &[u8], movie_scale: i64, enabled: bool) -> Result<Vec<u8>> {
@@ -368,7 +449,9 @@ impl Writer {
             let enabled = t.name.is_none_or(|n| plays(&names, n));
             traks.extend(trak(t, like, movie_scale, enabled)?);
         }
-        self.out.write_all(&make(b"moov", &[&make(b"mvhd", &[&with_duration(mvhd, false, duration)?]), &traks]))?;
+        let mut moov = make(b"moov", &[&make(b"mvhd", &[&with_duration(mvhd, false, duration)?]), &traks]);
+        favor_playing_audio(&mut moov);
+        self.out.write_all(&moov)?;
         let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
         file.seek(SeekFrom::Start(self.data_at + 8))?;
         file.write_all(&(self.at - self.data_at).to_be_bytes())?;
@@ -442,6 +525,29 @@ mod tests {
         let b = with_duration(&[0; 100], false, 86_400 * 60_000).unwrap();
         assert_eq!(b[16..20], [255; 4]);
         assert_eq!(with_duration(&[0; 100], true, 5).unwrap()[20..24], [0, 0, 0, 5]);
+    }
+
+    /// A sound track's index entry, turned on or off, saying `rate` bit/s.
+    fn sound_trak(on: bool, rate: u32) -> Vec<u8> {
+        let mut esds = vec![0, 0, 0, 0, 3, 25, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0];
+        esds.extend_from_slice(&rate.to_be_bytes());
+        esds.extend_from_slice(&rate.to_be_bytes());
+        esds.extend_from_slice(&[5, 2, 0x11, 0x90, 6, 1, 2]);
+        let mp4a = make(b"mp4a", &[&[0; 28], &make(b"esds", &[&esds])]);
+        let stsd = make(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &mp4a]);
+        let mdia = make(b"mdia", &[&make(b"minf", &[&make(b"stbl", &[&stsd])])]);
+        make(b"trak", &[&make(b"tkhd", &[&[0, 0, 0, on as u8, 9]]), &mdia])
+    }
+
+    #[test]
+    fn windows_plays_the_mix() {
+        let mut moov = make(b"moov", &[&sound_trak(true, 160_000), &sound_trak(false, 192_000), &sound_trak(false, 90_000)]);
+        favor_playing_audio(&mut moov);
+        let traks: Vec<_> = spans(&moov, 8, moov.len()).into_iter().map(|t| {
+            let at = aac_bitrates(&moov, (t.1, t.2)).unwrap();
+            (u32::from_be_bytes(moov[at..at + 4].try_into().unwrap()), u32::from_be_bytes(moov[at + 4..at + 8].try_into().unwrap()))
+        }).collect();
+        assert_eq!(traks, [(160_000, 160_000), (80_000, 80_000), (80_000, 80_000)]);
     }
 
     #[test]

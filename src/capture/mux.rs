@@ -291,6 +291,7 @@ pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
     }
     let total = out.len() as u32;
     out[0..4].copy_from_slice(&total.to_be_bytes());
+    super::mp4::favor_playing_audio(&mut out);
     f.set_len(moov_at)?;
     f.seek(SeekFrom::Start(moov_at))?;
     f.write_all(&out)?;
