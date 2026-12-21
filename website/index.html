@@ -813,15 +813,41 @@ function frame(){
 
   // themes rail
   const tp = clamp01((y - L.tTop) / L.tLen);
-  // Each card rests under the heading for a while, then glides to the next.
-  const raw = tp * (themes.length - 1);
-  const i = Math.min(themes.length - 1, Math.floor(raw)), f = raw - i;
-  const k = clamp01((f - .35) / .5), pos = i + k * k * (3 - 2 * k);
+  const pos = tp * (themes.length - 1);
   rail.style.transform = `translate3d(${-pos * L.step}px,0,0)`;
   const mid = y + vh * .5;
   if (mid > L.tTop && mid < L.tTop + L.tH) applyTheme(Math.round(pos));
   else resetTheme();
 }
+
+/* theme rail wheel stepping: one scroll notch moves straight to the next theme */
+let wheelCool = 0, wheelAccum = 0, wheelResetT = 0;
+const themeStopY = i => L.tTop + (i / (themes.length - 1)) * L.tLen;
+addEventListener('wheel', e => {
+  if (reduce || e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  const y = scrollY;
+  if (y < L.tTop - 2 || y > L.tTop + L.tLen + 2) { wheelAccum = 0; return; }
+  const dir = Math.sign(e.deltaY);
+  if (!dir) return;
+
+  const cur = Math.round(clamp01((y - L.tTop) / L.tLen) * (themes.length - 1));
+  const next = cur + dir;
+  if (next < 0 || next >= themes.length) { wheelAccum = 0; return; }
+
+  e.preventDefault();
+  const now = performance.now();
+  if (now < wheelCool) return;
+  wheelAccum += e.deltaY;
+  clearTimeout(wheelResetT);
+  wheelResetT = setTimeout(() => { wheelAccum = 0; }, 140);
+  const isDiscrete = e.deltaMode === 1 || Math.abs(e.deltaY) >= 40;
+  if (!isDiscrete && Math.abs(wheelAccum) < 40) return;
+
+  wheelAccum = 0;
+  wheelCool = now + 260;
+  scrollTo({ top: themeStopY(next), behavior: 'instant' });
+  kick();
+}, { passive: false });
 
 /* one loop: ease sy toward scrollY with a time-based damping, stop when there */
 let raf = 0, lastT = 0, lastY = scrollY;
