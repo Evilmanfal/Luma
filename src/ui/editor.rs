@@ -992,23 +992,24 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // A grip on each trim edge (your own clips only): drag it to trim.
     if ed.watch.is_none() {
         let grip = |id: &'static str, at: f32, ml: f32| {
+            let fg = on_color(resolve(ACCENT));
             div()
                 .id(id)
                 .absolute()
-                .top(px(11.))
-                .h(px(24.))
-                .w(px(10.))
+                .top(px(8.))
+                .h(px(30.))
+                .w(px(12.))
                 .ml(px(ml))
                 .left(gpui::relative(at))
-                .rounded(px(3.))
+                .rounded(px(4.))
                 .bg(rgb(ACCENT))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
-                .child(div().w(px(2.)).h(px(10.)).rounded(px(1.)).bg(rgba(0x0a0a0b99)))
+                .child(div().w(px(2.)).h(px(14.)).rounded(px(1.)).bg(gpui::rgb(fg)).opacity(0.75))
         };
-        timeline = timeline.child(grip("trim-start", pct(ed.start), -4.)).child(grip("trim-end", pct(ed.end), -6.));
+        timeline = timeline.child(grip("trim-start", pct(ed.start), -5.)).child(grip("trim-end", pct(ed.end), -7.));
     }
     for (a, b) in &ed.cuts {
         timeline = timeline.child(
@@ -1042,7 +1043,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                         if ed.watch.is_none() {
                             let to_start = (x - (ed.start / d) as f32 * w).abs();
                             let to_end = (x - (ed.end / d) as f32 * w).abs();
-                            if to_start.min(to_end) <= 8.0 {
+                            if to_start.min(to_end) <= 12.0 {
                                 ed.remember_trim();
                                 ed.trim_drag = Some(to_start <= to_end);
                             }
@@ -1090,7 +1091,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     let pos = ed.position;
     let looping = this.settings.clips.loop_play;
-    let controls = div()
+    let transport = div()
         .flex()
         .items_center()
         .gap(px(8.))
@@ -1115,14 +1116,14 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.notify();
         })))
         .child(speed_control(ed, "speed", true, cx))
-        .child(div().text_size(px(13.)).child(format!("{} / {}", clock(pos), clock(dur))))
-        .child(div().flex_1())
-        .child(loop_button("loop", 36., looping, cx));
+        .child(div().px(px(6.)).text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} / {}", clock(pos), clock(dur))));
     // Trimming and cutting: only for your own clips, not ones you're watching.
-    let controls = if ed.watch.is_some() {
-        controls
+    let edit_group = div().flex().items_center().gap(px(8.)).child(loop_button("loop", 36., looping, cx));
+    let edit_group = if ed.watch.is_some() {
+        edit_group
     } else {
-        controls
+        edit_group
+        .child(super::kit::toolbar_divider())
         .child(button("set-start", "Start here").tooltip(|_, cx| cx.new(|_| Tip("Trim the start to the playhead · I (or drag the left edge)".into())).into()).on_click(cx.listener(|this, _, _, cx| {
             if let Some(ed) = this.editor.as_mut() {
                 ed.start_here();
@@ -1172,6 +1173,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             cx.notify();
         })))
     };
+    let controls = super::kit::toolbar_bar().child(transport).child(edit_group);
 
     let layout = choose_layout(ed, window);
 

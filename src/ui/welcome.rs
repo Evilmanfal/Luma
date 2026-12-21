@@ -205,13 +205,13 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .child(page::primary("welcome-next", if last { "Done" } else { "Next" }).on_click(cx.listener(move |this, _, _, cx| if last { close(this, false, cx) } else { go(this, step + 1, cx) }))),
         );
     let card = div()
-        .w(px(640.))
-        // As tall on every step, so the buttons stay put.
-        .h(px(470.).min(window.viewport_size().height - px(90.)))
+        .w(px(680.))
+        // Tall enough for the 14-theme picker without awkward clipping.
+        .h(px(540.).min(window.viewport_size().height - px(80.)))
         .flex()
         .flex_col()
         .p(px(28.))
-        .rounded(px(20.))
+        .rounded(px(radius::XL))
         .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(BORDER))

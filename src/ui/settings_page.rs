@@ -551,6 +551,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let title_text = section_name(current);
     let wide = f32::from(window.viewport_size().width) >= SIDE_MIN_WINDOW_W;
     let side = if wide { side_for(this, current) } else { None };
+    let compact_banner = (!wide).then(|| inline_summary_for(this, current)).flatten();
     let body = section_body(this, current, wide, window, cx);
     // A setting picked from the search: once it's been drawn, scroll it to a
     // little below the top of the page (and keep drawing while it's lit).
@@ -590,7 +591,8 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .overflow_y_scroll()
                 .pl(px(40.))
                 .py(px(24.))
-                .child(div().pb(px(24.)).text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).child(title_text.to_string()))
+                .child(div().pb(px(20.)).text_size(px(type_scale::HERO)).font_weight(FontWeight::EXTRA_BOLD).child(title_text.to_string()))
+                .children(compact_banner)
                 .child({
                     let content = match side {
                         Some(side) => div().flex().items_start().gap(px(40.)).child(div().flex_1().min_w(px(0.)).max_w(px(760.)).child(body)).child(side),
@@ -717,6 +719,65 @@ fn side_for(this: &AppView, sec: Section) -> Option<Div> {
             ])
         }
     })
+}
+
+/// Compact inline summary strip shown when the window is narrower than
+/// `SIDE_MIN_WINDOW_W`, so key settings status stays visible at every width.
+fn inline_summary_for(this: &AppView, sec: Section) -> Option<Div> {
+    let s = &this.settings;
+    let (title, detail, pill): (String, String, String) = match sec {
+        Section::Recorder | Section::Reports => return None,
+        Section::Audio => {
+            let a = &s.audio;
+            let tracks = if a.separate_tracks && a.microphone && a.system_audio { 2 } else if a.system_audio || a.microphone { 1 } else { 0 };
+            (
+                match tracks { 0 => "No audio recorded".into(), 1 => "1 mixed audio track".into(), n => format!("{n} separate audio tracks") },
+                format!("Noise suppression: {} · Push to talk: {}", on_off(a.noise_suppression), on_off(a.push_to_talk)),
+                if tracks == 2 { "Isolated".into() } else { "Active".into() },
+            )
+        }
+        Section::Hotkeys => (
+            format!("Save clip: {}", s.hotkeys.save_clip.label()),
+            format!("Saves the last {}", clip_len_label(this.clip_len())),
+            "Hotkeys".into(),
+        ),
+        Section::AutoClip => (
+            if s.autoclip.enabled { format!("Auto-clipping · {}s window", s.autoclip.before_secs + s.autoclip.after_secs) } else { "Auto-clipping off".into() },
+            format!("Screen detection: {} · Voice clipping: {}", on_off(s.autoclip.screen_detection), on_off(s.voice.enabled)),
+            on_off(s.autoclip.enabled),
+        ),
+        Section::Games => {
+            let names = games_listed(this);
+            let rec = names.iter().filter(|n| s.game(n).record).count();
+            (format!("{rec} of {} detected games recorded", names.len()), format!("Custom games added: {}", s.custom_games.len()), "Library".into())
+        }
+        Section::Storage => (
+            format!("{} across {} clips", crate::library::human_size(this.library.total_bytes()), this.library.clips.len()),
+            format!("Limit: {}", if s.storage.limit_gb == 0 { "None".into() } else { format!("{} GB", s.storage.limit_gb) }),
+            "Storage".into(),
+        ),
+        Section::ClipsPage => (
+            if s.clips.hide_top { "Grid-only Clips layout".into() } else { "Theatre hero + clip grid".into() },
+            format!("Autoplay hero: {} · Hover preview: {}", on_off(s.clips.autoplay_big), on_off(s.clips.autoplay_hover)),
+            "Layout".into(),
+        ),
+        Section::Alerts => (
+            if s.overlay.window_overlay { format!("Notices: {}", s.overlay.corner.replace('-', " ")) } else { "Clip notices off".into() },
+            format!("Sounds: {} · Keys in clips: {}", on_off(s.sounds.enabled), on_off(s.overlay.input_overlay)),
+            "Overlay".into(),
+        ),
+        Section::Medal => (
+            if this.medal.signed_in() { "Signed in to Medal".into() } else { "Not signed in to Medal".into() },
+            format!("Two-way Medal library sync: {}", on_off(s.storage.add_to_medal)),
+            if this.medal.signed_in() { "Synced".into() } else { "Optional".into() },
+        ),
+        Section::App => (
+            format!("Luma v{}", env!("CARGO_PKG_VERSION")),
+            format!("Auto-update: {} · Start with Windows: {}", on_off(s.app.auto_update), on_off(s.app.launch_automatically)),
+            "App".into(),
+        ),
+    };
+    Some(super::kit::inline_summary_strip(title, detail, pill))
 }
 
 /// One option in a segmented control.

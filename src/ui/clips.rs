@@ -188,10 +188,10 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     // of the grid below it, between 300 px (small windows) and 470 px. It
     // fills the row beside "Recent", cropped to fit.
     // Leave room for the filters, month heading and a full row of the grid
-    // below, while keeping the top area tall enough to show more of the hero
-    // clip and four full Recent clips cleanly inside the bordered panel.
+    // below, keeping the clip grid visible above the fold on 1080p/125% DPI
+    // displays while still framing the hero clip and Recent list cleanly.
     let below = 20. + 36. + 20. + 34. + grid.row_h + 28.;
-    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(404., 500.);
+    let hero_h = (viewport_h - super::HEADER_H - 24. - below).clamp(300., 390.);
     this.hero_h = hero_h;
 
     // "Recent" (the last three days) includes the big clip. The big clip is

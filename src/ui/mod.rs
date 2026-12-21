@@ -13,6 +13,7 @@ mod groups;
 mod images;
 pub mod mark;
 pub mod icons;
+pub mod kit;
 mod medal_page;
 mod report_page;
 mod scroller;

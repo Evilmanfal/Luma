@@ -385,61 +385,167 @@ pub const RED: u32 = 0xff5a5a;
 pub const GOLD: u32 = 0xf2c14e;
 pub const BLUE: u32 = 0x7cc4ff;
 
+/// Semantic spacing scale (in pixels).
+#[allow(dead_code)]
+pub mod space {
+    pub const XS: f32 = 4.;
+    pub const SM: f32 = 8.;
+    pub const MD: f32 = 12.;
+    pub const LG: f32 = 16.;
+    pub const XL: f32 = 24.;
+    pub const XXL: f32 = 28.;
+}
+
+/// Semantic corner radius scale (in pixels).
+#[allow(dead_code)]
+pub mod radius {
+    pub const SM: f32 = 6.;
+    pub const MD: f32 = 10.;
+    pub const LG: f32 = 14.;
+    pub const XL: f32 = 18.;
+    pub const PILL: f32 = 999.;
+}
+
+/// Semantic font-size scale (in pixels).
+#[allow(dead_code)]
+pub mod type_scale {
+    pub const CAPTION: f32 = 11.;
+    pub const SM: f32 = 12.;
+    pub const BODY: f32 = 14.;
+    pub const SUBHEAD: f32 = 15.;
+    pub const TITLE: f32 = 26.;
+    pub const HERO: f32 = 30.;
+}
+
+/// Resolved semantic colour tokens for the currently active (and possibly
+/// cross-fading) theme, including computed high-contrast foregrounds.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeTokens {
+    pub bg: u32,
+    pub surface: u32,
+    pub panel: u32,
+    pub panel_2: u32,
+    pub line: u32,
+    pub border: u32,
+    pub border_2: u32,
+    pub text: u32,
+    pub soft: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub on_accent: u32,
+    pub red: u32,
+    pub gold: u32,
+    pub blue: u32,
+}
+
+/// Returns the active theme's resolved semantic tokens.
+#[allow(dead_code)]
+pub fn tokens() -> ThemeTokens {
+    let accent = resolve(ACCENT);
+    ThemeTokens {
+        bg: resolve(BG),
+        surface: resolve(SURFACE),
+        panel: resolve(PANEL),
+        panel_2: resolve(PANEL_2),
+        line: resolve(LINE),
+        border: resolve(BORDER),
+        border_2: resolve(BORDER_2),
+        text: resolve(TEXT),
+        soft: resolve(SOFT),
+        muted: resolve(MUTED),
+        accent,
+        accent_hover: resolve(ACCENT_HOVER),
+        on_accent: on_color(accent),
+        red: resolve(RED),
+        gold: resolve(GOLD),
+        blue: resolve(BLUE),
+    }
+}
+
+/// WCAG 2.1 relative luminance for a 0xRRGGBB colour.
+pub fn relative_luminance(c: u32) -> f32 {
+    let chan = |shift: u32| -> f32 {
+        let s = ((c >> shift) & 0xff) as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * chan(16) + 0.7152 * chan(8) + 0.0722 * chan(0)
+}
+
+/// WCAG 2.1 contrast ratio between two 0xRRGGBB colours (1.0 ..= 21.0).
+pub fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks near-black (`0x0a0a0b`) or pure white (`0xffffff`) for maximum
+/// contrast on top of `bg`, so bright and mid-tone accents stay legible.
+pub fn on_color(bg: u32) -> u32 {
+    const DARK: u32 = 0x0a0a0b;
+    const LIGHT: u32 = 0xffffff;
+    if contrast_ratio(bg, DARK) >= contrast_ratio(bg, LIGHT) { DARK } else { LIGHT }
+}
+
 pub fn card() -> Div {
-    div().bg(rgb(PANEL)).rounded(px(14.)).border_1().border_color(rgb(LINE)).p(px(20.))
+    div().bg(rgb(PANEL)).rounded(px(radius::LG)).border_1().border_color(rgb(LINE)).p(px(20.))
 }
 
 pub fn title(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(26.)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(text.into())
+    div().text_size(px(type_scale::TITLE)).font_weight(gpui::FontWeight::EXTRA_BOLD).child(text.into())
 }
 
 pub fn section(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child(text.into())
+    div().text_size(px(type_scale::SUBHEAD)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(TEXT)).child(text.into())
 }
 
 /// Small grey caps label ("RECORDING", "AUDIO TRACKS").
 pub fn caps(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(MUTED)).child(text.into())
+    div().text_size(px(type_scale::CAPTION)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(MUTED)).child(text.into())
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div().text_size(px(13.)).text_color(rgb(MUTED)).child(text.into())
 }
 
-/// Quiet button: soft fill, no border.
+/// Quiet button: soft fill, subtle border for clear visual separation.
 pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(space::SM))
         .h(px(36.))
         .px(px(14.))
-        .rounded(px(10.))
+        .rounded(px(radius::MD))
         .bg(rgba(0xf4f1ec18))
-        .text_size(px(14.))
+        .border_1()
+        .border_color(rgba(0xf4f1ec14))
+        .text_size(px(type_scale::BODY))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xf4f1ec28)))
+        .hover(|s| s.bg(rgba(0xf4f1ec28)).border_color(rgba(0xf4f1ec26)))
         .child(label.into())
 }
 
-/// Accent button (the main action on a screen).
+/// Accent button (the main action on a screen) with automatic contrast text.
 pub fn primary(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let fg = on_color(resolve(ACCENT));
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(space::SM))
         .h(px(36.))
-        .px(px(16.))
-        .rounded(px(10.))
+        .px(px(space::LG))
+        .rounded(px(radius::MD))
         .bg(rgb(ACCENT))
-        .text_color(rgb(ON_ACCENT))
-        .text_size(px(14.))
+        .text_color(gpui::rgb(fg))
+        .text_size(px(type_scale::BODY))
         .font_weight(gpui::FontWeight::BOLD)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ACCENT_HOVER)))
@@ -459,14 +565,14 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, size: f32
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(10.))
+        .rounded(px(radius::MD))
         .bg(rgba(0xf4f1ec24))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xf4f1ec3a)))
         .child(super::icons::icon(name, (size * 0.41).round(), rgb(TEXT)))
 }
 
-/// A filter pill; the selected one is solid off-white.
+/// A filter pill; the selected one is solid theme text with auto-contrast label.
 pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     let d = div()
         .id(id)
@@ -474,14 +580,15 @@ pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: 
         .items_center()
         .h(px(32.))
         .px(px(14.))
-        .rounded(px(999.))
+        .rounded(px(radius::PILL))
         .border_1()
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .child(label.into());
     if on {
-        d.bg(rgb(TEXT)).border_color(rgb(TEXT)).text_color(rgb(ON_ACCENT))
+        let fg = on_color(resolve(TEXT));
+        d.bg(rgb(TEXT)).border_color(rgb(TEXT)).text_color(gpui::rgb(fg))
     } else {
         d.border_color(rgb(BORDER_2)).text_color(rgb(SOFT)).hover(|s| s.border_color(rgb(MUTED)).text_color(rgb(TEXT)))
     }
@@ -489,7 +596,7 @@ pub fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: 
 
 /// A text input box.
 pub fn field(input: impl IntoElement) -> Div {
-    div().flex().items_center().h(px(38.)).px(px(12.)).rounded(px(10.)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)).child(input)
+    div().flex().items_center().h(px(38.)).px(px(space::MD)).rounded(px(radius::MD)).bg(rgb(SURFACE)).border_1().border_color(rgb(BORDER)).child(input)
 }
 
 /// A unix time as a local calendar date (year, month 1-12, day), daylight
@@ -645,6 +752,31 @@ mod tests {
     fn glyphs_name_themes() {
         for (key, _) in GLYPHS {
             assert!(THEMES.iter().any(|t| t.key == key), "{key} isn't a theme");
+        }
+    }
+
+    /// Every built-in theme and hidden kit keeps readable text on its canvas
+    /// and on primary accent buttons (WCAG AA 4.5:1 on accents, 7:1 on canvas).
+    #[test]
+    fn themes_meet_wcag_contrast() {
+        for t in THEMES.iter().chain(&KITS) {
+            assert!(
+                contrast_ratio(t.bg, t.text) >= 7.0,
+                "{}: text {:06x} on bg {:06x} contrast {:.2} < 7.0",
+                t.name,
+                t.text,
+                t.bg,
+                contrast_ratio(t.bg, t.text)
+            );
+            let fg = on_color(t.accent);
+            assert!(
+                contrast_ratio(t.accent, fg) >= 4.5,
+                "{}: on_color({:06x}) -> {:06x} contrast {:.2} < 4.5",
+                t.name,
+                t.accent,
+                fg,
+                contrast_ratio(t.accent, fg)
+            );
         }
     }
 }
