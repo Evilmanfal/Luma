@@ -116,10 +116,14 @@ pub fn popout(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
                 .flex_col()
                 .gap(px(16.))
                 .p(px(20.))
-                // Measured, so the next frame sizes the video to leave it room.
+                // Measured, so the next frame sizes the video to leave it room
+                // (not while closing: the card keeps its size as it fades).
                 .child(
                     canvas(
-                        |b, window, _| {
+                        move |b, window, _| {
+                            if closing {
+                                return;
+                            }
                             let h = f32::from(b.size.height);
                             if (POPOUT_DETAILS.with(|d| d.replace(h)) - h).abs() > 1. {
                                 window.request_animation_frame();
@@ -190,7 +194,14 @@ pub fn release_popout_player(this: &mut AppView, window: &mut Window) {
     if this.popout.as_ref() == Some(&p) {
         return;
     }
-    let fading = POPOUT_FX.with(|f| f.borrow().closed.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() < POPOUT_CLOSE_TIME));
+    let fading = POPOUT_FX.with(|f| {
+        let f = f.borrow();
+        // Closed since the last frame: the fade is only noted when the popout
+        // is drawn, after this. Without its player the card would lose its
+        // play bar and change size as it fades.
+        let just_closed = f.last.as_ref() == Some(&p) && this.page == crate::ui::Page::Clips && this.settings.app.animate();
+        just_closed || f.closed.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() < POPOUT_CLOSE_TIME)
+    });
     if this.popout.is_none() && fading {
         return;
     }
