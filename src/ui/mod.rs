@@ -2767,6 +2767,9 @@ impl AppView {
                 }))
         };
         let unread = self.medal.unread();
+        // The Editor tab is there while a clip is being edited: one only
+        // playing in the Clips page's popout (the same player) doesn't count.
+        let editing = self.editor_parked.is_some() || (self.popout_player.is_none() && self.editor.as_ref().is_some_and(|e| e.watch.is_none()));
 
         // Small until it's clicked, then it opens out to type in; a click
         // anywhere else closes it up again.
@@ -2875,7 +2878,7 @@ impl AppView {
                     .children(highlight)
                     .child(tab("nav-clips", "film", "Clips", Page::Clips, self.page == Page::Clips, None))
                     // (A Medal clip plays in the Medal page's popout: no tab for it.)
-                    .when(self.editor_parked.is_some() || self.editor.as_ref().map(|e| e.watch.is_none()).unwrap_or(false), |d| d.child(tab("nav-editor", "scissors", "Editor", Page::Editor, self.page == Page::Editor, None)))
+                    .when(editing, |d| d.child(tab("nav-editor", "scissors", "Editor", Page::Editor, self.page == Page::Editor, None)))
                     .child(tab("nav-medal", "users", "Medal", Page::Medal, self.page == Page::Medal, (unread > 0).then(|| unread.to_string())))
                     .child(tab("nav-settings", "sliders", "Settings", Page::Settings, self.page == Page::Settings, None)),
             )
