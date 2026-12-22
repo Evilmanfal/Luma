@@ -252,16 +252,19 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     // "Recent" (the last three days) includes the big clip. The big clip is
     // the one last hovered in "Recent", else the newest (whatever the sort
-    // order); other clips open in the popout. "Recent" can be hidden.
+    // order); other clips open in the popout. The panel "Recent" is in can be
+    // folded away, and the big clip then takes its room.
     // Both can be turned off in Settings, leaving just the filters and the grid.
     let show_top = !this.settings.clips.hide_top;
     let show_recent = show_top && !this.settings.clips.hide_recent;
-    let recent = if show_recent { recent_clips(this) } else { Vec::new() };
+    // How far out the panel is (0 to 1), and whether it's still sliding.
+    let (panel, sliding) = panel_slide(show_recent, this.settings.app.animate());
+    let recent = if show_recent || (show_top && panel > 0.) { recent_clips(this) } else { Vec::new() };
     let menus_moving = menu_fx_note("games", this.games_open, this.settings.app.animate())
         | menu_fx_note("view", this.view_open, this.settings.app.animate())
         | menu_fx_note("more", this.more_open, this.settings.app.animate())
         | chips_fading(this.settings.app.animate());
-    if menus_moving {
+    if menus_moving || sliding {
         window.request_animation_frame();
     }
     if this.hero_pick.as_ref().is_some_and(|p| !recent.iter().any(|c| &c.path == p)) {
@@ -313,11 +316,16 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             d.child(
                 div()
                     .flex()
-                    .gap(px(HERO_GAP))
                     .h(px(hero_h))
                     .flex_none()
-                    .child(featured(this, newest.as_ref(), cx).when(newest.is_some(), |d| d.flex_none().flex_basis(px(hero_w))))
-                    .children(newest.as_ref().map(|c| beside(this, c, show_recent.then_some(recent), open.as_deref(), cx))),
+                    .child(featured(this, newest.as_ref(), 1. - panel, cx).when(newest.is_some(), |d| d.flex_none().flex_basis(px(hero_w + (page_w - hero_w) * (1. - panel)))))
+                    // The panel keeps its width while the box around it, with
+                    // the gap before it, narrows to nothing (or widens).
+                    .children(newest.as_ref().filter(|_| panel > 0.).map(|c| {
+                        let side_w = page_w - hero_w;
+                        let list = beside(this, c, recent, open.as_deref(), cx);
+                        div().flex_none().h_full().w(px(side_w * panel)).overflow_hidden().opacity(panel).child(div().w(px(side_w)).h_full().pl(px(HERO_GAP)).flex().child(list))
+                    })),
             )
         })
         .child(filters_row)
@@ -342,8 +350,9 @@ fn open_clip(this: &mut AppView, path: PathBuf, window: &mut Window, cx: &mut Co
 }
 
 /// The newest clip's picture at the top of the page (or what to do while
-/// there are no clips). Its details are beside it, not over it.
-fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) -> Stateful<Div> {
+/// there are no clips). Its details are beside it; with that panel folded
+/// away (`alone`, 0 to 1), they're at its foot instead.
+fn featured(this: &mut AppView, clip: Option<&Clip>, alone: f32, cx: &mut Context<AppView>) -> Stateful<Div> {
     let base = div().id("featured").flex_1().min_w(px(0.)).h_full().flex().relative().rounded(px(14.)).overflow_hidden().bg(rgb(SURFACE));
     let Some(c) = clip else {
         if !this.library.clips.is_empty() {
@@ -399,18 +408,51 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, cx: &mut Context<AppView>) 
     };
     // Playing by itself (muted) over the still picture, once its first frame is in.
     let playing = this.hero_preview.as_ref().filter(|h| h.path == c.path).and_then(|h| h.image.clone());
+    let over = (alone > 0.).then(|| {
+        let (info, actions) = clip_details(this, c, false, cx);
+        let actions = with_more_menu(this, c, actions, cx);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .opacity(alone)
+            // Darken the bottom so the text reads on any picture.
+            .child(div().absolute().top_0().left_0().size_full().rounded(px(radius::LG)).bg(gpui::linear_gradient(180., gpui::linear_color_stop(rgba(0x00000000), 0.35), gpui::linear_color_stop(rgba(0x000000d9), 1.0))))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(space::XL))
+                    .bottom(px(space::XL))
+                    .w(px(560.))
+                    .occlude()
+                    .cursor_default()
+                    .child(div().flex().child(info))
+                    .child(div().flex().mt(px(space::MD)).child(actions)),
+            )
+            .child(
+                div().absolute().top(px(space::MD)).right(px(space::MD)).occlude().child(
+                    icon_button("recent-show", "sidebar", 36.)
+                        .bg(rgba(0x0a0a0bb0))
+                        .tooltip(|_, cx| cx.new(|_| Tip("Show recent clips".into())).into())
+                        .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, false, cx))),
+                ),
+            )
+    });
     base.cursor_pointer()
         .children(hero_pic.map(|p| img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
-        .when(!c.screenshot && c.duration > 0.0, |d| d.child(tile_badge(duration(c.play_length())).absolute().left(px(10.)).bottom(px(10.))))
+        .when(!c.screenshot && c.duration > 0.0, |d| {
+            let badge = tile_badge(duration(c.play_length())).absolute().bottom(px(10.));
+            d.child(if alone > 0. { badge.right(px(10.)) } else { badge.left(px(10.)) })
+        })
+        .children(over)
         .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| open_context_menu(this, path_r.clone(), e.position, cx)))
 }
 
-/// Beside the big picture: its details and buttons, and under them "Recent"
-/// (`None` while it's hidden).
-fn beside(this: &mut AppView, c: &Clip, recent: Option<Vec<Clip>>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let (info, actions) = clip_details(this, c, false, cx);
+/// The big clip's buttons, with the "…" menu under them while it's open.
+fn with_more_menu(this: &mut AppView, c: &Clip, actions: Div, cx: &mut Context<AppView>) -> Div {
     // The "…" menu shows on the popout while it's open, else here.
     let (_, mt) = menu_fx("more");
     let more_shown = if this.more_open { mt } else { 1. - mt };
@@ -421,6 +463,14 @@ fn beside(this: &mut AppView, c: &Clip, recent: Option<Vec<Clip>>, open: Option<
             deferred(anchored().anchor(gpui::Corner::TopRight).snap_to_window_with_margin(px(8.)).child(menu.opacity(more_shown))).with_priority(1),
         )
     });
+    div().relative().child(actions).children(menu)
+}
+
+/// Beside the big picture: its details and buttons, and under them "Recent".
+/// The button in its corner folds it away.
+fn beside(this: &mut AppView, c: &Clip, recent: Vec<Clip>, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
+    let (info, actions) = clip_details(this, c, false, cx);
+    let actions = with_more_menu(this, c, actions, cx);
     div()
         .flex_1()
         .min_w(px(0.))
@@ -432,9 +482,27 @@ fn beside(this: &mut AppView, c: &Clip, recent: Option<Vec<Clip>>, open: Option<
         .bg(rgba((PANEL << 8) | 0xd6))
         .border_1()
         .border_color(rgb(BORDER))
-        .child(div().flex_none().flex().child(info))
-        .child(div().flex_none().flex().mt(px(space::MD)).child(div().relative().child(actions).children(menu)))
+        .relative()
+        .child(div().flex_none().flex().pr(px(36.)).child(info))
+        .child(div().flex_none().flex().mt(px(space::MD)).child(actions))
         .child(recent_list(this, recent, &c.path.clone(), open, cx))
+        .child(
+            div()
+                .id("recent-hide")
+                .absolute()
+                .top(px(space::MD))
+                .right(px(space::MD))
+                .size(px(30.))
+                .rounded(px(radius::MD))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_2)))
+                .child(icon("sidebar", 17., rgb(MUTED)))
+                .tooltip(|_, cx| cx.new(|_| Tip("Hide recent clips".into())).into())
+                .on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx))),
+        )
         .into_any_element()
 }
 
@@ -880,41 +948,14 @@ fn recent_clips(this: &AppView) -> Vec<Clip> {
 }
 
 /// "Recent" beside the big clip, at the foot of the panel; hovering a clip
-/// makes it the big one. Hidden, only a button that brings it back.
-fn recent_list(this: &mut AppView, list: Option<Vec<Clip>>, hero: &std::path::Path, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
-    let quiet = |id: &'static str, label: &'static str| {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .h(px(26.))
-            .px(px(space::SM))
-            .mx(px(-space::SM))
-            .rounded(px(radius::SM))
-            .text_size(px(type_scale::SM))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(MUTED))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT)))
-            .child(label)
-    };
+/// makes it the big one.
+fn recent_list(this: &mut AppView, list: Vec<Clip>, hero: &std::path::Path, open: Option<&std::path::Path>, cx: &mut Context<AppView>) -> AnyElement {
     let foot = div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().justify_end();
-    let Some(list) = list else {
-        return foot.child(div().flex().child(quiet("recent-show", "Show recent clips").on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, false, cx))))).into_any_element();
-    };
     // One clip is the big one already.
     if list.len() < 2 {
         return foot.into_any_element();
     }
-    let head = div()
-        .flex_none()
-        .h(px(26.))
-        .mb(px(4.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(caps("Recent"))
-        .child(quiet("recent-hide", "Hide").mr(px(0.)).on_click(cx.listener(|this, _, _, cx| set_recent_hidden(this, true, cx))));
+    let head = div().flex_none().h(px(26.)).mb(px(4.)).flex().items_center().child(caps("Recent"));
     let mut rows = div().flex_none().flex().flex_col();
     for c in list {
         let lit = open == Some(c.path.as_path()) || hero == c.path.as_path();

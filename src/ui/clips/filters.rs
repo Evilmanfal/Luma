@@ -149,8 +149,32 @@ pub(super) fn start_select(this: &mut AppView, cx: &mut Context<AppView>) {
     cx.notify();
 }
 
-/// Hides or shows the "Recent" list beside the big clip (remembered).
+/// How long the panel beside the big clip takes to fold away or come back.
+const PANEL_SLIDE_TIME: std::time::Duration = std::time::Duration::from_millis(320);
+
+/// How far out that panel is (0 folded away, 1 out), and whether it's moving.
+pub(super) fn panel_slide(out: bool, animate: bool) -> (f32, bool) {
+    thread_local! {
+        /// Whether it was out, how far out it set off from, and when.
+        static STATE: std::cell::Cell<Option<(bool, f32, Option<std::time::Instant>)>> = const { std::cell::Cell::new(None) };
+    }
+    let end = if out { 1. } else { 0. };
+    let (was, from, at) = STATE.get().unwrap_or((out, end, None));
+    let t = at.map_or(1., |at| (at.elapsed().as_secs_f32() / PANEL_SLIDE_TIME.as_secs_f32()).min(1.));
+    let goal = if was { 1. } else { 0. };
+    let now = if t < 1. { from + (goal - from) * (1. - (1. - t).powi(3)) } else { goal };
+    if was != out {
+        // Turned round halfway: it goes on from where it is.
+        STATE.set(Some((out, now, animate.then(std::time::Instant::now))));
+        return if animate { (now, true) } else { (end, false) };
+    }
+    STATE.set(Some((was, from, at)));
+    (now, t < 1.)
+}
+
+/// Folds the panel with "Recent" beside the big clip away, or back (remembered).
 pub(super) fn set_recent_hidden(this: &mut AppView, hidden: bool, cx: &mut Context<AppView>) {
+    close_menus(this);
     this.settings.clips.hide_recent = hidden;
     this.hero_pick = None;
     crate::settings::save(&this.settings);
