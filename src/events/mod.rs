@@ -131,7 +131,7 @@ impl AutoClipper {
         if cfg.multi_kills_only && only_single_kills && kills < 2 {
             return None;
         }
-        let clip_start = p.first - std::time::Duration::from_secs(cfg.before_secs as u64);
+        let clip_start = p.first.checked_sub(std::time::Duration::from_secs(cfg.before_secs as u64)).unwrap_or(p.first);
         let before = now.saturating_duration_since(clip_start).as_secs() as u32;
         let best = p
             .events

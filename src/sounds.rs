@@ -90,6 +90,10 @@ fn synth(notes: &[(f32, u32)], volume: f32) -> Vec<u8> {
 
 /// A user's .wav file, with its 16-bit PCM samples scaled by `volume`.
 fn custom(path: &str, volume: f32) -> Option<Vec<u8>> {
+    // (An alert, not an album: 50 MB is minutes long.)
+    if std::fs::metadata(path).ok()?.len() > 50_000_000 {
+        return None;
+    }
     let mut b = std::fs::read(path).ok()?;
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return None;

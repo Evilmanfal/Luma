@@ -687,24 +687,39 @@ impl MedalState {
     }
 }
 
-/// Runs a call that may sign in or out on a copy of the client (so the
-/// shared one is never locked during a request), then stores the session back.
-fn with_session<T>(client: &Arc<Mutex<Client>>, f: impl FnOnce(&mut Client) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let mut c = crate::medal::Client::snapshot(&client);
-    let r = f(&mut c);
-    client.lock().session = c.session.clone();
-    r
+/// Signs out of Medal, and lets go of everything that was that account's.
+pub fn sign_out(this: &mut AppView, cx: &mut Context<AppView>) {
+    crate::medal::Client::sign_out(&this.medal.client);
+    this.medal.user = None;
+    this.medal.conns = None;
+    this.medal.feed = Load::Idle;
+    this.medal.mine = Load::Idle;
+    this.medal.tagged = Load::Idle;
+    this.medal.friends = Load::Idle;
+    this.medal.notes = Load::Idle;
+    this.medal.profile = None;
+    this.medal.hist = vec![View::Dashboard];
+    this.medal.at = 0;
+    this.medal.loaded_at = [None; 5];
+    this.medal.disk_hash = 0;
+    // What was saved for this account goes too.
+    let _ = std::fs::remove_file(disk_cache_path());
+    this.notify("Signed out of Medal", true, cx);
 }
 
 fn load_profile(m: &MedalState, cx: &mut Context<AppView>) {
     let client = m.client.clone();
-    spawn_job(cx, move || crate::medal::Client::snapshot(&client).me(), |this, r, _| match r {
+    let turn = client.lock().turn();
+    spawn_job(cx, move || crate::medal::Client::snapshot(&client).me(), move |this, r, _| match r {
         Ok(u) => this.medal.user = Some(u),
         Err(e) => {
             let msg = format!("{e:#}");
+            // (Another sign-in since: this wasn't about that one.)
+            if this.medal.client.lock().turn() != turn {
+                return;
+            }
             if msg.contains("signed you out") {
-                let client = this.medal.client.clone();
-                std::thread::spawn(move || with_session(&client, |c| { c.logout(); Ok(()) }));
+                crate::medal::Client::sign_out(&this.medal.client);
                 this.medal.user = None;
             }
             this.medal.error = Some(msg);
@@ -933,7 +948,7 @@ impl AppView {
         self.medal.busy = true;
         self.medal.error = None;
         let client = self.medal.client.clone();
-        spawn_job(cx, move || with_session(&client, |c| c.login(&user, &pass)), |this, r, cx| {
+        spawn_job(cx, move || Client::sign_in(&client, |c| c.login(&user, &pass)), |this, r, cx| {
             this.medal.busy = false;
             this.medal.pass_input.update(cx, |i, cx| i.clear(cx));
             this.after_login(r, cx);
@@ -979,7 +994,7 @@ impl AppView {
                     return;
                 }
                 let (client2, id) = (client.clone(), callback_id.clone());
-                let r = cx.background_executor().spawn(async move { with_session(&client2, |c| c.poll_browser_login(&id)) }).await;
+                let r = cx.background_executor().spawn(async move { Client::sign_in(&client2, |c| c.poll_browser_login(&id)) }).await;
                 let done = this
                     .update(cx, |this, cx| {
                         if this.medal.browser_gen != gen {
@@ -1027,7 +1042,7 @@ impl AppView {
         let code = self.medal.code_input.read(cx).text().trim().to_string();
         self.medal.busy = true;
         let client = self.medal.client.clone();
-        spawn_job(cx, move || with_session(&client, |c| c.verify_totp(&ch, &code, cb.as_deref())), |this, r, cx| {
+        spawn_job(cx, move || Client::sign_in(&client, |c| c.verify_totp(&ch, &code, cb.as_deref())), |this, r, cx| {
             this.medal.busy = false;
             this.medal.code_input.update(cx, |i, cx| i.clear(cx));
             this.after_login(r, cx);
@@ -1542,6 +1557,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     .child(button("medal-cancel-browser", "Cancel").flex_1().on_click(cx.listener(|this, _, _, cx| {
                         this.medal.browser = None;
                         this.medal.browser_gen += 1;
+                        this.medal.client.lock().give_up_sign_in();
                         cx.notify();
                     })))
                     .child(button("medal-reopen", "Open the page again").flex_1().on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&url)))),
@@ -2215,23 +2231,7 @@ fn account_menu(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             })))
             .child(item("mm-out", "Sign out", false).text_color(rgb(RED)).on_click(cx.listener(|this, _, _, cx| {
                 this.medal.menu_open = false;
-                let client = this.medal.client.clone();
-                std::thread::spawn(move || with_session(&client, |c| { c.logout(); Ok(()) }));
-                this.medal.user = None;
-                this.medal.feed = Load::Idle;
-                this.medal.mine = Load::Idle;
-                this.medal.tagged = Load::Idle;
-                this.medal.friends = Load::Idle;
-                this.medal.notes = Load::Idle;
-                this.medal.profile = None;
-                this.medal.hist = vec![View::Dashboard];
-                this.medal.at = 0;
-                this.medal.loaded_at = [None; 5];
-                this.medal.disk_hash = 0;
-                // What was saved for this account goes too.
-                let _ = std::fs::remove_file(disk_cache_path());
-                // The thread above signs out; the page already shows signed out.
-                this.notify("Signed out of Medal", true, cx);
+                sign_out(this, cx);
             })))
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

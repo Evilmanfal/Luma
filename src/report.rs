@@ -177,7 +177,7 @@ fn hide_emails(text: &str) -> String {
 fn time(unix: i64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;
+    let ticks = ((unix.clamp(0, 253_402_300_799) + 11_644_473_600) as u64) * 10_000_000;
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let (mut utc, mut t): (SYSTEMTIME, SYSTEMTIME) = unsafe { std::mem::zeroed() };
     unsafe {

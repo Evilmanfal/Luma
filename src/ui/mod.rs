@@ -2624,7 +2624,16 @@ impl AppView {
         );
     }
 
+    /// Something else is opened from the tray: what was open before it doesn't
+    /// come back over it with the window. (It's kept for the editor's tab.)
+    fn dont_resume(&mut self) {
+        if let Some(r) = self.editor_resume.take() {
+            self.editor_parked = Some(r);
+        }
+    }
+
     pub fn open_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.dont_resume();
         // Already open (say, playing in the popout): carry on from there.
         if self.editor.as_ref().map(|e| e.watch.is_none() && e.clip.path == path).unwrap_or(false) {
             // The editor keeps it now (and wants its whole sound).
@@ -2660,6 +2669,7 @@ impl AppView {
     /// Plays a clip someone posted on Medal in the player, streamed from
     /// Medal (nothing downloaded), without the editing tools.
     pub fn open_watch(&mut self, c: crate::medal::Content, cx: &mut Context<Self>) {
+        self.dont_resume();
         let ed = Self::stream_player(&c, &c.video_url, cx);
         self.editor = Some(ed);
         self.page = Page::Editor;

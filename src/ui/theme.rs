@@ -631,7 +631,7 @@ pub fn local_date(unix: i64) -> (i32, u32, u32) {
 fn date_from_windows(unix: i64) -> (i32, u32, u32) {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;
+    let ticks = ((unix.clamp(0, 253_402_300_799) + 11_644_473_600) as u64) * 10_000_000;
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
     let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -648,7 +648,7 @@ pub fn full_date_time(unix: i64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    let ticks = ((unix.max(0) + 11_644_473_600) as u64) * 10_000_000;
+    let ticks = ((unix.clamp(0, 253_402_300_799) + 11_644_473_600) as u64) * 10_000_000;
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -686,7 +686,7 @@ pub fn short_date(unix: i64) -> String {
 }
 
 pub fn time_ago(unix: i64) -> String {
-    let s = (crate::paths::unix_now() - unix).max(0);
+    let s = crate::paths::unix_now().saturating_sub(unix).max(0);
     match s {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", s / 60),

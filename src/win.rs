@@ -76,20 +76,23 @@ pub fn exe_description(path: &std::path::Path) -> String {
         if GetFileVersionInfoW(p.as_ptr(), 0, size, data.as_mut_ptr() as *mut _) == 0 {
             return String::new();
         }
+        // `n` characters of what Windows found, which is somewhere in `data`.
+        let read = |p: *const u16, n: usize| -> Option<Vec<u16>> {
+            let from = (p as usize).checked_sub(data.as_ptr() as usize)?;
+            let bytes = data.get(from..from.checked_add(n.checked_mul(2)?)?)?;
+            Some(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+        };
         // The first language the file has strings for.
         let mut tr: *mut u16 = std::ptr::null_mut();
         let mut len = 0u32;
-        let lang = if VerQueryValueW(data.as_ptr() as *const _, wide("\\VarFileInfo\\Translation").as_ptr(), &mut tr as *mut _ as *mut _, &mut len) != 0 && len >= 4 {
-            format!("{:04x}{:04x}", *tr, *tr.add(1))
-        } else {
-            "040904b0".to_string()
-        };
+        let found = VerQueryValueW(data.as_ptr() as *const _, wide("\\VarFileInfo\\Translation").as_ptr(), &mut tr as *mut _ as *mut _, &mut len) != 0 && len >= 4;
+        let lang = found.then(|| read(tr, 2)).flatten().map_or_else(|| "040904b0".to_string(), |t| format!("{:04x}{:04x}", t[0], t[1]));
         for key in ["FileDescription", "ProductName"] {
             let q = wide(&format!("\\StringFileInfo\\{lang}\\{key}"));
             let mut v: *mut u16 = std::ptr::null_mut();
             let mut n = 0u32;
             if VerQueryValueW(data.as_ptr() as *const _, q.as_ptr(), &mut v as *mut _ as *mut _, &mut n) != 0 && n > 1 {
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(v, n as usize - 1)).trim().to_string();
+                let s = String::from_utf16_lossy(&read(v, n as usize - 1).unwrap_or_default()).trim().to_string();
                 if !s.is_empty() {
                     return s;
                 }
@@ -336,6 +339,10 @@ fn drop_files(paths: &[&str]) -> *mut core::ffi::c_void {
             return h;
         }
         let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(h);
+            return std::ptr::null_mut();
+        }
         let df = DropFiles { p_files: std::mem::size_of::<DropFiles>() as u32, pt: (0, 0), f_nc: 0, f_wide: 1 };
         std::ptr::write_unaligned(p as *mut DropFiles, df);
         std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(std::mem::size_of::<DropFiles>()), w.len() * 2);
@@ -361,6 +368,10 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
             return false;
         }
         let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(h);
+            return false;
+        }
         std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
         GlobalUnlock(h);
         set_clipboard(CF_UNICODETEXT, h)

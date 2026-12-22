@@ -219,7 +219,7 @@ impl TextArea {
 
 impl EntityInputHandler for TextArea {
     fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let r = self.to_utf8(range.start)..self.to_utf8(range.end);
+        let r = crate::text_input::within(&self.text, &range);
         actual.replace(self.to_utf16(r.start)..self.to_utf16(r.end));
         Some(self.text[r].to_string())
     }
@@ -237,12 +237,12 @@ impl EntityInputHandler for TextArea {
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, _: &mut Window, cx: &mut Context<Self>) {
-        let r = range.map(|r| self.to_utf8(r.start)..self.to_utf8(r.end)).or(self.marked.clone()).unwrap_or(self.selected.clone());
+        let r = range.map(|r| crate::text_input::within(&self.text, &r)).or(self.marked.clone()).unwrap_or(self.selected.clone());
         self.replace(r, new, cx);
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, _: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
-        let r = range.map(|r| self.to_utf8(r.start)..self.to_utf8(r.end)).or(self.marked.clone()).unwrap_or(self.selected.clone());
+        let r = range.map(|r| crate::text_input::within(&self.text, &r)).or(self.marked.clone()).unwrap_or(self.selected.clone());
         let start = r.start;
         self.replace(r, new, cx);
         self.marked = (self.cursor() > start).then(|| start..self.cursor());

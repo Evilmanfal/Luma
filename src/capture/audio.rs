@@ -608,7 +608,7 @@ pub fn run_chat(system: AudioConfig, chat: Arc<Chat>, running: Arc<AtomicBool>, 
                     cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                         block.resize(block.len() + frames as usize, [0.0; 2]);
-                    } else {
+                    } else if frames > 0 && !data.is_null() {
                         block.extend_from_slice(std::slice::from_raw_parts(data as *const [f32; 2], frames as usize));
                     }
                     cap.ReleaseBuffer(frames)?;

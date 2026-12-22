@@ -439,21 +439,6 @@ impl TextInput {
         cx.notify()
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-
-        utf8_offset
-    }
-
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
@@ -474,7 +459,7 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        within(&self.content, range_utf16)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -492,6 +477,23 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+}
+
+/// A range Windows counted in UTF-16, in `text`'s own bytes: always inside it,
+/// and never backwards.
+pub(crate) fn within(text: &str, range: &Range<usize>) -> Range<usize> {
+    let at = |utf16: usize| {
+        let mut n = 0;
+        for (i, c) in text.char_indices() {
+            if n >= utf16 {
+                return i;
+            }
+            n += c.len_utf16();
+        }
+        text.len()
+    };
+    let (a, b) = (at(range.start), at(range.end));
+    a.min(b)..a.max(b)
 }
 
 impl EntityInputHandler for TextInput {
@@ -580,8 +582,9 @@ impl EntityInputHandler for TextInput {
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
+            // (Counted in the new text, which now starts at `range.start`.)
+            .map(|new_range| within(new_text, new_range))
+            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         cx.notify();
@@ -802,7 +805,7 @@ impl Element for TextElement {
             ElementInputHandler::new(text_bounds, self.input.clone()),
             cx,
         );
-        let line = prepaint.line.take().unwrap();
+        let Some(line) = prepaint.line.take() else { return };
         // Only inside the box (and the cursor's width past its right edge).
         let mask = Bounds::new(bounds.origin, size(bounds.size.width + px(2.), bounds.size.height));
         let visible = focus_handle.is_focused(window) && self.input.read(cx).cursor_visible();
@@ -810,7 +813,7 @@ impl Element for TextElement {
             if let Some(selection) = prepaint.selection.take() {
                 window.paint_quad(selection)
             }
-            line.paint(text_bounds.origin, window.line_height(), window, cx).unwrap();
+            line.paint(text_bounds.origin, window.line_height(), window, cx).ok();
             if visible {
                 if let Some(cursor) = prepaint.cursor.take() {
                     window.paint_quad(cursor);
@@ -875,5 +878,27 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within;
+
+    #[test]
+    fn ranges_from_windows() {
+        // 日本 (3 bytes, 1 unit each), 😀 (4 bytes, 2 units).
+        let t = "a日本😀b";
+        assert_eq!(within(t, &(1..3)), 1..7);
+        assert_eq!(within(t, &(3..5)), 7..11);
+        // Halfway through a character, past the end, backwards.
+        assert_eq!(within(t, &(4..99)), 11..12);
+        assert_eq!(within(t, &(3..1)), 1..7);
+        assert_eq!(within("", &(5..2)), 0..0);
+        for a in 0..9 {
+            for b in 0..9 {
+                let _ = &t[within(t, &(a..b))];
+            }
+        }
     }
 }

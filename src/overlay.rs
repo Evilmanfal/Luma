@@ -389,6 +389,10 @@ impl Text {
             return;
         }
         let rgb = themed(rgb);
+        // (Windows had no memory for it: a notice without words.)
+        if self.bits.is_null() {
+            return;
+        }
         unsafe {
             std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
             let f = Text::font(size, face);
@@ -631,6 +635,11 @@ fn show_layered(hwnd: HWND, pic: &Picture, pos: POINT, raise: bool) {
         bi.bmiHeader.biBitCount = 32;
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return;
+        }
         std::ptr::copy_nonoverlapping(pic.px.as_ptr(), bits as *mut u8, pic.px.len());
         let old = SelectObject(dc, bmp as _);
         let size = SIZE { cx: pic.w as i32, cy: pic.h as i32 };

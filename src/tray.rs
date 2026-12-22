@@ -376,8 +376,8 @@ pub fn place_popover(hwnd: isize, w: i32, ht: i32) {
         // COLORREF is 0x00BBGGRR.
         let border: u32 = ((border & 0xff) << 16) | (border & 0xff00) | ((border >> 16) & 0xff);
         DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as u32, &border as *const _ as _, 4);
-        let x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
-        let y = y.clamp(work.top + gap, (work.bottom - ht - gap).max(work.top));
+        let x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left + gap));
+        let y = y.clamp(work.top + gap, (work.bottom - ht - gap).max(work.top + gap));
         SetWindowPos(h, HWND_TOPMOST, x, y, w, ht, SWP_SHOWWINDOW);
         SetForegroundWindow(h);
     }

@@ -138,12 +138,13 @@ pub fn turned_off(this: &mut AppView) {
 
 /// Deletes the speech model and turns captions off. Clips keep theirs.
 pub fn uninstall(this: &mut AppView, cx: &mut Context<AppView>) {
+    // (First: a clip's captions being made are using it.)
+    turned_off(this);
     if let Err(e) = hear::remove_model() {
         this.notify(format!("Couldn't delete the speech model: {e}"), false, cx);
         return;
     }
     this.settings.clips.captions = false;
-    turned_off(this);
     this.save_settings(cx);
     this.notify(format!("Captions uninstalled ({} MB freed)", hear::MODEL_MB), true, cx);
 }

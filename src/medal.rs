@@ -96,6 +96,9 @@ fn sign_in_providers(v: &Value) -> Vec<String> {
 pub struct Client {
     http: reqwest::blocking::Client,
     pub session: Option<Session>,
+    /// Goes up whenever someone signs in or out (or a sign-in is given up on),
+    /// so one that takes long can't undo what was done meanwhile.
+    turn: u64,
     device_id: String,
 }
 
@@ -162,7 +165,7 @@ impl Client {
             }))
             .build()
             .expect("http client");
-        Client { http, session: credentials::load(), device_id: device_id() }
+        Client { http, session: credentials::load(), turn: 0, device_id: device_id() }
     }
 
     pub fn signed_in(&self) -> bool {
@@ -258,9 +261,8 @@ impl Client {
         if user_id.is_empty() || key.is_empty() {
             bail!("sign-in answer had no session");
         }
-        let session = Session { user_id, key };
-        credentials::save(&session);
-        self.session = Some(session);
+        // (Saved once it's kept: see `sign_in`.)
+        self.session = Some(Session { user_id, key });
         Ok(LoginResult::Ok)
     }
 
@@ -309,10 +311,52 @@ impl Client {
         }
     }
 
-    pub fn logout(&mut self) {
-        let _ = self.delete("users/@me/sessions/@current");
-        self.session = None;
-        credentials::clear();
+    /// Runs a call that may sign in, on a copy of the client (so the shared
+    /// one is never locked during a request), and keeps the session it got.
+    /// Not if someone signed in or out, or gave up on it, in the meantime.
+    pub fn sign_in<T>(shared: &parking_lot::Mutex<Client>, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        let mut c = Client::snapshot(shared);
+        let r = f(&mut c)?;
+        let mut now = shared.lock();
+        if now.turn != c.turn {
+            bail!("The sign-in was cancelled");
+        }
+        if now.session != c.session {
+            match &c.session {
+                Some(s) => credentials::save(s),
+                None => credentials::clear(),
+            }
+            now.session = c.session;
+            now.turn += 1;
+        }
+        Ok(r)
+    }
+
+    /// Signs out: here at once, and with Medal in the background.
+    pub fn sign_out(shared: &parking_lot::Mutex<Client>) {
+        let old = {
+            let mut now = shared.lock();
+            let old = now.clone();
+            now.session = None;
+            now.turn += 1;
+            credentials::clear();
+            old
+        };
+        if old.signed_in() {
+            std::thread::spawn(move || {
+                let _ = old.delete("users/@me/sessions/@current");
+            });
+        }
+    }
+
+    /// A sign-in that's still going on (in the browser) isn't wanted any more.
+    pub fn give_up_sign_in(&mut self) {
+        self.turn += 1;
+    }
+
+    /// Which sign-in this is.
+    pub fn turn(&self) -> u64 {
+        self.turn
     }
 
     // ---- reading ----
@@ -834,6 +878,13 @@ mod tests {
     }
 
     #[test]
+    fn dates_in_either_unit() {
+        for v in [serde_json::json!({"created": 1_766_000_000_000i64}), serde_json::json!({"createdAt": 1_766_000_000_000i64}), serde_json::json!({"createdTimestamp": 1_766_000_000})] {
+            assert_eq!(super::Content::from(&v).created, 1_766_000_000);
+        }
+    }
+
+    #[test]
     fn ids_stay_one_part() {
         for (id, want) in [("@me", "@me"), ("abc-D_9", "abc-D_9"), ("../users", "..%2Fusers"), ("a?b#c", "a%3Fb%23c"), ("..", "_"), ("", "_")] {
             assert_eq!(super::enc(id), want);
@@ -1074,7 +1125,11 @@ impl From<&Value> for Content {
             likes: n(v, &["likes", "likeCount"]),
             comments: n(v, &["comments", "commentCount"]),
             liked: v["userLiked"].as_bool().or(v["liked"].as_bool()).or(v["isLiked"].as_bool()).unwrap_or(false),
-            created: n(v, &["created", "createdAt", "createdTimestamp"]) / if n(v, &["created"]) > 10_000_000_000 { 1000 } else { 1 },
+            // Milliseconds, or seconds, whichever field it's in.
+            created: {
+                let t = n(v, &["created", "createdAt", "createdTimestamp"]);
+                if t > 10_000_000_000 { t / 1000 } else { t }
+            },
             duration: v["videoLengthSeconds"].as_f64().or(v["duration"].as_f64()).unwrap_or(0.0),
             tagged: TAG_KEYS.iter().find(|k| v[**k].is_array()).map(|k| parse_tagged(&v[*k])),
             privacy: ["privacy", "contentPrivacy"].iter().find_map(|k| match &v[*k] {
@@ -1307,7 +1362,7 @@ mod credentials {
                 return None;
             }
             let c = &*p;
-            let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+            let blob = if c.CredentialBlob.is_null() { Vec::new() } else { std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec() };
             CredFree(p as *const _);
             serde_json::from_slice(&blob).ok()
         }

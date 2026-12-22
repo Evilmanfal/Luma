@@ -268,7 +268,7 @@ fn run(ask: &Ask, sound: &[(usize, Vec<f32>)], gpu: bool, progress: &AtomicU32, 
     let output = child.stdout.take().context("no pipe")?;
     // It reads everything before it starts. `input` stays open after that:
     // the helper ends by itself when it closes (Luma went away).
-    let sent = (|| -> std::io::Result<()> {
+    let mut send = || -> std::io::Result<()> {
         for (k, s) in sound {
             input.write_all(&(*k as u32).to_le_bytes())?;
             input.write_all(&(s.len() as u32).to_le_bytes())?;
@@ -278,7 +278,8 @@ fn run(ask: &Ask, sound: &[(usize, Vec<f32>)], gpu: bool, progress: &AtomicU32, 
         }
         input.write_all(&u32::MAX.to_le_bytes())?;
         input.flush()
-    })();
+    };
+    let mut sent = Ok(());
     let child = parking_lot::Mutex::new(child);
     let over = AtomicBool::new(false);
     let mut parts = Vec::new();
@@ -294,6 +295,8 @@ fn run(ask: &Ask, sound: &[(usize, Vec<f32>)], gpu: bool, progress: &AtomicU32, 
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
+        // (With the above running: a helper that's stuck can be cancelled too.)
+        sent = send();
         for line in std::io::BufReader::new(output).lines().map_while(|l| l.ok()) {
             match serde_json::from_str(&line) {
                 Ok(Said::Progress(p)) => progress.store(p, Ordering::Relaxed),
@@ -348,7 +351,11 @@ fn help(args: &[String], say: &dyn Fn(&Said)) -> Result<()> {
             break;
         }
         input.read_exact(&mut number)?;
-        let mut bytes = vec![0u8; u32::from_le_bytes(number) as usize * 4];
+        let n = u32::from_le_bytes(number) as usize;
+        if n > 1 << 30 {
+            bail!("too much sound"); // (18 hours of it)
+        }
+        let mut bytes = vec![0u8; n * 4];
         input.read_exact(&mut bytes)?;
         tracks.push((k as usize, bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()));
     }

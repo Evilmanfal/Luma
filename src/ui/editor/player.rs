@@ -321,7 +321,10 @@ pub(super) fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol
         let mut first_sound = false;
         // Faster or slower than normal: stretched, keeping its pitch.
         let mut stretch = (speed != 1.0).then(|| Stretch::new(speed, pos as f64));
-        out.client.Start()?;
+        if let Err(e) = out.client.Start() {
+            give_back(out);
+            return Err(e.into());
+        }
         while !stop.load(Ordering::Relaxed) && stretch.as_ref().map(|st| (st.pos as usize) < len).unwrap_or(pos < len) {
             let pad = out.client.GetCurrentPadding();
             // Windows' output was switched (or this one went away): carry on
@@ -340,7 +343,7 @@ pub(super) fn play_audio(audio: Arc<Mutex<Option<Arc<Vec<Vec<[i16; 2]>>>>>>, vol
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let free = out.size - pad;
+            let free = out.size.saturating_sub(pad);
             if free < 480 {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
@@ -514,7 +517,10 @@ pub(super) fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Ve
         let mut head = 0.0f64;
         let mut ended = false;
         let mut first_sound = false;
-        out.client.Start()?;
+        if let Err(e) = out.client.Start() {
+            give_back(out);
+            return Err(e.into());
+        }
         while !stop.load(Ordering::Relaxed) {
             // Windows' output was switched (or this one went away): carry on
             // there (sound behind the picture is dropped below).
@@ -566,7 +572,7 @@ pub(super) fn play_audio_stream(feed: mpsc::Sender<FeedCmd>, track: Arc<Mutex<Ve
                 break;
             }
             let Ok(pad) = out.client.GetCurrentPadding() else { continue };
-            let free = out.size - pad;
+            let free = out.size.saturating_sub(pad);
             if free < 480 {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;

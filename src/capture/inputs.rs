@@ -54,7 +54,7 @@ pub fn snapshot() -> [bool; 256] {
     let mut out = [false; 256];
     for &vk in KEYS {
         let t = s.last_down[vk as usize].load(Ordering::Relaxed);
-        out[vk as usize] = t > 0 && now + 1 - t < HOLD_MS;
+        out[vk as usize] = t > 0 && (now + 1).saturating_sub(t) < HOLD_MS;
     }
     out
 }

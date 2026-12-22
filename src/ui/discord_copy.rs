@@ -255,10 +255,11 @@ impl AppView {
         super::spawn_job(
             cx,
             move || {
+                // (In this order: it takes old folders away, this one's too.)
+                tidy();
                 if let Some(dir) = out.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                tidy();
                 let made = make(&path, &out, keep, seconds, src_h, kind, captions, &progress, &cancel);
                 if cancel.load(Ordering::Relaxed) {
                     let _ = std::fs::remove_file(&out);

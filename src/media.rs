@@ -267,19 +267,17 @@ impl AudioReader {
                 }
                 let Some(sample) = sample else { continue };
                 let Ok(bytes) = mf::sample_bytes(&sample) else { continue };
-                let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
                 let t = ts as f64 / SEC as f64;
                 let expected = pos + p.buf.len() as f64 / 48_000.0;
                 let mut skip = 0usize;
                 if t > expected + 0.005 {
-                    let gap = ((t - expected) * 48_000.0) as usize;
+                    // (A damaged file can say anything: at most ten minutes at a time.)
+                    let gap = ((t - expected).min(600.0) * 48_000.0) as usize;
                     p.buf.extend(std::iter::repeat([0.0f32; 2]).take(gap));
                 } else if t < expected - 0.005 {
                     skip = ((expected - t) * 48_000.0) as usize;
                 }
-                for f in floats.chunks_exact(2).skip(skip) {
-                    p.buf.push_back([f[0], f[1]]);
-                }
+                p.buf.extend(frames(&bytes).skip(skip));
                 return;
             }
         }
@@ -489,12 +487,13 @@ impl FrameReader {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 if b2.Lock2D(&mut scan0, &mut pitch).is_ok() {
-                    for row in 0..h {
+                    let fits = !scan0.is_null() && pitch.unsigned_abs() as usize >= w * 4;
+                    for row in 0..if fits { h } else { 0 } {
                         let src = scan0.offset(row as isize * pitch as isize);
                         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(row * w * 4), w * 4);
                     }
                     let _ = b2.Unlock2D();
-                    copied = true;
+                    copied = fits;
                 }
             }
             if !copied {
@@ -597,6 +596,10 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
     let r = reader(path, false)?;
     let streams = audio_streams(&r);
     let mut tracks = vec![Vec::new(); streams.len()];
+    let longest = match duration_of(&r) {
+        d if d > 0.0 => ((d + 60.0) * 48_000.0) as usize,
+        _ => usize::MAX,
+    };
     if streams.is_empty() {
         return Ok(tracks);
     }
@@ -645,16 +648,19 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
             let Some(sample) = sample else { continue };
             let Some(t) = streams.iter().position(|&s| s == idx) else { continue };
             let bytes = mf::sample_bytes(&sample)?;
-            let floats = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
             let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
             // Put the samples where their timestamp says: a track that starts late
             // or has a gap must not slide out of step with the others.
             let at = ((ts.max(0) as f64 / SEC as f64) * 48_000.0).round() as usize;
+            // (Past the clip's end by a minute: a damaged file, not a late track.)
+            if at > longest {
+                continue;
+            }
             let have = tracks[t].len();
             if at > have + 48 {
                 tracks[t].resize(at, [0, 0]);
             }
-            tracks[t].extend(floats.chunks_exact(2).map(|c| [q(c[0]), q(c[1])]));
+            tracks[t].extend(frames(&bytes).map(|c| [q(c[0]), q(c[1])]));
         }
     }
     // The tracks grew by doubling: give back the unused half (up to 2x the
@@ -663,6 +669,12 @@ pub fn read_audio(path: &Path) -> Result<Vec<Vec<[i16; 2]>>> {
         t.shrink_to_fit();
     }
     Ok(tracks)
+}
+
+/// Decoded sound's frames, left and right (see `pcm_type`).
+fn frames(bytes: &[u8]) -> impl Iterator<Item = [f32; 2]> + '_ {
+    let f = |b: &[u8]| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    bytes.chunks_exact(8).map(move |b| [f(&b[..4]), f(&b[4..])])
 }
 
 fn pcm_type() -> Result<IMFMediaType> {
@@ -718,7 +730,7 @@ unsafe fn export_reader(r: IMFSourceReader, w: u32, h: u32, fps: u32) -> Result<
 pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
     // LUMA_EXPORT_CPU: the CPU path, for comparing.
     let cpu = std::env::var_os("LUMA_EXPORT_CPU").is_some();
-    match export_on(job, cpu, progress, cancel) {
+    let r = match export_on(job, cpu, progress, cancel) {
         // A card that can't draw captions onto its frames: do without it.
         Err(e) if !cpu && job.captions.is_some() && !cancel.load(Ordering::Relaxed) => {
             crate::paths::log(format!("export with captions: {e:#}; again on the CPU"));
@@ -726,7 +738,12 @@ pub fn export(job: &ExportJob, progress: &AtomicU32, cancel: &AtomicBool) -> Res
             export_on(job, true, progress, cancel)
         }
         r => r,
+    };
+    if r.is_err() {
+        // (Under this name until it's done.)
+        let _ = std::fs::remove_file(job.output.with_extension("part.mp4"));
     }
+    r
 }
 
 fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBool) -> Result<()> {
@@ -913,7 +930,11 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                             .map(|(k, s)| match audio_start[k] {
                                 _ if !active.contains(s) => usize::MAX,
                                 Some(_) => mix_base[k] + mix[k].len(),
-                                None => 0,
+                                // Nothing from it yet: files have a second or so of each
+                                // track at a time, so what's well behind the picture is
+                                // silence. (Held until its first sound, all the other
+                                // tracks' sound would wait in memory.)
+                                None => audio_offset(ts.max(s0), s0).saturating_sub(5 * 48_000),
                             })
                             .min()
                             .unwrap_or(usize::MAX)
@@ -931,7 +952,6 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                     progress.store(((done / total) * 1000.0).min(999.0) as u32, Ordering::Relaxed);
                 } else if let Some(k) = streams.iter().position(|&s| s == idx) {
                     let bytes = mf::sample_bytes(&sample)?;
-                    let f = std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4);
                     // Drop audio before the cut point.
                     let skip = if ts < s0 { (((s0 - ts) as f64 / SEC as f64) * 48_000.0) as usize } else { 0 };
                     if audio_start[k].is_none() {
@@ -939,7 +959,7 @@ fn export_on(job: &ExportJob, cpu: bool, progress: &AtomicU32, cancel: &AtomicBo
                         audio_start[k] = Some(t);
                         mix_base[k] = audio_offset(t, s0);
                     }
-                    mix[k].extend(f.chunks_exact(2).skip(skip).map(|c| [c[0], c[1]]));
+                    mix[k].extend(frames(&bytes).skip(skip));
                 }
             }
             if let Some(as_) = as_ {

@@ -408,7 +408,7 @@ fn commit_custom(this: &mut AppView, id: &str, range: CustomRange, pick: &impl F
     let text = input.read(cx).text().trim().to_ascii_lowercase();
     // Clip lengths may be typed as "90", "2:30" or "3m".
     let parsed = if let Some((m, s)) = text.split_once(':') {
-        m.trim().parse::<u32>().ok().zip(s.trim().parse::<u32>().ok()).map(|(m, s)| m * 60 + s)
+        m.trim().parse::<u32>().ok().zip(s.trim().parse::<u32>().ok()).map(|(m, s)| m.saturating_mul(60).saturating_add(s))
     } else if let Some(m) = text.strip_suffix("min").or_else(|| text.strip_suffix('m')) {
         m.trim().parse::<f32>().ok().map(|m| (m * 60.0).round() as u32)
     } else {
@@ -1896,14 +1896,7 @@ fn account(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                     .gap(px(6.))
                     .child(button("acct-web", "Manage on medal.tv").on_click(cx.listener(|_, _, _, _| crate::win::shell_open("https://medal.tv/settings/my-account"))))
                     .child(danger("acct-out", "Sign out").on_click(cx.listener(|this, _, _, cx| {
-                        let client = this.medal.client.clone();
-                        std::thread::spawn(move || {
-                            let mut c = crate::medal::Client::snapshot(&client);
-                            c.logout();
-                            client.lock().session = None;
-                        });
-                        this.medal.user = None;
-                        this.notify("Signed out of Medal", true, cx);
+                        super::medal_page::sign_out(this, cx);
                     }))),
             ),
         );

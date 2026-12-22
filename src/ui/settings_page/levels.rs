@@ -120,7 +120,10 @@ pub fn recording_menu(this: &AppView, cx: &mut Context<AppView>) -> gpui::Statef
 
     // Quality: a dropdown of the presets; Custom opens the Recording settings.
     let open = this.settings_menu == Some("rec-quality");
-    let name = |p: &str| format!("{}{}", p[..1].to_uppercase(), &p[1..]);
+    let name = |p: &str| {
+        let mut c = p.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+    };
     let spec = format!("{} · {} fps · {} Mbps", res_label(r.height), r.fps, r.bitrate_mbps);
     let current = if r.preset == "custom" { "Custom".to_string() } else { name(&r.preset) };
     let mut quality = div().flex().flex_col().gap(px(4.)).child(

@@ -120,7 +120,7 @@ pub fn small_copy(src: &Path, cx: &mut App) -> Option<PathBuf> {
             return Some(out);
         }
         let img = image::open(&src).ok()?;
-        let small = img.resize(320, 320 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle);
+        let small = img.resize(320, tall(&img, 320), image::imageops::FilterType::Triangle);
         let tmp = out.with_extension("tmp");
         small.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg).ok()?;
         std::fs::rename(&tmp, &out).ok()?;
@@ -160,6 +160,14 @@ pub fn forget_thumb(clip: &Path, cx: &mut App) {
     });
 }
 
+/// How tall a picture is once it's `w` wide.
+fn tall(img: &image::DynamicImage, w: u32) -> u32 {
+    (w as u64 * img.height() as u64 / img.width().max(1) as u64).clamp(1, 16_384) as u32
+}
+
+/// The biggest picture that's downloaded.
+const MOST_BYTES: u64 = 32 * 1024 * 1024;
+
 /// A remote image, cached on disk.
 pub fn remote(url: &str, cx: &mut App) -> Option<PathBuf> {
     if url.is_empty() {
@@ -172,11 +180,21 @@ pub fn remote(url: &str, cx: &mut App) -> Option<PathBuf> {
         if out.exists() {
             return Some(out);
         }
-        let bytes = http().get(&url).send().ok()?.error_for_status().ok()?.bytes().ok()?;
+        // (Whatever an address leads to: a web picture, of a size one can be.)
+        let answer = http().get(crate::win::https_url(&url)?).send().ok()?.error_for_status().ok()?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(answer, MOST_BYTES + 1), &mut bytes).ok()?;
+        if bytes.len() as u64 > MOST_BYTES {
+            return None;
+        }
         // Shrink to what the page shows (≤ 480 px wide) so drawing stays fast,
         // and store as JPEG (Medal serves webp/png too).
-        let img = image::load_from_memory(&bytes).ok()?;
-        let img = if img.width() > 480 { img.resize(480, 480 * img.height() / img.width().max(1), image::imageops::FilterType::Triangle) } else { img };
+        let mut read = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(8192), Some(8192), Some(300_000_000));
+        read.limits(limits);
+        let img = read.decode().ok()?;
+        let img = if img.width() > 480 { img.resize(480, tall(&img, 480), image::imageops::FilterType::Triangle) } else { img };
         // Written whole, then renamed: a half-written file would be used for good.
         let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
         img.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg).ok()?;

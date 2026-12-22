@@ -68,7 +68,10 @@ export function check(r) {
 /** Text as it is, in a code block: nothing in it formats, links or notifies
  * anyone. The fence is longer than any in the text. */
 export function quoted(text) {
-  const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((m) => m.length));
+  // (A comment has a longest length, and the fence counts: very long runs are cut.)
+  text = text.replace(/`{100,}/g, "`".repeat(99));
+  let longest = 2;
+  for (const m of text.matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
   const fence = "`".repeat(longest + 1);
   return `${fence}text\n${text}\n${fence}`;
 }
@@ -128,10 +131,15 @@ async function tidy(env) {
   const old = await github(env, "GET", `/repos/${env.REPO}/issues?labels=has-log&state=all&sort=created&direction=asc&per_page=5`);
   for (const i of old) {
     if (Date.parse(i.created_at) > before) break;
-    const comments = await github(env, "GET", `/repos/${env.REPO}/issues/${i.number}/comments?per_page=100`);
-    for (const c of comments) {
-      if (c.body.startsWith(MARK)) await github(env, "DELETE", `/repos/${env.REPO}/issues/comments/${c.id}`);
+    // One that fails doesn't hold up the rest.
+    try {
+      const comments = await github(env, "GET", `/repos/${env.REPO}/issues/${i.number}/comments?per_page=100`);
+      for (const c of comments) {
+        if (c.body.startsWith(MARK)) await github(env, "DELETE", `/repos/${env.REPO}/issues/comments/${c.id}`);
+      }
+      await github(env, "DELETE", `/repos/${env.REPO}/issues/${i.number}/labels/has-log`);
+    } catch (e) {
+      console.error(`tidy #${i.number}: ${e}`);
     }
-    await github(env, "DELETE", `/repos/${env.REPO}/issues/${i.number}/labels/has-log`);
   }
 }

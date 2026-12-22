@@ -33,9 +33,11 @@ pub fn set_from(path: &Path) -> Result<(), String> {
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
         return Err("Pick a PNG or JPG picture".into());
     }
-    let img = image::open(path).map_err(|e| format!("Couldn't open that picture: {e}"))?;
-    let (w, h) = (img.width(), img.height());
+    let cant = |e| format!("Couldn't open that picture: {e}");
+    // Its size first: a huge one would take gigabytes just to say no to.
+    let (w, h) = image::image_dimensions(path).map_err(cant)?;
     check_size(w, h)?;
+    let img = image::open(path).map_err(cant)?;
     // Square it exactly (a pixel or two off is fine) and keep a 256 px copy.
     let side = w.min(h);
     let rgba = img.to_rgba8();
