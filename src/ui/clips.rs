@@ -442,9 +442,9 @@ fn featured(this: &mut AppView, clip: Option<&Clip>, alone: f32, cx: &mut Contex
     base.cursor_pointer()
         .children(hero_pic.map(|p| img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
         .children(playing.map(|i| div().absolute().top_0().left_0().right_0().bottom_0().flex().child(img(i).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))))
-        .when(!c.screenshot && c.duration > 0.0, |d| {
-            let badge = tile_badge(duration(c.play_length())).absolute().bottom(px(10.));
-            d.child(if alone > 0. { badge.right(px(10.)) } else { badge.left(px(10.)) })
+        // Its length, fading out as the picture grows: the details take that corner.
+        .when(!c.screenshot && c.duration > 0.0 && alone < 1., |d| {
+            d.child(tile_badge(duration(c.play_length())).absolute().bottom(px(10.)).left(px(10.)).opacity(1. - alone))
         })
         .children(over)
         .on_click(cx.listener(move |this, _, window, cx| open_clip(this, path.clone(), window, cx)))
