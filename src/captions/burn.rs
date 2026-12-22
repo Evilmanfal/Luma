@@ -89,9 +89,23 @@ fn blend(p: &Picture, nv12: &mut [u8], w: usize, h: usize) {
     }
 }
 
+/// A frame drawn on, and the buffer that carries it to the encoder.
 struct FrameSlot {
     tex: ID3D11Texture2D,
     views: [ID3D11RenderTargetView; 2],
+    buf: IMFMediaBuffer,
+}
+
+impl FrameSlot {
+    /// Whether nothing but the pool holds it: every sample it went out in has
+    /// been let go, so the encoder is done with the picture.
+    fn free(&self) -> bool {
+        let (raw, v) = (self.buf.as_raw(), Interface::vtable(&self.buf));
+        unsafe {
+            (v.base__.AddRef)(raw);
+            (v.base__.Release)(raw) == 1
+        }
+    }
 }
 
 struct OnGpu {
@@ -103,14 +117,11 @@ struct OnGpu {
     blend: ID3D11BlendState,
     place: ID3D11Buffer,
     picture: Option<ID3D11ShaderResourceView>,
-    /// Ring pool of NV12 render targets keyed by `(w, h)` so captioned exports
-    /// don't allocate a fresh full-res texture + 2 RTVs on every frame.
+    /// Frames used again once the encoder has let go of them, so a captioned
+    /// export doesn't make a new full-size texture for every one.
     pool_size: (u32, u32),
-    pool: std::cell::RefCell<Vec<FrameSlot>>,
-    pool_next: std::cell::Cell<usize>,
+    pool: Vec<FrameSlot>,
 }
-
-const FRAME_POOL_LEN: usize = 24;
 
 impl OnGpu {
     fn new(gpu: &Gpu) -> Result<OnGpu> {
@@ -146,8 +157,7 @@ impl OnGpu {
             place: place.ok_or_else(missing)?,
             picture: None,
             pool_size: (0, 0),
-            pool: std::cell::RefCell::new(Vec::new()),
-            pool_next: std::cell::Cell::new(0),
+            pool: Vec::new(),
         };
         // Some cards can't draw onto video frames: find out now, not halfway.
         g.views(&g.frame(64, 64)?)?;
@@ -186,29 +196,31 @@ impl OnGpu {
         Ok([view(DXGI_FORMAT_R8_UNORM)?, view(DXGI_FORMAT_R8G8_UNORM)?])
     }
 
-    fn ensure_pool(&mut self, w: u32, h: u32) -> Result<()> {
-        if self.pool_size == (w, h) && !self.pool.borrow().is_empty() {
-            return Ok(());
+    /// A frame no one is using any more (its place in the pool), or a new one.
+    /// How many there get to be is up to how many the encoder holds at once
+    /// (see `EncoderGate`).
+    fn slot(&mut self, w: u32, h: u32) -> Result<usize> {
+        if self.pool_size != (w, h) {
+            self.pool.clear();
+            self.pool_size = (w, h);
         }
-        let mut slots = Vec::with_capacity(FRAME_POOL_LEN);
-        for _ in 0..FRAME_POOL_LEN {
-            let tex = self.frame(w, h)?;
-            let views = self.views(&tex)?;
-            slots.push(FrameSlot { tex, views });
+        if let Some(i) = self.pool.iter().position(FrameSlot::free) {
+            return Ok(i);
         }
-        *self.pool.borrow_mut() = slots;
-        self.pool_size = (w, h);
-        self.pool_next.set(0);
-        Ok(())
+        let tex = self.frame(w, h)?;
+        let views = self.views(&tex)?;
+        let buf = unsafe {
+            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false)?;
+            buf.SetCurrentLength(buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+            buf
+        };
+        self.pool.push(FrameSlot { tex, views, buf });
+        Ok(self.pool.len() - 1)
     }
 
     fn draw(&mut self, p: &Picture, sample: &IMFSample, w: u32, h: u32) -> Result<IMFSample> {
-        self.ensure_pool(w, h)?;
-        let pool = self.pool.borrow();
-        let idx = self.pool_next.get() % pool.len();
-        self.pool_next.set((idx + 1) % pool.len());
-        let frame = &pool[idx].tex;
-        let views = &pool[idx].views;
+        let i = self.slot(w, h)?;
+        let FrameSlot { tex: frame, views, buf: out } = &self.pool[i];
         unsafe {
             let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let mut src: Option<ID3D11Texture2D> = None;
@@ -240,10 +252,8 @@ impl OnGpu {
             c.PSSetShaderResources(0, Some(&[None]));
             lock.Leave();
 
-            let out = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, frame, 0, false)?;
-            out.SetCurrentLength(out.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
             let s = MFCreateSample()?;
-            s.AddBuffer(&out)?;
+            s.AddBuffer(out)?;
             s.SetSampleTime(sample.GetSampleTime()?)?;
             s.SetSampleDuration(sample.GetSampleDuration()?)?;
             Ok(s)

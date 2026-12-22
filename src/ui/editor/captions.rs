@@ -81,9 +81,14 @@ pub(super) fn refresh(ed: &mut Editor, window: &mut Window) {
 
 /// Frees it.
 pub fn forget(ed: &mut Editor, window: &mut Window) {
-    if let Some(s) = ed.caps.shown.take() {
-        let _ = window.drop_image(s.image);
+    if let Some(p) = take_shown(ed) {
+        let _ = window.drop_image(p);
     }
+}
+
+/// Its picture, no longer shown.
+pub(super) fn take_shown(ed: &mut Editor) -> Option<Arc<RenderImage>> {
+    ed.caps.shown.take().map(|s| s.image)
 }
 
 /// The caption over the video.

@@ -17,7 +17,7 @@ use super::theme::*;
 use super::icons::icon;
 use super::{AppView, Page};
 use crate::library::Clip;
-use crate::media::{self, ExportJob, ExportTask, Frame, FrameReader, Info};
+use crate::media::{self, ExportJob, Frame, FrameReader, Info};
 use crate::text_input::{Submitted, TextInput};
 
 pub mod captions;
@@ -110,7 +110,6 @@ pub struct Editor {
     undo: Vec<(f64, f64, Vec<(f64, f64)>)>,
     /// It was playing when the drag started.
     resume_after_scrub: bool,
-    pub export: Option<(ExportTask, PathBuf)>,
     pub export_height: u32,
     /// The video fills the whole screen.
     pub fullscreen: bool,
@@ -216,15 +215,15 @@ impl Editor {
     }
 
     /// Redraws while this player (`uid`) is the one open: advances the clock,
-    /// skips cut parts, and repaints (playback, export progress). Sleeps until
-    /// woken when paused with no export or pending frame, and stops when
+    /// skips cut parts, and repaints. Sleeps until woken when paused with no
+    /// pending frame, and stops when
     /// another player takes its place or it closes.
     pub fn start_ticker(uid: u64, wake: async_channel::Receiver<()>, cx: &mut Context<AppView>) {
         cx.spawn(async move |this, cx| loop {
             let active = this
                 .update(cx, |this, _| {
                     let Some(ed) = this.editor.as_ref().filter(|e| e.uid == uid) else { return None };
-                    Some(ed.playing || ed.export.is_some() || ed.seq.load(Ordering::Relaxed) != ed.shown_seq)
+                    Some(ed.playing || ed.seq.load(Ordering::Relaxed) != ed.shown_seq)
                 })
                 .ok()
                 .flatten();
@@ -242,7 +241,7 @@ impl Editor {
                     // (Not the Medal feed's posts: they have no loop button.)
                     let again = this.settings.clips.loop_play && (this.page == Page::Editor || (this.page == Page::Clips && this.popout.is_some()));
                     let Some(ed) = this.editor.as_mut().filter(|e| e.uid == uid) else { return false };
-                    let mut redraw = ed.seq.load(Ordering::Relaxed) != ed.shown_seq || ed.export.is_some();
+                    let mut redraw = ed.seq.load(Ordering::Relaxed) != ed.shown_seq;
                     if ed.playing {
                         ed.picture_arrived();
                         if let Some((at, from)) = ed.play_from {
@@ -370,7 +369,6 @@ impl Editor {
             trim_drag: None,
             undo: Vec::new(),
             resume_after_scrub: false,
-            export: None,
             export_height: 0,
             fullscreen: false,
             title_input: None,
@@ -637,9 +635,9 @@ impl Editor {
         }
     }
 
-    /// Exporting, or something's being typed in it: not to be closed.
+    /// Something's being typed in it: not to be closed.
     pub(super) fn busy(&self) -> bool {
-        self.export.is_some() || self.title_input.is_some() || self.caps.typing()
+        self.title_input.is_some() || self.caps.typing()
     }
 }
 
@@ -647,8 +645,102 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
-        if let Some((task, _)) = self.export.take() {
-            task.cancel.store(true, Ordering::Relaxed);
+        // Its pictures are on the graphics card until a window lets go of them.
+        let pictures = self.image.take().into_iter().chain(captions::take_shown(self));
+        CLOSED_PICTURES.with(|c| c.borrow_mut().extend(pictures));
+    }
+}
+
+thread_local! {
+    /// Pictures of players closed without a window at hand (see `free_closed`).
+    static CLOSED_PICTURES: std::cell::RefCell<Vec<Arc<RenderImage>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Frees the pictures of players that have closed since.
+pub fn free_closed(window: &mut Window) {
+    for p in CLOSED_PICTURES.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+        let _ = window.drop_image(p);
+    }
+}
+
+/// A clip being exported. Kept by the app, not the editor: it goes on, and its
+/// clip joins the library, whatever the editor (or the window) does meanwhile.
+pub struct Export {
+    task: media::ExportTask,
+    out: PathBuf,
+    source: Clip,
+}
+
+impl Export {
+    pub fn is_of(&self, path: &std::path::Path) -> bool {
+        self.source.path == path
+    }
+}
+
+/// Starts an export, and follows it to its end.
+fn start_export(this: &mut AppView, job: ExportJob, source: Clip, cx: &mut Context<AppView>) {
+    let out = job.output.clone();
+    this.exports.push(Export { task: media::spawn_export(job), out, source });
+    if this.exports.len() > 1 {
+        return; // Already being followed.
+    }
+    cx.spawn(async move |this, cx| loop {
+        cx.background_executor().timer(Duration::from_millis(100)).await;
+        let more = this
+            .update(cx, |this, cx| {
+                finish_exports(this, cx);
+                if !this.in_tray {
+                    cx.notify();
+                }
+                !this.exports.is_empty()
+            })
+            .unwrap_or(false);
+        if !more {
+            break;
+        }
+    })
+    .detach();
+}
+
+/// Adds the exports that are done to the library.
+fn finish_exports(this: &mut AppView, cx: &mut Context<AppView>) {
+    let mut done = Vec::new();
+    this.exports.retain_mut(|e| match e.task.result.lock().take() {
+        Some(r) => {
+            done.push((r, e.out.clone(), e.source.clone()));
+            false
+        }
+        None => true,
+    });
+    for (res, out, source) in done {
+        match res {
+            Ok(path) => {
+                keep_file_date(&path, source.created);
+                let info = media::info(&path).ok();
+                this.library.add(Clip {
+                    size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    path: path.clone(),
+                    // The cut copy keeps the clip's title and the date it was clipped.
+                    title: source.display_title(),
+                    game: source.game.clone(),
+                    created: source.created,
+                    duration: info.as_ref().map(|i| i.duration).unwrap_or(0.0),
+                    width: info.as_ref().map(|i| i.width).unwrap_or(0),
+                    height: info.as_ref().map(|i| i.height).unwrap_or(0),
+                    trigger: "edit".into(),
+                    edited_from: Some(source.path.clone()),
+                    ..Default::default()
+                });
+                this.notify(format!("Exported {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), true, cx);
+            }
+            Err(e) if e == "cancelled" => {
+                let _ = std::fs::remove_file(out.with_extension("part.mp4"));
+                this.notify("Export cancelled", true, cx);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(out.with_extension("part.mp4"));
+                this.notify(format!("Export failed: {e}"), false, cx);
+            }
         }
     }
 }
@@ -922,44 +1014,6 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
 
     take_new_frame(ed, window);
 
-    // Export finished?
-    let mut finished: Option<Result<PathBuf, String>> = None;
-    if let Some((task, _)) = &ed.export {
-        finished = task.result.lock().take();
-    }
-    if let Some(res) = finished {
-        let (_, out) = ed.export.take().unwrap();
-        let source = ed.clip.clone();
-        match res {
-            Ok(path) => {
-                keep_file_date(&path, source.created);
-                let info = media::info(&path).ok();
-                this.library.add(Clip {
-                    size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                    path: path.clone(),
-                    // The cut copy keeps the clip's title and the date it was clipped.
-                    title: source.display_title(),
-                    game: source.game.clone(),
-                    created: source.created,
-                    duration: info.as_ref().map(|i| i.duration).unwrap_or(0.0),
-                    width: info.as_ref().map(|i| i.width).unwrap_or(0),
-                    height: info.as_ref().map(|i| i.height).unwrap_or(0),
-                    trigger: "edit".into(),
-                    edited_from: Some(source.path.clone()),
-                    ..Default::default()
-                });
-                this.notify(format!("Exported {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), true, cx);
-            }
-            Err(e) if e == "cancelled" => {
-                let _ = std::fs::remove_file(out.with_extension("part.mp4"));
-                this.notify("Export cancelled", true, cx);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(out.with_extension("part.mp4"));
-                this.notify(format!("Export failed: {e}"), false, cx);
-            }
-        }
-    }
     let Some(ed) = this.editor.as_mut() else { return div().into_any_element() };
 
     let dur = ed.duration();
@@ -1286,7 +1340,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let kept = ed.kept_length();
     // A local clip with a trim or cuts (not a Medal stream or someone's clip).
     let trimmed = ed.watch.is_none() && ed.stream.is_none() && kept < ed.duration() - 0.05;
-    let exporting = ed.export.as_ref().map(|(t, _)| t.progress.load(Ordering::Relaxed));
+    let exporting = this.exports.iter().find(|e| e.is_of(&ed.clip.path)).map(|e| e.task.progress.load(Ordering::Relaxed));
     let mut sizes = div().flex().gap(px(6.));
     for (label, h) in [("Original", 0u32), ("1080p", 1080), ("720p", 720)] {
         sizes = sizes.child(chip(SharedString::from(format!("exh-{h}")), label, ed.export_height == h).on_click(cx.listener(move |this, _, _, cx| {
@@ -1299,8 +1353,9 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
     let actions = div().flex().items_center().gap(px(8.));
     let actions = match exporting {
         Some(p) => actions.child(div().flex_1().child(muted(format!("Exporting… {}%", p / 10)))).child(button("cancel-export", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-            if let Some((t, _)) = this.editor.as_ref().and_then(|e| e.export.as_ref()) {
-                t.cancel.store(true, Ordering::Relaxed);
+            let Some(path) = this.editor.as_ref().map(|e| e.clip.path.clone()) else { return };
+            if let Some(e) = this.exports.iter().find(|e| e.is_of(&path)) {
+                e.task.cancel.store(true, Ordering::Relaxed);
             }
             cx.notify();
         }))),
@@ -1333,18 +1388,17 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             .child(primary("export", "Export clip").flex_1().on_click(cx.listener(|this, _, _, cx| {
                 let Some(ed) = this.editor.as_mut() else { return };
                 ed.pause();
-                let out = unique_output(&ed.clip.path);
                 let job = ExportJob {
                     input: ed.clip.path.clone(),
-                    output: out.clone(),
+                    output: unique_output(&ed.clip.path),
                     keep: ed.keep(),
                     volumes: ed.volumes.clone(),
                     height: ed.export_height,
                     bitrate_kbps: this.settings.recording.bitrate_mbps * 1000,
                     captions: ed.clip.captions_on().cloned(),
                 };
-                ed.export = Some((media::spawn_export(job), out));
-                ed.wake();
+                let source = ed.clip.clone();
+                start_export(this, job, source, cx);
                 cx.notify();
             }))),
     };

@@ -138,40 +138,57 @@ fn folder(p: &Path) -> String {
     s
 }
 
+/// What's known about running programs, by process id. Windows gives an id to
+/// another program once its own has ended: `forget_ended` keeps up with that.
+static PATHS: Mutex<Option<HashMap<u32, Option<String>>>> = Mutex::new(None);
+
+/// The game (if any) each process is, with the list of installed games that was
+/// found with. (Holding on to the list, not just its address: that could be
+/// used again for the next one.)
+#[allow(clippy::type_complexity)]
+static GAME_OF: Mutex<Option<(Arc<Vec<Installed>>, HashMap<u32, Option<String>>)>> = Mutex::new(None);
+
 /// Each process's full path, looked up once per process.
 pub fn process_path(pid: u32) -> Option<String> {
-    static PATHS: Mutex<Option<HashMap<u32, Option<String>>>> = Mutex::new(None);
-    let mut m = PATHS.lock();
-    let m = m.get_or_insert_with(HashMap::new);
-    if m.len() > 2000 {
-        m.clear();
-    }
-    m.entry(pid).or_insert_with(|| crate::win::process_path(pid)).clone()
+    PATHS.lock().get_or_insert_with(HashMap::new).entry(pid).or_insert_with(|| crate::win::process_path(pid)).clone()
 }
 
-/// Cached `pid -> Option<game name>`, invalidated when the `installed` slice changes.
+/// Lets go of what's known about programs that aren't among `running` any more,
+/// or whose id belongs to another one now.
+pub fn forget_ended(running: &[crate::win::Process]) {
+    let exes: HashMap<u32, &str> = running.iter().map(|p| (p.pid, p.exe.as_str())).collect();
+    let mut changed: Vec<u32> = Vec::new();
+    if let Some(paths) = PATHS.lock().as_mut() {
+        paths.retain(|pid, path| {
+            let same = exes.get(pid).is_some_and(|exe| path.as_ref().is_none_or(|p| p.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(exe))));
+            if !same {
+                changed.push(*pid);
+            }
+            same
+        });
+    }
+    if let Some((_, games)) = GAME_OF.lock().as_mut() {
+        games.retain(|pid, _| exes.contains_key(pid) && !changed.contains(pid));
+    }
+}
+
+/// The installed game (from `list`) a process is, looked up once per process.
 pub fn game_for_pid(pid: u32, list: &Arc<Vec<Installed>>) -> Option<String> {
-    static CACHE: std::sync::LazyLock<Mutex<(usize, HashMap<u32, Option<String>>)>> = std::sync::LazyLock::new(|| Mutex::new((0, HashMap::new())));
-    let key = Arc::as_ptr(list) as usize;
-    let mut guard = CACHE.lock();
-    if guard.0 != key {
-        guard.0 = key;
-        guard.1.clear();
+    if let Some((of, games)) = GAME_OF.lock().as_ref() {
+        if Arc::ptr_eq(of, list) {
+            if let Some(known) = games.get(&pid) {
+                return known.clone();
+            }
+        }
     }
-    if let Some(cached) = guard.1.get(&pid) {
-        return cached.clone();
-    }
-    drop(guard);
     let found = process_path(pid).and_then(|path| game_for_in(&path, list));
-    let mut guard = CACHE.lock();
-    if guard.0 != key {
-        guard.0 = key;
-        guard.1.clear();
+    let mut g = GAME_OF.lock();
+    if g.as_ref().is_none_or(|(of, _)| !Arc::ptr_eq(of, list)) {
+        *g = Some((list.clone(), HashMap::new()));
     }
-    if guard.1.len() > 2000 {
-        guard.1.clear();
+    if let Some((_, games)) = g.as_mut() {
+        games.insert(pid, found.clone());
     }
-    guard.1.insert(pid, found.clone());
     found
 }
 

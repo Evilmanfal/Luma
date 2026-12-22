@@ -867,15 +867,13 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, shared: Arc<AudioShared>, r
                     }
                 }
                 let expected = (clock.elapsed().as_secs_f64() * RATE as f64) as i64;
-                let gap = (expected - written).max(0);
-                written += gap;
-                if let Some(o) = own.as_mut() {
+                written = written.max(expected);
+                // The sound still waiting is dropped, so each track goes on
+                // from now, not from where that sound began (the mix runs a
+                // tenth of a second behind: it'd be early by that much, each time).
+                for o in own.iter_mut().chain(both.iter_mut()) {
                     o.pending.clear();
-                    o.at += gap;
-                }
-                if let Some(o) = both.as_mut() {
-                    o.pending.clear();
-                    o.at += gap;
+                    o.at = written;
                 }
                 late.clear();
             }

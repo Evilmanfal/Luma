@@ -195,7 +195,7 @@ pub fn release_popout_player(this: &mut AppView, window: &mut Window) {
         return;
     }
     this.popout_player = None;
-    if this.page == crate::ui::Page::Editor || !this.editor.as_ref().is_some_and(|e| e.clip.path == p && e.watch.is_none() && e.export.is_none()) {
+    if this.page == crate::ui::Page::Editor || !this.editor.as_ref().is_some_and(|e| e.clip.path == p && e.watch.is_none()) {
         return;
     }
     if let Some(mut ed) = this.editor.take() {

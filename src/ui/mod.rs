@@ -302,6 +302,8 @@ pub struct AppView {
     /// The clip open in the editor when Luma went to the tray, and its edits
     /// (it opens again with them when the window comes back).
     editor_resume: Option<EditorResume>,
+    /// Clips being exported.
+    pub exports: Vec<editor::Export>,
     /// The editor's clip and its edits, closed because another page has been
     /// showing for a while (see `park_editor`). Its tab stays, and opens it again.
     editor_parked: Option<EditorResume>,
@@ -650,6 +652,7 @@ impl AppView {
             reopening: false,
             last_bounds: None,
             editor_resume: None,
+            exports: Vec::new(),
             editor_parked: None,
             editor_left: None,
             session_start: crate::paths::unix_now(),
@@ -917,14 +920,11 @@ impl AppView {
         self.hwnd = None;
         // The clip in the editor: closed (its picture, sound and decoder use the
         // most memory), and opened again with its edits when Luma comes back.
-        // One that's exporting stays open so the export finishes.
         if let Some(mut ed) = self.editor.take() {
             if ed.playing {
                 ed.pause();
             }
-            if ed.export.is_some() {
-                self.editor = Some(ed);
-            } else if ed.watch.is_none() {
+            if ed.watch.is_none() {
                 let popout = self.popout.as_ref() == Some(&ed.clip.path);
                 let kept = ed.to_resume(self.page, popout);
                 if popout {
@@ -1495,7 +1495,7 @@ impl AppView {
         if self.recorder.session_running().is_some() {
             parts.push("full recording".to_string());
         }
-        if self.editor.as_ref().map(|e| e.export.is_some()).unwrap_or(false) {
+        if !self.exports.is_empty() {
             parts.push("exporting".to_string());
         }
         let previews = self.hover_preview.is_some() as u8 + self.hero_preview.is_some() as u8;
@@ -2223,6 +2223,9 @@ impl AppView {
             }
             return;
         };
+        if self.exports.iter().any(|e| e.is_of(&path)) {
+            return self.notify("This clip is being exported. Save the trim once that's done.", false, cx);
+        }
         // Nothing may hold the file open while it's replaced.
         self.release_file(&path);
         let progress = Arc::new(AtomicU32::new(0));
@@ -2323,7 +2326,7 @@ impl AppView {
             self.popout_player = None;
         }
         self.editor_parked.take_if(|r| r.path == path);
-        if self.editor.as_ref().is_some_and(|e| e.clip.path == path && e.watch.is_none() && e.export.is_none()) {
+        if self.editor.as_ref().is_some_and(|e| e.clip.path == path && e.watch.is_none()) {
             self.editor = None;
             if self.page == Page::Editor {
                 self.page = Page::Clips;
@@ -3041,6 +3044,7 @@ impl Render for Tip {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        editor::free_closed(window);
         settings_page::set_animate(self.settings.app.animate());
         theme::set_custom(&self.settings.app.custom_theme);
         theme::set_theme(&self.settings.app.theme, self.settings.app.animate());

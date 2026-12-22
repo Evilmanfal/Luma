@@ -104,6 +104,7 @@ pub struct Seen {
 /// Looks for a game, and at how the one being recorded (`current`) is doing.
 pub fn look(custom: &[(String, String)], unknown: bool, current: Option<u32>) -> Seen {
     let procs = win::processes();
+    crate::launchers::forget_ended(&procs);
     let fg = win::foreground();
     let fg_pid = win::window_pid(fg);
     let game = detect_with(&procs, fg_pid, custom, unknown, current);

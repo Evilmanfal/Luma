@@ -33,7 +33,7 @@ impl Data {
     /// A copy of `bytes` on the packet heap.
     pub fn copy_from(bytes: &[u8]) -> Data {
         let size = HEAD.checked_add(bytes.len()).expect("packet too large");
-        let p = sys::alloc(size).cast::<Header>();
+        let p = sys::alloc(size, false).cast::<Header>();
         unsafe {
             p.as_ptr().write(Header { refs: AtomicUsize::new(1), len: bytes.len() });
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr().cast::<u8>().add(HEAD), bytes.len());
@@ -45,7 +45,8 @@ impl Data {
     /// On read error or panic, the `Data` wrapper frees the allocation cleanly.
     pub fn read_from(r: &mut impl std::io::Read, len: usize) -> std::io::Result<Data> {
         let size = HEAD.checked_add(len).expect("packet too large");
-        let p = sys::alloc(size).cast::<Header>();
+        // Zeroed: a reader may look at the buffer it's given.
+        let p = sys::alloc(size, true).cast::<Header>();
         let data = unsafe {
             p.as_ptr().write(Header { refs: AtomicUsize::new(1), len });
             Data(p)
@@ -111,7 +112,7 @@ pub fn compact() {
 mod sys {
     use std::ptr::NonNull;
     use std::sync::OnceLock;
-    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapCompact, HeapCreate, HeapFree};
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapCompact, HeapCreate, HeapFree, HEAP_ZERO_MEMORY};
 
     /// The packet heap (a HANDLE, kept as an address so it can be shared).
     fn heap() -> *mut core::ffi::c_void {
@@ -123,9 +124,9 @@ mod sys {
         }) as *mut core::ffi::c_void
     }
 
-    pub fn alloc(size: usize) -> NonNull<u8> {
+    pub fn alloc(size: usize, zeroed: bool) -> NonNull<u8> {
         // HeapAlloc returns 16-byte aligned memory on 64-bit Windows.
-        let p = unsafe { HeapAlloc(heap(), 0, size) };
+        let p = unsafe { HeapAlloc(heap(), if zeroed { HEAP_ZERO_MEMORY } else { 0 }, size) };
         NonNull::new(p.cast::<u8>()).unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(size, 16).unwrap()))
     }
 
@@ -151,8 +152,8 @@ mod sys {
         Layout::from_size_align(size, 16).unwrap()
     }
 
-    pub fn alloc(size: usize) -> NonNull<u8> {
-        NonNull::new(unsafe { std::alloc::alloc(layout(size)) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout(size)))
+    pub fn alloc(size: usize, zeroed: bool) -> NonNull<u8> {
+        NonNull::new(unsafe { if zeroed { std::alloc::alloc_zeroed(layout(size)) } else { std::alloc::alloc(layout(size)) } }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout(size)))
     }
 
     pub unsafe fn free(p: NonNull<u8>, size: usize) {
@@ -203,5 +204,20 @@ mod tests {
         assert!(empty.is_empty());
         let err = Data::read_from(&mut src, 4);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn read_from_hands_out_zeroed_memory() {
+        struct Looks;
+        impl std::io::Read for Looks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buf.iter().all(|b| *b == 0));
+                buf.fill(9);
+                Ok(buf.len())
+            }
+        }
+        // (Freed memory used again would have the old bytes in it.)
+        drop(Data::copy_from(&[7u8; 4096]));
+        assert!(Data::read_from(&mut Looks, 4096).unwrap().iter().all(|b| *b == 9));
     }
 }

@@ -124,10 +124,30 @@ fn gcs_http() -> &'static reqwest::blocking::Client {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
+            // Each upload sets its own, by its size.
             .timeout(None)
+            .connect_timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("gcs http client")
     })
+}
+
+/// An address Medal gave to upload to: only Google Cloud Storage, over https,
+/// is sent the user's clips.
+fn upload_address(url: &str) -> Result<reqwest::Url> {
+    let u = reqwest::Url::parse(url).map_err(|_| anyhow!("Medal gave an upload address that isn't one"))?;
+    let host = u.host_str().unwrap_or_default();
+    if u.scheme() != "https" || !(host == "googleapis.com" || host.ends_with(".googleapis.com")) {
+        bail!("Medal gave an upload address Luma doesn't know ({}://{host})", u.scheme());
+    }
+    Ok(u)
+}
+
+/// The longest an upload of `size` bytes may take: 10 minutes, and as long as
+/// 50 kB/s takes. One that hangs ends then.
+fn upload_time(size: u64) -> Duration {
+    Duration::from_secs(600 + size / 50_000)
 }
 
 impl Client {
@@ -612,7 +632,7 @@ impl Client {
         }
         let gcs = gcs_http();
         let start = gcs
-            .post(signed)
+            .post(upload_address(signed)?)
             .timeout(Duration::from_secs(30))
             .header("content-length", "0")
             .header("content-type", "video/mp4")
@@ -624,7 +644,7 @@ impl Client {
         let file = std::fs::File::open(&u.path)?;
         let crc = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(!0));
         let body = reqwest::blocking::Body::sized(ProgressReader { inner: file, done: 0, total: size, progress: progress.clone(), window: std::time::Instant::now(), window_bytes: 0, crc: crc.clone() }, size);
-        let up = gcs.put(&session).header("content-length", size.to_string()).header("content-type", "video/mp4").body(body).send().context("the upload stopped")?;
+        let up = gcs.put(upload_address(&session)?).timeout(upload_time(size)).header("content-length", size.to_string()).header("content-type", "video/mp4").body(body).send().context("the upload stopped")?;
         if !up.status().is_success() {
             bail!("the upload failed ({})", up.status());
         }
@@ -678,7 +698,7 @@ impl Client {
         let res = self.post(&format!("uploads/contentThumbnail?contentId={id}"), json!({ "resumable": false, "contentLength": bytes.len(), "contentType": "image/jpeg", "crc32c": crc }))?;
         let signed = res["signedUrl"].as_str().ok_or_else(|| anyhow!("no thumbnail upload address"))?;
         let up = gcs_http()
-            .put(signed)
+            .put(upload_address(signed)?)
             .timeout(Duration::from_secs(60))
             .header("content-type", "image/jpeg")
             .header("content-length", bytes.len().to_string())
@@ -795,6 +815,16 @@ mod tests {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
         // Base64 of bytes E3 06 92 83.
         assert_eq!(super::base64_4([0xE3, 0x06, 0x92, 0x83]), "4waSgw==");
+    }
+
+    #[test]
+    fn uploads_only_to_google() {
+        for ok in ["https://storage.googleapis.com/b/o?X-Goog-Signature=1", "https://b.storage.googleapis.com/o", "https://www.googleapis.com/upload/x"] {
+            assert!(super::upload_address(ok).is_ok(), "{ok}");
+        }
+        for bad in ["http://storage.googleapis.com/b", "https://storage.googleapis.com.evil.net/b", "https://evilgoogleapis.com/b", "https://storage.googleapis.com@evil.net/", "file:///c:/x", "x"] {
+            assert!(super::upload_address(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
