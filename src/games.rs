@@ -103,10 +103,19 @@ pub struct Seen {
 
 /// Looks for a game, and at how the one being recorded (`current`) is doing.
 pub fn look(custom: &[(String, String)], unknown: bool, current: Option<u32>) -> Seen {
-    let game = detect(custom, unknown);
-    let front = game.as_ref().is_some_and(|g| win::window_pid(win::foreground()) == g.pid);
-    let current = current.map(|pid| (pid, win::main_window_of(pid).is_some()));
-    let closed = current.is_some_and(|(pid, window)| !window && !win::processes().iter().any(|p| p.pid == pid));
+    let procs = win::processes();
+    let fg = win::foreground();
+    let fg_pid = win::window_pid(fg);
+    let game = detect_with(&procs, fg_pid, custom, unknown, current);
+    let front = game.as_ref().is_some_and(|g| fg_pid == g.pid);
+    let current = current.map(|pid| {
+        let has_win = match game.as_ref() {
+            Some(g) if g.pid == pid => g.window.is_some(),
+            _ => win::main_window_of(pid).is_some(),
+        };
+        (pid, has_win)
+    });
+    let closed = current.is_some_and(|(pid, window)| !window && !procs.iter().any(|p| p.pid == pid));
     Seen { game, front, current, closed }
 }
 
@@ -179,40 +188,64 @@ impl GameHold {
 /// User-added games (exe → display name), kept in settings.
 /// The game being played: a known one, one you added, or (with `unknown`)
 /// any full-screen program that isn't a browser, player or the like.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame> {
     let procs = win::processes();
-    let fg = win::foreground();
-    let fg_pid = win::window_pid(fg);
-    let mut found: Vec<RunningGame> = Vec::new();
-    // Games found through their launcher's install folder (after the known ones).
-    let mut installed: Vec<RunningGame> = Vec::new();
-    for p in &procs {
+    let fg_pid = win::window_pid(win::foreground());
+    detect_with(&procs, fg_pid, custom, unknown, None)
+}
+
+fn detect_with(procs: &[win::Process], fg_pid: u32, custom: &[(String, String)], unknown: bool, _current: Option<u32>) -> Option<RunningGame> {
+    let launcher_games = crate::launchers::installed();
+    // Collect candidate games first so we resolve all their main windows in a single `EnumWindows` pass.
+    let mut known_cands: Vec<(String, String, u32, bool, EventSource)> = Vec::new();
+    let mut inst_cands: Vec<(String, String, u32)> = Vec::new();
+    for p in procs {
         let exe = p.exe.to_ascii_lowercase();
         let known = GAMES.iter().find(|g| g.exes.contains(&exe.as_str()));
         let custom_name = custom.iter().find(|(e, _)| e.eq_ignore_ascii_case(&exe)).map(|(_, n)| n.clone());
-        let (name, anti_cheat, events) = match (known, custom_name) {
-            (Some(g), _) => (g.name.to_string(), g.anti_cheat, g.events),
-            (None, Some(n)) => (n, false, EventSource::None),
+        match (known, custom_name) {
+            (Some(g), _) => known_cands.push((g.name.to_string(), exe, p.pid, g.anti_cheat, g.events)),
+            (None, Some(n)) => known_cands.push((n, exe, p.pid, false, EventSource::None)),
             _ => {
                 // Like Medal: a program from an installed Steam/Epic/Xbox game's
                 // folder, with a real window, is that game (named by its launcher).
                 if NOT_GAMES.contains(&exe.as_str()) || crate::launchers::helper_exe(&exe) {
                     continue;
                 }
-                let Some(name) = crate::launchers::process_path(p.pid).and_then(|path| crate::launchers::game_for(&path)) else { continue };
-                let Some(window) = win::main_window_of(p.pid) else { continue };
-                // Anti-cheat isn't known for these: the in-game overlay is never used with them.
-                installed.push(RunningGame { name, exe, pid: p.pid, window: Some(window), anti_cheat: true, events: EventSource::None });
-                continue;
+                let Some(name) = crate::launchers::game_for_pid(p.pid, &launcher_games) else { continue };
+                inst_cands.push((name, exe, p.pid));
             }
-        };
-        // Minecraft Java runs as javaw.exe; only count it when it has a big window.
-        let window = win::main_window_of(p.pid);
-        if exe == "javaw.exe" && window.is_none() {
-            continue;
         }
-        found.push(RunningGame { name, exe, pid: p.pid, window, anti_cheat, events });
     }
+    let mut pids: Vec<u32> = Vec::with_capacity(known_cands.len() + inst_cands.len());
+    for c in &known_cands {
+        pids.push(c.2);
+    }
+    for c in &inst_cands {
+        pids.push(c.2);
+    }
+    let windows = win::main_windows_of(&pids);
+    let mut found: Vec<RunningGame> = known_cands
+        .into_iter()
+        .filter_map(|(name, exe, pid, anti_cheat, events)| {
+            let window = windows.get(&pid).copied();
+            // Minecraft Java runs as javaw.exe; only count it when it has a big window.
+            if exe == "javaw.exe" && window.is_none() {
+                return None;
+            }
+            Some(RunningGame { name, exe, pid, window, anti_cheat, events })
+        })
+        .collect();
+    // Anti-cheat isn't known for launcher-found games: the in-game overlay is never used with them.
+    let mut installed: Vec<RunningGame> = inst_cands
+        .into_iter()
+        .filter_map(|(name, exe, pid)| {
+            let window = windows.get(&pid).copied()?;
+            Some(RunningGame { name, exe, pid, window: Some(window), anti_cheat: true, events: EventSource::None })
+        })
+        .collect();
     // Prefer the game in front; known games before launcher-found ones.
     // (Then ones with a window: Roblox can leave an old process behind without one.)
     found.sort_by_key(|g| (g.pid != fg_pid, g.window.is_none()));
@@ -228,7 +261,7 @@ pub fn detect(custom: &[(String, String)], unknown: bool) -> Option<RunningGame>
         return Some(g);
     }
     if unknown {
-        return detect_unknown(&procs);
+        return detect_unknown(procs);
     }
     None
 }

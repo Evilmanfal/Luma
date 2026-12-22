@@ -617,8 +617,9 @@ fn main() {
         println!("{ok} clips with audio, {bad} without");
         return;
     }
+    let boot_settings = settings::load();
     // "Always run as administrator": ask Windows to start an elevated copy.
-    if settings::load().app.run_as_admin && !system::is_elevated() && !args.iter().any(|a| a == "--no-elevate") {
+    if boot_settings.app.run_as_admin && !system::is_elevated() && !args.iter().any(|a| a == "--no-elevate") {
         let rest: Vec<String> = args.iter().skip(1).cloned().collect();
         if system::relaunch_as_admin(&format!("{} --no-elevate", rest.join(" "))) {
             return;
@@ -626,7 +627,7 @@ fn main() {
     }
     // Updates: tidy up after one, and install a downloaded one before starting.
     updater::cleanup();
-    if settings::load().app.auto_update && !args.iter().any(|a| a == "--updated") {
+    if boot_settings.app.auto_update && !args.iter().any(|a| a == "--updated") {
         if let Some((v, dir)) = updater::staged() {
             let rest: Vec<String> = args.iter().skip(1).cloned().collect();
             match updater::apply(&dir, &rest) {
@@ -645,7 +646,7 @@ fn main() {
     installer::refresh_version();
     installer::set_app_id();
     // (Not left to the window: starting minimized, there may be none for hours.)
-    let app = settings::load().app;
+    let app = &boot_settings.app;
     ui::theme::set_custom(&app.custom_theme);
     ui::theme::set_theme(&app.theme, false);
     installer::theme_shortcuts(ui::mark::Colors::picked());

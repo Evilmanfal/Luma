@@ -17,9 +17,10 @@
 //!   Medal's database is backed up once before Luma writes to it.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::library::Clip;
@@ -27,12 +28,32 @@ use crate::library::Clip;
 /// Medal's "Imported" category, used when a game can't be matched.
 const IMPORTED_CATEGORY: &str = "bvOYu0GmuA";
 
+/// Cached Medal library DB path: avoids `read_dir(%APPDATA%\Medal)` on every 3 s poll.
+static DB_CACHE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+const DB_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Clears the cached Medal DB path (e.g. after an open failure).
+pub fn invalidate_db_path() {
+    *DB_CACHE.lock() = None;
+}
+
 /// The signed-in user's Medal library database (the most recently used one).
 pub fn db_path() -> Option<PathBuf> {
     // Tests point Luma at a copy instead.
     if let Some(p) = std::env::var_os("LUMA_MEDAL_DB") {
         return Some(PathBuf::from(p));
     }
+    if let Some((at, ref p)) = *DB_CACHE.lock() {
+        if at.elapsed() < DB_CACHE_TTL && p.as_ref().is_none_or(|p| p.exists()) {
+            return p.clone();
+        }
+    }
+    let found = find_db_path();
+    *DB_CACHE.lock() = Some((Instant::now(), found.clone()));
+    found
+}
+
+fn find_db_path() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("Medal");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for e in std::fs::read_dir(&dir).ok()?.flatten() {
@@ -63,7 +84,10 @@ pub fn db_stamp() -> Option<std::time::SystemTime> {
 fn open(read_only: bool) -> Result<Connection> {
     let path = db_path().ok_or_else(|| anyhow!("Medal's library wasn't found on this PC"))?;
     let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let c = Connection::open_with_flags(&path, flags).with_context(|| format!("open {}", path.display()))?;
+    let c = Connection::open_with_flags(&path, flags).map_err(|e| {
+        invalidate_db_path();
+        e
+    }).with_context(|| format!("open {}", path.display()))?;
     // Medal may be writing at the same time: wait for it rather than fail.
     c.busy_timeout(Duration::from_secs(5))?;
     Ok(c)
@@ -330,21 +354,32 @@ pub fn add_clips(clips: &[Clip]) -> Result<(usize, Vec<PathBuf>)> {
     let mut added = 0;
     for clip in mine {
         let p = clip.path.to_string_lossy().to_string();
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![p], |r| r.get(0))?;
-        let info = if clip.screenshot { None } else { crate::media::info(&clip.path).ok() };
-        let codec = info.as_ref().map(|i| medal_codec(&i.codec)).unwrap_or("h264");
+        let row: Option<(Option<i64>, Option<String>)> = tx
+            .query_row(
+                "SELECT json_extract(metadata, '$.reelClip'), json_extract(metadata, '$.codecName') FROM contents WHERE video_path = ?1 OR image_path = ?1 LIMIT 1",
+                params![p],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         present.push(clip.path.clone());
-        if exists {
+        if let Some((reel_clip, codec_name)) = row {
             // Rows from older Luma versions said every clip was H.264, so Medal
             // tried to play AV1/HEVC clips as H.264 and couldn't: correct them.
-            if !clip.screenshot {
-                tx.execute(
-                    "UPDATE contents SET metadata = jsonb_set(metadata, '$.codecName', ?2) WHERE video_path = ?1 AND json_extract(metadata, '$.reelClip') = 1 AND json_extract(metadata, '$.codecName') IS NOT ?2",
-                    params![p, codec],
-                )?;
+            // Skip `media::info` for screenshots, non-Luma rows, and rows already
+            // known to be AV1/HEVC.
+            if !clip.screenshot && reel_clip == Some(1) && !matches!(codec_name.as_deref(), Some("av1" | "hevc")) {
+                let codec = crate::media::info(&clip.path).ok().map(|i| medal_codec(&i.codec)).unwrap_or("h264");
+                if codec_name.as_deref() != Some(codec) {
+                    tx.execute(
+                        "UPDATE contents SET metadata = jsonb_set(metadata, '$.codecName', ?2) WHERE video_path = ?1 AND json_extract(metadata, '$.reelClip') = 1 AND json_extract(metadata, '$.codecName') IS NOT ?2",
+                        params![p, codec],
+                    )?;
+                }
             }
             continue;
         }
+        let info = if clip.screenshot { None } else { crate::media::info(&clip.path).ok() };
+        let codec = info.as_ref().map(|i| medal_codec(&i.codec)).unwrap_or("h264");
         let category = category_for(&tx, &clip.game).unwrap_or_else(|| IMPORTED_CATEGORY.to_string());
         let title = if clip.title.is_empty() { clip.file_name() } else { clip.title.clone() };
         let size = std::fs::metadata(&clip.path).map(|m| m.len()).unwrap_or(0);
@@ -398,55 +433,61 @@ fn medal_codec(codec: &str) -> &'static str {
 /// with the file. If Medal hasn't synced it yet, the id is set anyway, so its
 /// sync finds the clip it already has. Returns true if a row was changed.
 pub fn link_upload(path: &Path, remote_id: &str) -> Result<bool> {
-    let p = path.to_string_lossy().to_string();
+    link_uploads(&[(path.to_path_buf(), remote_id.to_string())]).map(|n| n > 0)
+}
+
+/// Links every uploaded clip that isn't linked yet (see `link_upload`) in a
+/// single connection and transaction. Returns how many were linked.
+pub fn link_uploads(clips: &[(PathBuf, String)]) -> Result<usize> {
+    if clips.is_empty() {
+        return Ok(0);
+    }
     let c = open(true)?;
-    let local: Option<Option<String>> = c
-        .query_row("SELECT remote_content_id FROM contents WHERE video_path = ?1 OR image_path = ?1 LIMIT 1", params![p], |r| r.get(0))
-        .optional()?;
-    // No row for the file, or it's already linked (to this upload or another).
-    let Some(None) = local else { return Ok(false) };
+    let mut st = c.prepare("SELECT remote_content_id FROM contents WHERE video_path = ?1 OR image_path = ?1 LIMIT 1")?;
+    let mut todo: Vec<(String, &str)> = Vec::new();
+    for (path, id) in clips {
+        let p = path.to_string_lossy().to_string();
+        let local: Option<Option<String>> = st.query_row(params![p], |r| r.get(0)).optional()?;
+        if let Some(None) = local {
+            todo.push((p, id.as_str()));
+        }
+    }
+    drop(st);
     drop(c);
+    if todo.is_empty() {
+        return Ok(0);
+    }
     backup_once()?;
     let mut c = open(false)?;
     let tx = c.transaction()?;
-    let cloud: Option<(Option<Vec<u8>>, Option<i64>)> = tx
-        .query_row(
-            "SELECT jsonb_extract(metadata, '$.remoteContent'), json_extract(metadata, '$.remoteSyncedAt')
-             FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL",
-            params![remote_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    tx.execute("DELETE FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL", params![remote_id])?;
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    tx.execute(
-        "UPDATE contents SET remote_content_id = ?2 WHERE (video_path = ?1 OR image_path = ?1) AND remote_content_id IS NULL",
-        params![p, remote_id],
-    )?;
-    if let Some((Some(remote), synced)) = cloud {
+    for (p, remote_id) in &todo {
+        let cloud: Option<(Option<Vec<u8>>, Option<i64>)> = tx
+            .query_row(
+                "SELECT jsonb_extract(metadata, '$.remoteContent'), json_extract(metadata, '$.remoteSyncedAt')
+                 FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL",
+                params![remote_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM contents WHERE remote_content_id = ?1 AND video_path IS NULL AND image_path IS NULL", params![remote_id])?;
         tx.execute(
-            "UPDATE contents SET metadata = jsonb_set(metadata, '$.remoteContent', ?2, '$.remoteSyncedAt', ?3) WHERE remote_content_id = ?1",
-            params![remote_id, remote, synced.unwrap_or(now_ms)],
+            "UPDATE contents SET remote_content_id = ?2 WHERE (video_path = ?1 OR image_path = ?1) AND remote_content_id IS NULL",
+            params![p, remote_id],
+        )?;
+        if let Some((Some(remote), synced)) = cloud {
+            tx.execute(
+                "UPDATE contents SET metadata = jsonb_set(metadata, '$.remoteContent', ?2, '$.remoteSyncedAt', ?3) WHERE remote_content_id = ?1",
+                params![remote_id, remote, synced.unwrap_or(now_ms)],
+            )?;
+        }
+        tx.execute(
+            "UPDATE contents SET metadata = jsonb_set(metadata, '$.uploadedAt', ?2) WHERE remote_content_id = ?1 AND coalesce(json_extract(metadata, '$.uploadedAt'), 0) = 0",
+            params![remote_id, now_ms],
         )?;
     }
-    tx.execute(
-        "UPDATE contents SET metadata = jsonb_set(metadata, '$.uploadedAt', ?2) WHERE remote_content_id = ?1 AND coalesce(json_extract(metadata, '$.uploadedAt'), 0) = 0",
-        params![remote_id, now_ms],
-    )?;
     tx.commit()?;
-    Ok(true)
-}
-
-/// Links every uploaded clip that isn't linked yet (see `link_upload`).
-/// Returns how many were linked.
-pub fn link_uploads(clips: &[(PathBuf, String)]) -> Result<usize> {
-    let mut n = 0;
-    for (path, id) in clips {
-        if link_upload(path, id)? {
-            n += 1;
-        }
-    }
-    Ok(n)
+    Ok(todo.len())
 }
 
 /// A clip was taken off Medal: its row keeps the file but no longer points
@@ -632,18 +673,27 @@ pub fn prune_missing() -> Result<usize> {
 }
 
 /// Of these files, the ones with no row in Medal's library any more (deleted
-/// in Medal).
+/// in Medal). Fetches existing paths in one query instead of N+1 scans.
 pub fn not_in_library(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let c = open(true)?;
-    let mut out = Vec::new();
-    for p in paths {
-        let s = p.to_string_lossy();
-        let there: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1)", params![s], |r| r.get(0))?;
-        if !there {
-            out.push(p.clone());
+    let mut st = c.prepare("SELECT video_path, image_path FROM contents WHERE video_path IS NOT NULL OR image_path IS NOT NULL")?;
+    let mut existing = std::collections::HashSet::new();
+    let rows = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))?;
+    for row in rows {
+        // A row that can't be read ends the check: skipped, its clip would look
+        // deleted in Medal, and Luma would delete it too.
+        let row = row?;
+        if let Some(v) = row.0 {
+            existing.insert(v);
+        }
+        if let Some(i) = row.1 {
+            existing.insert(i);
         }
     }
-    Ok(out)
+    Ok(paths.iter().filter(|p| !existing.contains(p.to_string_lossy().as_ref())).cloned().collect())
 }
 
 /// The file name of Medal's library ("medal-<user>.db"): which Medal

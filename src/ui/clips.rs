@@ -114,13 +114,44 @@ fn cover_top(c: &Clip, radius: f32, cx: &mut Context<AppView>) -> AnyElement {
 /// The clips the Clips page shows (game filter, favourites, search), in the
 /// order picked in the View dropdown.
 fn shown_clips<'a>(this: &'a AppView, cx: &gpui::App) -> Vec<&'a Clip> {
-    shown_places(this, cx).into_iter().map(|i| &this.library.clips[i]).collect()
+    let idx = shown_places(this, cx);
+    idx.iter().filter_map(|&i| this.library.clips.get(i)).collect()
 }
 
-/// The same, as places in the library's list: the page is drawn many times a
-/// second, and only the clips on screen are worth a copy.
-fn shown_places(this: &AppView, cx: &gpui::App) -> Vec<usize> {
+/// Cached filtered/sorted indices into `library.clips`, invalidated whenever
+/// the library version, clip count, query, filters, or sort order changes.
+struct ShownCache {
+    version: u64,
+    clips_len: usize,
+    query: String,
+    filter_games: Vec<String>,
+    favorites_only: bool,
+    external_only: bool,
+    filter_group: Option<String>,
+    sort: Sort,
+    indices: std::rc::Rc<Vec<usize>>,
+}
+
+/// The same, as places in the library's list: memoized on `ClipsUi` so
+/// 60 FPS renders and editor playback don't re-filter/re-sort every frame.
+fn shown_places(this: &AppView, cx: &gpui::App) -> std::rc::Rc<Vec<usize>> {
     let query = this.search.read(cx).text().to_lowercase();
+    let sort = Sort::of(this);
+    let version = this.library.version;
+    let clips_len = this.library.clips.len();
+    if let Some(c) = this.clips_ui.shown_cache.borrow().as_ref() {
+        if c.version == version
+            && c.clips_len == clips_len
+            && c.query == query
+            && c.filter_games == this.filter_games
+            && c.favorites_only == this.favorites_only
+            && c.external_only == this.external_only
+            && c.filter_group == this.filter_group
+            && c.sort == sort
+        {
+            return c.indices.clone();
+        }
+    }
     let mut list: Vec<(usize, &Clip)> = this
         .library
         .clips
@@ -132,12 +163,24 @@ fn shown_places(this: &AppView, cx: &gpui::App) -> Vec<usize> {
         .filter(|(_, c)| this.filter_group.as_ref().is_none_or(|g| c.groups.contains(g)))
         .filter(|(_, c)| query.is_empty() || c.display_title().to_lowercase().contains(&query) || shown_title(c).to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
         .collect();
-    match Sort::of(this) {
+    match sort {
         Sort::Newest => list.sort_by_key(|(_, c)| std::cmp::Reverse(c.created)),
         Sort::Oldest => list.sort_by_key(|(_, c)| c.created),
         Sort::Largest => list.sort_by_key(|(_, c)| std::cmp::Reverse(c.size_bytes)),
     }
-    list.into_iter().map(|(i, _)| i).collect()
+    let indices: std::rc::Rc<Vec<usize>> = std::rc::Rc::new(list.into_iter().map(|(i, _)| i).collect());
+    *this.clips_ui.shown_cache.borrow_mut() = Some(ShownCache {
+        version,
+        clips_len,
+        query,
+        filter_games: this.filter_games.clone(),
+        favorites_only: this.favorites_only,
+        external_only: this.external_only,
+        filter_group: this.filter_group.clone(),
+        sort,
+        indices: indices.clone(),
+    });
+    indices
 }
 
 /// The Clips page's order.
@@ -1556,6 +1599,8 @@ pub struct ClipsUi {
     carry: Option<Carry>,
     /// Carried clips just dropped, landing.
     landing: Option<Landing>,
+    /// Memoized result of `shown_places`.
+    shown_cache: std::cell::RefCell<Option<ShownCache>>,
 }
 
 /// Picks every clip in a month (or unpicks them when they're all picked).

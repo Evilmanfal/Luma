@@ -8,27 +8,30 @@ pub(super) fn feed_view(this: &mut AppView, window: &mut gpui::Window, cx: &mut 
     let feed = match &this.medal.feed {
         Load::Idle | Load::Loading => return muted("Loading your feed…").into_any_element(),
         Load::Failed(e) => return muted(format!("Couldn't load the feed: {e}")).text_color(rgb(RED)).into_any_element(),
-        Load::Ready(v) => v.clone(),
+        Load::Ready(v) => v,
     };
     // Only posted (public) clips, yours and other people's: your Medal
     // library also holds clips you never posted (private, or only saved to
     // the cloud), which don't belong here.
-    let me = this.medal.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
-    let mut posts: Vec<(Content, bool)> = Vec::new();
-    let mut own_posts = match &this.medal.mine {
-        Load::Ready(v) => v.clone(),
-        _ => Vec::new(),
-    };
+    let me = this.medal.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
     let public = |c: &Content| c.privacy.map(|p| p == 0).unwrap_or(true);
-    own_posts.retain(public);
-    posts.extend(own_posts.into_iter().map(|c| (c, true)));
-    for c in feed.into_iter().chain(this.medal.feed_more.iter().cloned()) {
-        let own = !me.is_empty() && c.author_id == me;
-        if public(&c) && !posts.iter().any(|(p, _)| p.id == c.id) {
-            posts.push((c, own));
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut items: Vec<(&Content, bool)> = Vec::new();
+    if let Load::Ready(own) = &this.medal.mine {
+        for c in own {
+            if public(c) && seen.insert(c.id.as_str()) {
+                items.push((c, true));
+            }
         }
     }
-    posts.sort_by(|a, b| b.0.created.cmp(&a.0.created));
+    for c in feed.iter().chain(this.medal.feed_more.iter()) {
+        if public(c) && seen.insert(c.id.as_str()) {
+            let own = !me.is_empty() && c.author_id == me;
+            items.push((c, own));
+        }
+    }
+    items.sort_by(|a, b| b.0.created.cmp(&a.0.created));
+    let posts: Vec<(Content, bool)> = items.into_iter().map(|(c, own)| (c.clone(), own)).collect();
     if posts.is_empty() {
         let msg = if this.medal.feed_more_busy { "Loading clips from people you follow…" } else { "Nothing here yet: clips the people you follow post show up here." };
         return muted(msg).into_any_element();

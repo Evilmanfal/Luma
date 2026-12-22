@@ -563,9 +563,8 @@ pub fn thumbnail_sized(clip: &Path, screenshot: bool, width: u32) -> Result<Path
     let img = if screenshot {
         image::open(clip)?.to_rgb8()
     } else {
-        // Decode at twice the thumbnail's width (at most 1280 px): enough for a
-        // sharp downscale, and far less to copy off the GPU for small tiles.
-        let fr = FrameReader::open_scaled(clip, (width * 2).clamp(width, 1280.max(width)))?;
+        // Decode directly at the target thumbnail width (much less GPU→CPU copy).
+        let fr = FrameReader::open_scaled(clip, width)?;
         let at = (fr.duration * 0.3).min(2.0);
         // Only go back to the start when there's no frame at `at`.
         let f = match fr.frame_at(at)? {

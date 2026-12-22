@@ -58,10 +58,10 @@ pub fn installed() -> Arc<Vec<Installed>> {
     list
 }
 
-/// The installed game an executable at `path` belongs to.
-pub fn game_for(path: &str) -> Option<String> {
+/// The installed game an executable at `path` belongs to, checking a pre-fetched `list`.
+pub fn game_for_in(path: &str, list: &[Installed]) -> Option<String> {
     let p = path.to_ascii_lowercase();
-    if let Some(g) = installed().iter().find(|g| p.starts_with(&g.dir)) {
+    if let Some(g) = list.iter().find(|g| p.starts_with(&g.dir)) {
         return Some(g.name.clone());
     }
     // Xbox app / Game Pass: <drive>:\XboxGames\<Game>\Content\…
@@ -69,6 +69,12 @@ pub fn game_for(path: &str) -> Option<String> {
     let rest = &path[i + "\\xboxgames\\".len()..];
     let name = rest.split('\\').next().filter(|n| !n.is_empty() && rest.contains('\\'))?;
     (!not_a_game(name)).then(|| name.to_string())
+}
+
+/// The installed game an executable at `path` belongs to.
+pub fn game_for(path: &str) -> Option<String> {
+    let list = installed();
+    game_for_in(path, &list)
 }
 
 /// The value of `"key"  "value"` lines in Steam's text files.
@@ -141,6 +147,32 @@ pub fn process_path(pid: u32) -> Option<String> {
         m.clear();
     }
     m.entry(pid).or_insert_with(|| crate::win::process_path(pid)).clone()
+}
+
+/// Cached `pid -> Option<game name>`, invalidated when the `installed` slice changes.
+pub fn game_for_pid(pid: u32, list: &Arc<Vec<Installed>>) -> Option<String> {
+    static CACHE: std::sync::LazyLock<Mutex<(usize, HashMap<u32, Option<String>>)>> = std::sync::LazyLock::new(|| Mutex::new((0, HashMap::new())));
+    let key = Arc::as_ptr(list) as usize;
+    let mut guard = CACHE.lock();
+    if guard.0 != key {
+        guard.0 = key;
+        guard.1.clear();
+    }
+    if let Some(cached) = guard.1.get(&pid) {
+        return cached.clone();
+    }
+    drop(guard);
+    let found = process_path(pid).and_then(|path| game_for_in(&path, list));
+    let mut guard = CACHE.lock();
+    if guard.0 != key {
+        guard.0 = key;
+        guard.1.clear();
+    }
+    if guard.1.len() > 2000 {
+        guard.1.clear();
+    }
+    guard.1.insert(pid, found.clone());
+    found
 }
 
 #[cfg(test)]
