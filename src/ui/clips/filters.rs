@@ -18,24 +18,7 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
     let (_, gt) = menu_fx("games");
     // How lit the button is: fully when filtering, else with the menu.
     let lit = if filtering { 1. } else if open { gt } else { 1. - gt };
-    let games_btn = div()
-        .id("games-filter")
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .h(px(36.))
-        .px(px(14.))
-        .rounded(px(99.))
-        .text_size(px(13.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .cursor_pointer()
-        .border_1()
-        .bg(rgb(mix(SURFACE, TEXT, lit)))
-        .border_color(rgb(mix(BORDER, TEXT, lit)))
-        .text_color(rgb(mix(TEXT, BG, lit)))
-        .when(lit == 0., |d| d.hover(|s| s.bg(rgb(PANEL_2))))
-        .child(label)
-        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
+    let games_btn = games_pill("games-filter", label, open, lit)
         .on_click(cx.listener(|this, _, window, cx| {
             if !this.games_open && this.just_closed_menu("games") {
                 return;
@@ -62,14 +45,9 @@ pub(super) fn filters(this: &mut AppView, viewport_h: f32, cx: &mut Context<AppV
                 cx.notify();
             }))
         } else {
-            // Fading out: it can't be clicked any more.
-            panel.child(div().absolute().top_0().left_0().size_full().occlude())
+            panel.child(fading_out())
         };
-        // Below the button, like Medal; above it when there's no room below.
-        let room_below = this.games_btn.get().map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
-        let holder = div().absolute().left_0();
-        let holder = if room_below < GAMES_PANEL_H + 16.0 { holder.bottom(px(44.)) } else { holder.top(px(44.)) };
-        games = games.child(holder.child(deferred(menu_drop(panel, shown)).with_priority(1)));
+        games = games.child(games_drop(panel, shown, this.games_btn.get(), viewport_h));
     }
     let row = div()
         .flex()
@@ -497,18 +475,105 @@ fn chip_lit(id: &str, on: bool) -> f32 {
 }
 
 /// True while a chip is still fading (keep drawing).
-pub(super) fn chips_fading(animate: bool) -> bool {
+pub(in crate::ui) fn chips_fading(animate: bool) -> bool {
     animate && CHIP_FX.with(|m| m.borrow().values().any(|(_, at)| at.elapsed() < CHIP_FADE + std::time::Duration::from_millis(20)))
 }
 
 /// "All games", one game's name, two names, or "3 games".
-pub(super) fn games_label(games: &[String]) -> String {
+pub(in crate::ui) fn games_label(games: &[String]) -> String {
     match games {
         [] => "All games".into(),
         [g] => g.clone(),
         [a, b] => format!("{a}, {b}"),
         _ => format!("{} games", games.len()),
     }
+}
+
+// --- The Games filter's parts, shared by the Clips and Medal pages ---
+
+/// The Games button, `lit` of the way from dark to white.
+pub(in crate::ui) fn games_pill(id: &'static str, label: String, open: bool, lit: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .bg(rgb(mix(SURFACE, TEXT, lit)))
+        .border_color(rgb(mix(BORDER, TEXT, lit)))
+        .text_color(rgb(mix(TEXT, BG, lit)))
+        .when(lit == 0., |d| d.hover(|s| s.bg(rgb(PANEL_2))))
+        .child(label)
+        .child(icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(mix(MUTED, BG, lit))))
+}
+
+/// Puts the Games dropdown below its button, like Medal; above it when
+/// there's no room below.
+pub(in crate::ui) fn games_drop(panel: Stateful<Div>, shown: f32, button: Option<gpui::Bounds<Pixels>>, viewport_h: f32) -> Div {
+    let room_below = button.map(|b| viewport_h - f32::from(b.origin.y + b.size.height)).unwrap_or(f32::MAX);
+    let holder = div().absolute().left_0();
+    let holder = if room_below < GAMES_PANEL_H + 16.0 { holder.bottom(px(44.)) } else { holder.top(px(44.)) };
+    holder.child(deferred(menu_drop(panel, shown)).with_priority(1))
+}
+
+/// Over a menu that's fading out: it can't be clicked any more.
+pub(in crate::ui) fn fading_out() -> Div {
+    div().absolute().top_0().left_0().size_full().occlude()
+}
+
+/// The Games dropdown's box.
+pub(in crate::ui) fn games_shell(id: &'static str) -> Stateful<Div> {
+    div().id(id).w(px(460.)).p(px(12.)).rounded(px(14.)).bg(rgb(PANEL)).border_1().border_color(rgb(BORDER_2)).shadow_lg().flex().flex_col().gap(px(12.))
+}
+
+/// The games in the dropdown, scrolling when there are many.
+pub(in crate::ui) fn games_list(id: &'static str, chips: Div) -> Stateful<Div> {
+    div().id(id).max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips)
+}
+
+/// A game in the dropdown, with its clip count when it's known.
+pub(in crate::ui) fn game_chip(id: SharedString, label: String, n: Option<usize>, on: bool) -> Stateful<Div> {
+    // Lit gradually after being picked or unpicked.
+    let lit = chip_lit(&id, on);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(99.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(mix(BORDER_2, ACCENT, lit)))
+        .bg(rgb(mix(PANEL_2, crate::ui::theme::blend(crate::ui::theme::resolve(PANEL), crate::ui::theme::resolve(ACCENT), 0.12), lit)))
+        .when(!on && lit == 0., |d| d.hover(|s| s.bg(rgb(BORDER))))
+        .child(label)
+        .children(n.map(|n| div().text_color(rgb(MUTED)).font_weight(gpui::FontWeight::MEDIUM).child(n.to_string())))
+}
+
+/// Picks or unpicks a game. Its chip (`prefix` and the game's name) starts
+/// fading now, so the page keeps drawing until it's done.
+pub(in crate::ui) fn toggle_game(games: &mut Vec<String>, game: &str, prefix: &str) {
+    let picked = match games.iter().position(|x| x == game) {
+        Some(i) => {
+            games.remove(i);
+            false
+        }
+        None => {
+            games.push(game.to_string());
+            true
+        }
+    };
+    CHIP_FX.with(|m| m.borrow_mut().insert(format!("{prefix}{game}"), (picked, std::time::Instant::now())));
 }
 
 /// The Games dropdown: a search box, "All games", and each game with its clip
@@ -520,30 +585,9 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
     let favs = this.library.clips.iter().filter(|c| c.favorite).count();
     let external = this.library.clips.iter().filter(|c| this.library.is_external(c)).count();
     let current = this.filter_games.clone();
-    let pick = |id: SharedString, label: String, n: usize, on: bool| {
-        // Lit gradually after being picked or unpicked.
-        let lit = chip_lit(&id, on);
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(36.))
-            .px(px(14.))
-            .rounded(px(99.))
-            .text_size(px(13.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .border_1()
-            .border_color(rgb(mix(BORDER_2, ACCENT, lit)))
-            .bg(rgb(mix(PANEL_2, crate::ui::theme::blend(crate::ui::theme::resolve(PANEL), crate::ui::theme::resolve(ACCENT), 0.12), lit)))
-            .when(!on && lit == 0., |d| d.hover(|s| s.bg(rgb(BORDER))))
-            .child(label)
-            .child(div().text_color(rgb(MUTED)).font_weight(gpui::FontWeight::MEDIUM).child(n.to_string()))
-    };
     let mut chips = div().flex().flex_wrap().gap(px(8.));
     if query.is_empty() || "all games".contains(&query) {
-        chips = chips.child(pick("gp-all".into(), "All games".into(), total, current.is_empty()).on_click(cx.listener(|this, _, _, cx| {
+        chips = chips.child(game_chip("gp-all".into(), "All games".into(), Some(total), current.is_empty()).on_click(cx.listener(|this, _, _, cx| {
             this.filter_games.clear();
             this.games_open = false;
             cx.notify();
@@ -557,38 +601,16 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
         any = true;
         let on = current.contains(&g);
         let g2 = g.clone();
-        chips = chips.child(pick(SharedString::from(format!("gp-{g}")), g, n, on).on_click(cx.listener(move |this, _, _, cx| {
+        chips = chips.child(game_chip(SharedString::from(format!("gp-{g}")), g, Some(n), on).on_click(cx.listener(move |this, _, _, cx| {
             // Stays open, so more games can be picked.
-            let picked = match this.filter_games.iter().position(|x| x == &g2) {
-                Some(i) => {
-                    this.filter_games.remove(i);
-                    false
-                }
-                None => {
-                    this.filter_games.push(g2.clone());
-                    true
-                }
-            };
-            // Start its fade now, so the page keeps drawing until it's done.
-            CHIP_FX.with(|m| m.borrow_mut().insert(format!("gp-{g2}"), (picked, std::time::Instant::now())));
+            toggle_game(&mut this.filter_games, &g2, "gp-");
             cx.notify();
         })));
     }
     if !any && !query.is_empty() {
         chips = chips.child(muted("No game matches."));
     }
-    div()
-        .id("games-panel")
-        .w(px(460.))
-        .p(px(12.))
-        .rounded(px(14.))
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(BORDER_2))
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
+    games_shell("games-panel")
         // The search box, with the Favourites filter beside it, and External
         // when folders have been added.
         .child(
@@ -614,5 +636,5 @@ fn games_panel(this: &mut AppView, cx: &mut Context<AppView>) -> Stateful<Div> {
                     )
                 }),
         )
-        .child(div().id("games-list").max_h(px(GAMES_PANEL_H - 74.)).overflow_y_scroll().child(chips))
+        .child(games_list("games-list", chips))
 }

@@ -957,6 +957,7 @@ impl AppView {
         self.context_menu = None;
         self.more_open = false;
         self.games_open = false;
+        self.medal.games_open = false;
         self.rec_menu = false;
         self.recorder.monitor_levels(false, &self.settings.audio);
         self.view_open = false;

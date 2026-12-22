@@ -8,6 +8,7 @@ use std::sync::Arc;
 use gpui::{canvas, div, img, prelude::*, px, AnyElement, Context, Div, Entity, Focusable, MouseButton, SharedString};
 use parking_lot::Mutex;
 
+use super::clips;
 use super::icons::icon;
 use super::images;
 use super::theme::*;
@@ -285,8 +286,11 @@ pub struct MedalState {
     /// Views visited, oldest first, and which one is showing.
     hist: Vec<View>,
     at: usize,
-    /// The game picked on a clip view; `None` = every game.
-    game: Option<String>,
+    /// The games picked on a clip view (none = every game), whether their
+    /// dropdown is open, and where its button is on screen.
+    games: Vec<String>,
+    pub games_open: bool,
+    games_btn: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     spin: Spin,
     /// The coin's face pictures, and what they were made from (picture,
     /// whether it was downloaded yet, clip count).
@@ -400,7 +404,9 @@ impl MedalState {
             tab: Tab::Mine,
             hist: vec![View::Dashboard],
             at: 0,
-            game: None,
+            games: Vec::new(),
+            games_open: false,
+            games_btn: Default::default(),
             spin: Spin::default(),
             coin_faces: None,
             coin_key: String::new(),
@@ -1109,7 +1115,8 @@ impl AppView {
         let m = &mut self.medal;
         m.menu_open = false;
         m.notes_open = false;
-        m.game = None;
+        m.games.clear();
+        m.games_open = false;
         m.list_end.set(None);
         let view = m.view().clone();
         if !matches!(view, View::Public | View::LinkOnly) {
@@ -1361,8 +1368,8 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         .into_any_element()
 }
 
-/// The clips you're tagged in, or your public or link-only clips, with a
-/// chip per game.
+/// The clips you're tagged in, or your public or link-only clips, with the
+/// Clips page's games filter.
 fn clip_view(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
     let (source, keep, empty): (&Load<Vec<Content>>, Option<u32>, &str) = match this.medal.view() {
         View::Tagged => (&this.medal.tagged, None, "Nobody has tagged you in a clip yet."),
@@ -1399,22 +1406,13 @@ fn clip_view(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         }
     }
     games.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let pick = this.medal.game.clone().filter(|g| games.iter().any(|(x, _)| x == g));
-    let shown: Vec<Content> = list.into_iter().filter(|c| pick.as_ref().map(|g| c.game == *g).unwrap_or(true)).collect();
-    let chips = (games.len() > 1).then(|| {
-        let mut row = div().flex().flex_wrap().gap(px(8.)).child(chip("game-all", "All games", pick.is_none()).on_click(cx.listener(|this, _, _, cx| {
-            this.medal.game = None;
-            cx.notify();
-        })));
-        for (i, (g, _)) in games.into_iter().enumerate() {
-            let on = pick.as_deref() == Some(g.as_str());
-            row = row.child(chip(SharedString::from(format!("game-{i}")), g.clone(), on).on_click(cx.listener(move |this, _, _, cx| {
-                this.medal.game = if on { None } else { Some(g.clone()) };
-                cx.notify();
-            })));
-        }
-        row
-    });
+    // Counts only once every clip is loaded: they'd be too low before.
+    let counts = !more;
+    this.medal.games.retain(|g| games.iter().any(|(x, _)| x == g));
+    let picked = this.medal.games.clone();
+    let total = list.len();
+    let shown: Vec<Content> = list.into_iter().filter(|c| picked.is_empty() || picked.contains(&c.game)).collect();
+    let filter = (games.len() > 1).then(|| games_filter(this, games, total, counts, window, cx));
     let end = this.medal.list_end.clone();
     let loading_more = this.medal.paging[tab as usize];
     div()
@@ -1422,7 +1420,7 @@ fn clip_view(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         .flex()
         .flex_col()
         .gap(px(14.))
-        .children(chips)
+        .children(filter)
         .child(clip_cards(this, shown, show_author, avail, cx))
         .when(more, |d| {
             d.child(
@@ -1438,6 +1436,68 @@ fn clip_view(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
         // Scrolling: check again whether the end is near.
         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
         .into_any_element()
+}
+
+/// The games filter over a clip view: the Clips page's button and dropdown.
+fn games_filter(this: &mut AppView, games: Vec<(String, usize)>, total: usize, counts: bool, window: &mut gpui::Window, cx: &mut Context<AppView>) -> AnyElement {
+    let animate = this.settings.app.animate();
+    let open = this.medal.games_open;
+    if clips::menu_fx_note("medal-games", open, animate) | clips::chips_fading(animate) {
+        window.request_animation_frame();
+    }
+    let (_, t) = clips::menu_fx("medal-games");
+    let shown = if open { t } else { 1. - t };
+    let picked = this.medal.games.clone();
+    let lit = if picked.is_empty() { shown } else { 1. };
+    let btn = clips::games_pill("medal-games", clips::games_label(&picked), open, lit).on_click(cx.listener(|this, _, window, cx| {
+        if !this.medal.games_open && this.just_closed_menu("medal-games") {
+            return;
+        }
+        this.medal.games_open = !this.medal.games_open;
+        if this.medal.games_open {
+            this.games_search.update(cx, |i, cx| i.clear(cx));
+            this.games_search.read(cx).focus_handle(cx).focus(window);
+        }
+        cx.notify();
+    }));
+    let bounds = this.medal.games_btn.clone();
+    let mut holder = div().relative().child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full()).child(btn);
+    if open || shown > 0. {
+        let query = this.games_search.read(cx).text().trim().to_lowercase();
+        let mut chips = div().flex().flex_wrap().gap(px(8.));
+        if query.is_empty() || "all games".contains(&query) {
+            chips = chips.child(clips::game_chip("mg-all".into(), "All games".into(), counts.then_some(total), picked.is_empty()).on_click(cx.listener(|this, _, _, cx| {
+                this.medal.games.clear();
+                this.medal.games_open = false;
+                cx.notify();
+            })));
+        }
+        let mut any = false;
+        for (g, n) in games.into_iter().filter(|(g, _)| g.to_lowercase().contains(&query)) {
+            any = true;
+            let on = picked.contains(&g);
+            chips = chips.child(clips::game_chip(SharedString::from(format!("mg-{g}")), g.clone(), counts.then_some(n), on).on_click(cx.listener(move |this, _, _, cx| {
+                // Stays open, so more games can be picked.
+                clips::toggle_game(&mut this.medal.games, &g, "mg-");
+                cx.notify();
+            })));
+        }
+        if !any && !query.is_empty() {
+            chips = chips.child(muted("No game matches."));
+        }
+        let panel = clips::games_shell("medal-games-panel").child(field(this.games_search.clone())).child(clips::games_list("medal-games-list", chips)).occlude();
+        let panel = if open {
+            panel.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.medal.games_open = false;
+                this.closed_menu("medal-games");
+                cx.notify();
+            }))
+        } else {
+            panel.child(clips::fading_out())
+        };
+        holder = holder.child(clips::games_drop(panel, shown, this.medal.games_btn.get(), f32::from(window.viewport_size().height)));
+    }
+    div().flex().child(holder).into_any_element()
 }
 
 /// Notifications as a page of their own (the bell's list, full size).
