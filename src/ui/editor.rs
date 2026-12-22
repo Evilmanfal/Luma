@@ -650,7 +650,8 @@ impl Drop for Editor {
         self.audio_stop.store(true, Ordering::Relaxed);
         // Its pictures are on the graphics card until a window lets go of them.
         let pictures = self.image.take().into_iter().chain(captions::take_shown(self));
-        CLOSED_PICTURES.with(|c| c.borrow_mut().extend(pictures));
+        // (Luma closing: the list may be gone already, and so is the window.)
+        let _ = CLOSED_PICTURES.try_with(|c| c.borrow_mut().extend(pictures));
     }
 }
 
@@ -734,6 +735,7 @@ fn finish_exports(this: &mut AppView, cx: &mut Context<AppView>) {
                     edited_from: Some(source.path.clone()),
                     ..Default::default()
                 });
+                this.push_to_medal(cx);
                 this.notify(format!("Exported {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), true, cx);
             }
             Err(e) if e == "cancelled" => {

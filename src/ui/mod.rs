@@ -941,6 +941,7 @@ impl AppView {
                 self.page = Page::Medal;
             }
         }
+        editor::free_closed(window);
         clips::hover_stop(self, window);
         clips::hero_stop(self, window);
         medal_page::free_players(self);
