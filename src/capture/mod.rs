@@ -336,6 +336,9 @@ impl Recorder {
         if self.power_paused.lock().map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(false) {
             return;
         }
+        // What's left of one that ended by itself (an error): over before this
+        // one starts, or its sound would go on into this one.
+        self.join_threads();
         *self.started_with.lock() = Some(wanted);
         {
             let mut ring = self.ring.lock();
@@ -344,6 +347,7 @@ impl Recorder {
         *self.video.switch_to.lock() = None;
         self.video.held.store(false, Ordering::Relaxed);
         self.video.window_stuck.store(false, Ordering::Relaxed);
+        self.video.frames.store(0, Ordering::Relaxed);
         let clock = Instant::now();
         *self.clock.lock() = clock;
         self.running.store(true, Ordering::Relaxed);
@@ -395,6 +399,13 @@ impl Recorder {
                                 let _ = me.events.try_send(RecorderEvent::Error(format!("Recording stopped: {e:#}")));
                                 running.store(false, Ordering::Relaxed);
                                 me.state.lock().recording = false;
+                                {
+                                    // Nothing more comes: a full-length recording is
+                                    // finished with what it has.
+                                    let mut r = me.ring.lock();
+                                    r.clear();
+                                    r.tap = None;
+                                }
                                 let _ = me.events.try_send(RecorderEvent::Stopped);
                             }
                         }
@@ -406,7 +417,10 @@ impl Recorder {
         let a = &cfg.audio;
         // Game and mic mixed into one track: the only one, or first before
         // their own (most players only play the first).
-        let there = |s| (s == AudioSource::Mic && cfg.has_mic) || audio::available(s).is_ok();
+        // (Asked once: a device coming or going meanwhile would have the two disagree.)
+        let find = |on: bool, s| if on { audio::available(s).map(drop).map_err(|e| format!("{e:#}")) } else { Err("off".to_string()) };
+        let (sys_here, mic_here) = (find(a.system_audio, AudioSource::System), find(a.microphone, AudioSource::Mic));
+        let there = |s| if s == AudioSource::Mic { cfg.has_mic || mic_here.is_ok() } else { sys_here.is_ok() };
         let mixed = a.system_audio && a.microphone && there(AudioSource::System) && there(AudioSource::Mic);
         let single = mixed && !a.separate_tracks;
         let mix = mixed.then(Default::default);
@@ -449,8 +463,8 @@ impl Recorder {
             let src = acfg.source;
             shared.here.store(false, Ordering::Relaxed);
             shared.raw_peak.store(0, Ordering::Relaxed);
-            if let Err(e) = audio::available(src) {
-                crate::paths::log(format!("no {src:?} audio device: {e:#}"));
+            if let Err(e) = if src == AudioSource::Mic { &mic_here } else { &sys_here } {
+                crate::paths::log(format!("no {src:?} audio device: {e}"));
                 if !there(src) {
                     continue;
                 }
@@ -486,12 +500,10 @@ impl Recorder {
         if self.on_hold() {
             crate::paths::log(format!("{}: buffer on hold let go ({:.0} s)", self.state.lock().game, self.buffered_secs()));
         }
-        if !self.running.swap(false, Ordering::Relaxed) {
+        let was = self.running.swap(false, Ordering::Relaxed);
+        self.join_threads();
+        if !was {
             return;
-        }
-        let threads: Vec<_> = self.threads.lock().drain(..).collect();
-        for t in threads {
-            let _ = t.join();
         }
         self.state.lock().recording = false;
         {
@@ -502,6 +514,14 @@ impl Recorder {
         }
         *self.started_with.lock() = None;
         let _ = self.events.try_send(RecorderEvent::Stopped);
+    }
+
+    /// Waits for the recording's threads, told to stop, to be done.
+    fn join_threads(&self) {
+        let threads: Vec<_> = self.threads.lock().drain(..).collect();
+        for t in threads {
+            let _ = t.join();
+        }
     }
 
     /// The PC is going to sleep or shutting down: stops recording until it's

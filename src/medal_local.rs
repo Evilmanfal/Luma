@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::library::Clip;
 
@@ -459,9 +459,16 @@ pub fn link_uploads(clips: &[(PathBuf, String)]) -> Result<usize> {
     }
     backup_once()?;
     let mut c = open(false)?;
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut n = 0;
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     for (p, remote_id) in &todo {
+        // Medal may have changed it since: then its cloud-only row stays too.
+        let waiting: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE (video_path = ?1 OR image_path = ?1) AND remote_content_id IS NULL)", params![p], |r| r.get(0))?;
+        if !waiting {
+            continue;
+        }
+        n += 1;
         let cloud: Option<(Option<Vec<u8>>, Option<i64>)> = tx
             .query_row(
                 "SELECT jsonb_extract(metadata, '$.remoteContent'), json_extract(metadata, '$.remoteSyncedAt')
@@ -487,7 +494,7 @@ pub fn link_uploads(clips: &[(PathBuf, String)]) -> Result<usize> {
         )?;
     }
     tx.commit()?;
-    Ok(todo.len())
+    Ok(n)
 }
 
 /// A clip was taken off Medal: its row keeps the file but no longer points
@@ -544,16 +551,19 @@ pub fn set_title(path: &Path, remote_id: Option<&str>, title: &str) -> Result<us
 /// dropping the ones trimmed away. Returns how many rows changed.
 pub fn set_trimmed(path: &Path, keep: &[(f64, f64)], duration: f64, size: u64) -> Result<usize> {
     let p = path.to_string_lossy().to_string();
-    let c = open(true)?;
-    let mut st = c.prepare("SELECT rowid, json_extract(metadata, '$.bookmarks') FROM contents WHERE video_path = ?1")?;
-    let rows: Vec<(i64, Option<String>)> = st.query_map(params![p], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
-    drop(st);
-    drop(c);
-    if rows.is_empty() {
+    let any: bool = open(true)?.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1)", params![p], |r| r.get(0))?;
+    if !any {
         return Ok(0);
     }
     backup_once()?;
-    let w = open(false)?;
+    // Read and written in one go: Medal can't change them in between.
+    let mut w = open(false)?;
+    let w = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows: Vec<(i64, Option<String>)> = {
+        let mut st = w.prepare("SELECT rowid, json_extract(metadata, '$.bookmarks') FROM contents WHERE video_path = ?1")?;
+        let rows = st.query_map(params![p], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
     let mut n = 0;
     for (rowid, bookmarks) in rows {
         let marks: Vec<serde_json::Value> = bookmarks.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
@@ -570,6 +580,7 @@ pub fn set_trimmed(path: &Path, keep: &[(f64, f64)], duration: f64, size: u64) -
             params![rowid, duration, size as i64, serde_json::to_string(&marks)?],
         )?;
     }
+    w.commit()?;
     Ok(n)
 }
 
@@ -579,19 +590,22 @@ pub fn set_trimmed(path: &Path, keep: &[(f64, f64)], duration: f64, size: u64) -
 /// many rows changed.
 pub fn set_tagged(path: &Path, remote_id: Option<&str>, tagged: &[crate::library::Tagged]) -> Result<usize> {
     let p = path.to_string_lossy().to_string();
-    let c = open(true)?;
-    let mut st = c.prepare(
-        "SELECT rowid, json_extract(metadata, '$.userTags') FROM contents
-         WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
-    )?;
-    let rows: Vec<(i64, Option<String>)> = st.query_map(params![p, remote_id], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
-    drop(st);
-    drop(c);
-    if rows.is_empty() {
+    let any: bool = open(true)?.query_row("SELECT EXISTS(SELECT 1 FROM contents WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2)", params![p, remote_id], |r| r.get(0))?;
+    if !any {
         return Ok(0);
     }
     backup_once()?;
-    let w = open(false)?;
+    // Read and written in one go: Medal can't change them in between.
+    let mut w = open(false)?;
+    let w = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows: Vec<(i64, Option<String>)> = {
+        let mut st = w.prepare(
+            "SELECT rowid, json_extract(metadata, '$.userTags') FROM contents
+             WHERE video_path = ?1 OR image_path = ?1 OR remote_content_id = ?2",
+        )?;
+        let rows = st.query_map(params![p, remote_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
     let mut n = 0;
     for (rowid, own) in rows {
         let own: Vec<serde_json::Value> = own.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
@@ -601,6 +615,7 @@ pub fn set_tagged(path: &Path, remote_id: Option<&str>, tagged: &[crate::library
             params![rowid, serde_json::to_string(&list)?],
         )?;
     }
+    w.commit()?;
     Ok(n)
 }
 
@@ -673,10 +688,11 @@ pub fn prune_missing() -> Result<usize> {
 }
 
 /// Of these files, the ones with no row in Medal's library any more (deleted
-/// in Medal). Fetches existing paths in one query instead of N+1 scans.
-pub fn not_in_library(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// in Medal), and how many files its library has a row for. Fetches existing
+/// paths in one query instead of N+1 scans.
+pub fn not_in_library(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, usize)> {
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let c = open(true)?;
     let mut st = c.prepare("SELECT video_path, image_path FROM contents WHERE video_path IS NOT NULL OR image_path IS NOT NULL")?;
@@ -687,13 +703,14 @@ pub fn not_in_library(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
         // deleted in Medal, and Luma would delete it too.
         let row = row?;
         if let Some(v) = row.0 {
-            existing.insert(v);
+            existing.insert(crate::folders::key(Path::new(&v)));
         }
         if let Some(i) = row.1 {
-            existing.insert(i);
+            existing.insert(crate::folders::key(Path::new(&i)));
         }
     }
-    Ok(paths.iter().filter(|p| !existing.contains(p.to_string_lossy().as_ref())).cloned().collect())
+    // (Windows doesn't tell C:\Clips from c:\clips.)
+    Ok((paths.iter().filter(|p| !existing.contains(&crate::folders::key(p))).cloned().collect(), existing.len()))
 }
 
 /// The file name of Medal's library ("medal-<user>.db"): which Medal

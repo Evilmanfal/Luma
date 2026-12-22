@@ -729,7 +729,7 @@ fn path() -> std::path::PathBuf {
 }
 
 pub fn load() -> Settings {
-    let mut s: Settings = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut s: Settings = crate::paths::read_json(&path());
     // The old default voice phrase, from when Luma was called Reel.
     if s.voice.phrase.eq_ignore_ascii_case("Reel clip that") {
         s.voice.phrase = "Luma clip that".into();
@@ -740,9 +740,8 @@ pub fn load() -> Settings {
 pub fn save(s: &Settings) {
     let p = path();
     if let Ok(json) = serde_json::to_vec_pretty(s) {
-        let tmp = p.with_extension("tmp");
         // A failed save (the file locked, the disk full) is logged, not silent.
-        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &p)) {
+        if let Err(e) = crate::paths::write_whole(&p, &json) {
             crate::paths::log(format!("settings: couldn't save {}: {e}", p.display()));
         }
     }

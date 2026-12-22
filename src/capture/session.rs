@@ -96,9 +96,14 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
     mf::init_thread();
     // Formats are known once each encoder has produced something.
     let mut formats = None;
+    // (Stopped again already?)
+    let stopped = |r: &Ring| r.tap.is_none();
     for _ in 0..200 {
         {
             let r = ring.lock();
+            if stopped(&r) {
+                return Err(anyhow!(CANCELLED));
+            }
             if let Some(v) = r.video.format.clone() {
                 formats = Some((v, r.system.format.clone(), r.mic.format.clone()));
             }
@@ -123,6 +128,9 @@ pub fn write(path: PathBuf, ring: Arc<Mutex<Ring>>, rx: Receiver<(u8, Packet)>, 
         }
         std::thread::sleep(Duration::from_millis(50));
         let r = ring.lock();
+        if stopped(&r) {
+            return Err(anyhow!(CANCELLED));
+        }
         sf = sf.or_else(|| r.system.format.clone());
         mf_ = mf_.or_else(|| r.mic.format.clone());
     }
@@ -248,20 +256,38 @@ pub fn file_name(pattern: &str, game: &str, event: &str) -> String {
     crate::paths::sanitize(&name)
 }
 
-/// `dir/<game>/<name>.<ext>`, adding " (2)" etc. if it exists.
+/// `dir/<game>/<name>.<ext>`, adding " (2)" etc. if it exists, or was given
+/// out before: that one's file may only be on its way (two in one second).
 pub fn unique_path(dir: &Path, game: &str, name: &str, ext: &str) -> PathBuf {
+    static GIVEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock();
     let folder = dir.join(crate::paths::sanitize(game));
     let mut p = folder.join(format!("{name}.{ext}"));
     let mut n = 2;
-    while p.exists() {
+    while p.exists() || given.contains(&p) {
         p = folder.join(format!("{name} ({n}).{ext}"));
         n += 1;
     }
+    // (Names have the time in them: only the latest can come up again.)
+    if given.len() >= 32 {
+        given.remove(0);
+    }
+    given.push(p.clone());
     p
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_in_one_second() {
+        let dir = std::env::temp_dir().join("luma-none");
+        let a = super::unique_path(&dir, "G", "same time", "mp4");
+        let b = super::unique_path(&dir, "G", "same time", "mp4");
+        assert!(a != b && b.ends_with("same time (2).mp4"), "{b:?}");
+        // The parts they're written to are each their own too.
+        assert_ne!(a.with_extension("part.mp4"), b.with_extension("part.mp4"));
+    }
+
     #[test]
     fn names() {
         let n = super::file_name("{game} - {event}", "VALORANT", "Ace");

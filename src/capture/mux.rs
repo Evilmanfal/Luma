@@ -313,9 +313,16 @@ pub fn name_audio_tracks(path: &Path, names: &[&str]) -> Result<()> {
     let total = out.len() as u32;
     out[0..4].copy_from_slice(&total.to_be_bytes());
     super::mp4::favor_playing_audio(&mut out);
-    f.set_len(moov_at)?;
-    f.seek(SeekFrom::Start(moov_at))?;
-    f.write_all(&out)?;
+    let mut put = |index: &[u8]| -> std::io::Result<()> {
+        f.seek(SeekFrom::Start(moov_at))?;
+        f.write_all(index)?;
+        f.set_len(moov_at + index.len() as u64)
+    };
+    if let Err(e) = put(&out) {
+        // (A full disk, say.) The file plays without the names, not without its index.
+        put(&buf).context("put the index back")?;
+        return Err(e.into());
+    }
     Ok(())
 }
 

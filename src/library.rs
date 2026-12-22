@@ -230,7 +230,7 @@ pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg"];
 
 impl Library {
     pub fn load() -> Library {
-        std::fs::read(index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        crate::paths::read_json(&index_path())
     }
 
     pub fn save(&mut self) {
@@ -245,18 +245,28 @@ impl Library {
         let saved = Saved { clips, folder_clips, groups: &self.groups };
         if let Ok(json) = serde_json::to_vec(&saved) {
             let p = index_path();
-            let tmp = p.with_extension("tmp");
             // A failed save (the file locked, the disk full) is logged, not silent.
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &p)) {
+            if let Err(e) = crate::paths::write_whole(&p, &json) {
                 crate::paths::log(format!("library: couldn't save {}: {e}", p.display()));
             }
         }
     }
 
     /// Syncs with the clips folder: drops entries whose file is gone, adds new
-    /// files (game = their folder's name). Newest first.
+    /// files (game = their folder's name). Newest first. Clips on a drive (or
+    /// in a clips folder) that isn't there right now are put `away`, with their
+    /// titles and all, until it's back.
     pub fn rescan(&mut self, dir: &Path) {
-        let mut known: HashMap<PathBuf, Clip> = self.clips.drain(..).filter(|c| c.source == crate::folders::SOURCE || c.path.exists()).map(|c| (c.path.clone(), c)).collect();
+        let (mine, mut away): (Vec<Clip>, Vec<Clip>) = std::mem::take(&mut self.away).into_iter().partition(|c| c.source != crate::folders::SOURCE);
+        let mut known: HashMap<PathBuf, Clip> = HashMap::new();
+        for c in mine.into_iter().chain(self.clips.drain(..)) {
+            if c.source == crate::folders::SOURCE || c.path.exists() {
+                known.insert(c.path.clone(), c);
+            } else if out_of_reach(&c.path, dir) {
+                away.push(c);
+            }
+        }
+        self.away = away;
         let mut files = Vec::new();
         collect(dir, 0, &mut files);
         for f in files {
@@ -576,8 +586,8 @@ impl Library {
                 break;
             }
             if !self.delete_unsaved(&v) {
-                // Can't delete it (in use?): forget it for this pass.
-                self.clips.retain(|c| c.path != v);
+                // Can't delete it (in use?): it stays, and still counts.
+                continue;
             }
             total = total.saturating_sub(size);
             deleted += 1;
@@ -688,6 +698,12 @@ impl Library {
     }
 }
 
+/// Whether a missing file may just be on a drive that's unplugged (or in a
+/// clips folder that is), rather than deleted.
+fn out_of_reach(path: &Path, clips_dir: &Path) -> bool {
+    (path.starts_with(clips_dir) && !clips_dir.is_dir()) || path.ancestors().last().is_some_and(|root| !root.as_os_str().is_empty() && !root.exists())
+}
+
 fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -708,6 +724,11 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// Moves a file to the Recycle Bin (so a delete can be undone in Explorer).
 pub fn recycle(path: &Path) -> bool {
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    // Only one file, by its full path: Windows takes `*` and `?` for more.
+    let name = path.to_string_lossy();
+    if !path.is_absolute() || !path.is_file() || name.contains(['*', '?', '\0']) {
+        return false;
+    }
     let mut from: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
     from.extend([0, 0]);
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
@@ -747,6 +768,31 @@ pub fn folder_changed(dir: &Path, known: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplugged_clips_are_kept() {
+        let base = std::env::temp_dir().join(format!("luma-away-{}", std::process::id()));
+        let (dir, gone) = (base.join("Clips"), base.join("Unplugged"));
+        std::fs::create_dir_all(dir.join("Game")).unwrap();
+        let (here, deleted) = (dir.join("Game").join("a.mp4"), dir.join("Game").join("b.mp4"));
+        std::fs::write(&here, b"x").unwrap();
+        let clip = |p: &Path| Clip { path: p.to_path_buf(), title: "Mine".into(), favorite: true, ..Default::default() };
+        let mut lib = Library { clips: vec![clip(&here), clip(&deleted)], ..Default::default() };
+        // The folder goes away with its drive: nothing is forgotten.
+        std::fs::rename(&dir, &gone).unwrap();
+        lib.rescan(&dir);
+        assert_eq!((lib.clips.len(), lib.away.len()), (0, 2));
+        assert!(!folder_changed(&dir, &[]));
+        // And it's back: one of them was deleted meanwhile.
+        std::fs::rename(&gone, &dir).unwrap();
+        lib.rescan(&dir);
+        assert_eq!((lib.clips.len(), lib.away.len()), (1, 0));
+        assert!(lib.clips[0].path == here && lib.clips[0].title == "Mine" && lib.clips[0].favorite);
+        // One that can't be deleted (a folder isn't) stays in the library.
+        assert!(!recycle(&dir) && !recycle(Path::new("a.mp4")) && !recycle(&dir.join("*.mp4")));
+        assert!(here.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn groups() {

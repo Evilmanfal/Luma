@@ -73,6 +73,53 @@ pub fn log(msg: impl AsRef<str>) {
     }
 }
 
+/// Reads one of Luma's own JSON files; the defaults if there's none yet. One
+/// that can't be read is put aside (`<name>.corrupt-<time>`), not written over.
+pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> T {
+    let mut read = std::fs::read(path);
+    // (A virus scanner or a backup can have it open for a moment.)
+    for _ in 0..10 {
+        match &read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                read = std::fs::read(path);
+            }
+            _ => break,
+        }
+    }
+    let why = match read {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(v) => return v,
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => e.to_string(),
+    };
+    let aside = path.with_extension(format!("corrupt-{}", unix_now()));
+    let kept = std::fs::rename(path, &aside);
+    log(format!("{} can't be read ({why}): starting over, {}", path.display(), if kept.is_ok() { format!("it's kept as {}", aside.display()) } else { "and it couldn't be put aside".into() }));
+    T::default()
+}
+
+/// Writes a file whole: under another name first, and onto the disk before it
+/// takes the old one's place, so there's always one or the other.
+pub fn write_whole(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -85,4 +132,28 @@ pub fn sanitize(name: &str) -> String {
         .collect();
     let s = s.trim().trim_end_matches('.').to_string();
     if s.is_empty() { "Clip".into() } else { s }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_files_are_kept() {
+        let dir = std::env::temp_dir().join(format!("luma-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.json");
+        assert!(read_json::<Vec<u32>>(&p).is_empty());
+        write_whole(&p, b"[1,2]").unwrap();
+        write_whole(&p, b"[1,2,3]").unwrap();
+        assert_eq!(read_json::<Vec<u32>>(&p), [1, 2, 3]);
+        std::fs::write(&p, b"[1,2").unwrap();
+        assert!(read_json::<Vec<u32>>(&p).is_empty());
+        // Only what couldn't be read is left, with all that was in it.
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].to_string_lossy().contains("corrupt-"));
+        assert_eq!(std::fs::read(&left[0]).unwrap(), b"[1,2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

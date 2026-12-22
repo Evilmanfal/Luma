@@ -324,6 +324,67 @@ fn outgrows(now: (u32, u32), new: (u32, u32)) -> bool {
 /// (dragged by its corner, or going full screen in steps).
 const GROW_AFTER: Duration = Duration::from_millis(1000);
 
+/// An encoder's events, waited for. One whose graphics driver has crashed or
+/// been restarted may never send another, and nothing would get out of waiting
+/// for it (recording couldn't even be stopped): it's shut down then, which ends
+/// the wait with an error.
+struct Events {
+    gen: IMFMediaEventGenerator,
+    /// Odd while it's being waited for; goes up each time it starts or ends.
+    turn: Arc<AtomicU64>,
+}
+
+impl Events {
+    /// An encoder always answers within moments. (Counted in seconds the PC
+    /// was awake: asleep, this thread doesn't count either.)
+    const STUCK: u32 = 10;
+
+    fn new(gen: IMFMediaEventGenerator, mft: &IMFTransform) -> Events {
+        struct Encoder(IMFShutdown);
+        // Media Foundation's encoders can be used from any thread.
+        unsafe impl Send for Encoder {}
+        impl Encoder {
+            fn shut_down(&self) {
+                let _ = unsafe { self.0.Shutdown() };
+            }
+        }
+        let turn = Arc::new(AtomicU64::new(0));
+        if let Ok(s) = mft.cast::<IMFShutdown>() {
+            let (enc, turn) = (Encoder(s), Arc::downgrade(&turn));
+            std::thread::spawn(move || {
+                let (mut last, mut same) = (0, 0);
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let Some(now) = turn.upgrade().map(|t| t.load(Ordering::Relaxed)) else { return };
+                    same = if now % 2 == 1 && now == last { same + 1 } else { 0 };
+                    last = now;
+                    if same >= Events::STUCK {
+                        crate::paths::log(format!("the video encoder hasn't answered for {same} s: shutting it down"));
+                        return enc.shut_down();
+                    }
+                }
+            });
+        }
+        Events { gen, turn }
+    }
+
+    /// The next one's kind.
+    fn next(&self) -> Result<u32> {
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        let ev = unsafe { self.gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) };
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        let ev = ev.context("the video encoder stopped")?;
+        unsafe {
+            ev.GetStatus()?.ok().context("the video encoder failed")?;
+            let kind = ev.GetType()?;
+            if kind == MEError.0 as u32 {
+                return Err(anyhow!("the video encoder failed"));
+            }
+            Ok(kind)
+        }
+    }
+}
+
 /// Encodes every picture `next` gives (NV12, with its time and length) the way
 /// `target` says, as fast as it goes.
 pub fn encode_all(gpu: &Gpu, manager: &IMFDXGIDeviceManager, target: &StreamFormat, next: &mut dyn FnMut() -> Result<Option<(ID3D11Texture2D, i64, i64)>>) -> Result<(StreamFormat, Vec<Packet>)> {
@@ -357,7 +418,7 @@ pub fn encode_all(gpu: &Gpu, manager: &IMFDXGIDeviceManager, target: &StreamForm
     let r = (|| -> Result<()> {
         match enc.mode {
             Mode::Async(ref gen) => {
-                let gen = gen.clone();
+                let events = Events::new(gen.clone(), &enc.mft);
                 let (mut wanted, mut in_hand, mut done) = (0u32, 0u64, false);
                 loop {
                     while wanted > 0 && in_hand < IN_HAND && !done {
@@ -372,7 +433,7 @@ pub fn encode_all(gpu: &Gpu, manager: &IMFDXGIDeviceManager, target: &StreamForm
                             }
                         }
                     }
-                    let kind = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?.GetType()? };
+                    let kind = events.next()?;
                     if kind == METransformNeedInput.0 as u32 {
                         wanted += 1;
                     } else if kind == METransformHaveOutput.0 as u32 {
@@ -484,7 +545,6 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
     // Frame times follow the shared clock so audio and video line up.
     let first_index = (clock.elapsed().as_nanos() as i64 / 100) / frame_dur;
     let mut index = first_index;
-    let mut surface_i = 0usize;
     let mut probes = ProbeReader::default();
     // Keyboard & mouse overlay: drawn on a copy of the frame, so frames that
     // repeat (nothing new on screen) don't get it drawn twice.
@@ -512,7 +572,11 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         *shared.encoder_name.lock() = name;
 
         let mut conv = Converter::new(&gpu, texture_size(frame_tex.as_ref().unwrap()), (w, h), cfg.fps)?;
-        // A few NV12 surfaces in rotation so the encoder can still read one while we fill the next.
+        // A few NV12 surfaces in rotation so the encoder can still read one while we fill the next:
+        // more once it has that many in hand (`in_hand`).
+        const MOST_SURFACES: usize = 24;
+        let in_hand = std::cell::Cell::new(0usize);
+        let mut surface_i = 0usize;
         let mut surfaces = Vec::new();
         for _ in 0..6 {
             surfaces.push(gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)?);
@@ -599,8 +663,12 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
             if size != conv.in_size() {
                 *conv = Converter::new(&gpu, size, conv.out_size(), cfg.fps)?;
             }
-            let surf = &surfaces[surface_i % surfaces.len()];
-            surface_i += 1;
+            surface_i = (surface_i + 1) % surfaces.len();
+            if in_hand.get() + 1 >= surfaces.len() && surfaces.len() < MOST_SURFACES {
+                // (The one here is the oldest, and so the next one after it.)
+                surfaces.insert(surface_i, gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, false)?);
+            }
+            let surf = &surfaces[surface_i];
             // Screenshots and the kill detector see the game without the overlay.
             side_jobs(&gpu, src, &shared, &mut probes, clock)?;
             let overlay = shared.input_overlay.load(Ordering::Relaxed);
@@ -652,6 +720,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
                 sample.SetSampleDuration(frame_dur)?;
                 enc.mft.ProcessInput(0, &sample, 0)?;
             }
+            in_hand.set(in_hand.get() + 1);
             *index += 1;
             shared.frames.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -660,14 +729,14 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, shared: Arc<VideoShared>, r
         let result = (|| -> Result<()> {
             match enc.mode {
                 Mode::Async(ref gen) => {
-                    let gen = gen.clone();
+                    let events = Events::new(gen.clone(), &enc.mft);
                     while running.load(Ordering::Relaxed) && grow.get().is_none() {
-                        let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
-                        let kind = unsafe { ev.GetType()? };
+                        let kind = events.next()?;
                         if kind == METransformNeedInput.0 as u32 {
                             submit(&mut enc, &mut conv, &mut frame_tex, &mut index)?;
                         } else if kind == METransformHaveOutput.0 as u32 {
                             enc.drain(&ring)?;
+                            in_hand.set(in_hand.get().saturating_sub(1));
                         }
                     }
                 }

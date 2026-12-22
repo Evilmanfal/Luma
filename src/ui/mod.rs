@@ -1429,7 +1429,7 @@ impl AppView {
             return;
         }
         spawn_job(cx, move || crate::medal_local::not_in_library(&mine).map(|gone| (gone, mine.len())), |this, r, cx| {
-            let (gone, checked) = match r {
+            let ((mut gone, others), checked) = match r {
                 Ok(v) => v,
                 Err(e) => return crate::paths::log(format!("checking Medal's library for deleted clips: {e:#}")),
             };
@@ -1437,8 +1437,9 @@ impl AppView {
                 return;
             }
             // Every one gone at once is Medal's library being reset, not the
-            // user deleting them all: add them again instead.
-            if checked >= 3 && gone.len() == checked {
+            // user deleting them all: add them again instead. (One or two may
+            // well be all there is: then it's a reset if nothing else is left.)
+            if gone.len() == checked && (checked >= 3 || others == 0) {
                 crate::paths::log(format!("all {checked} of Luma's clips left Medal's library at once: adding them again instead of deleting"));
                 for c in this.library.clips.iter_mut().filter(|c| gone.contains(&c.path)) {
                     c.in_medal = None;
@@ -1447,6 +1448,8 @@ impl AppView {
                 this.push_to_medal(cx);
                 return;
             }
+            // (One that's being exported is needed still.)
+            gone.retain(|p| !this.exports.iter().any(|e| e.is_of(p)));
             let n = this.library.deleted_in_medal(&gone);
             // Their rows are already gone: this only tidies up after them.
             this.forget_deleted_in_medal(cx);
@@ -2253,7 +2256,16 @@ impl AppView {
                     let _ = std::fs::remove_file(&out);
                     anyhow::bail!("the full clip is in use, so it couldn't be replaced");
                 }
-                std::fs::rename(&out, &job.input).map_err(|e| anyhow::anyhow!("couldn't put the trimmed clip in place ({e}); it's saved as {}", out.display()))?;
+                // (A virus scanner can hold on to a new file for a moment.)
+                let mut moved = std::fs::rename(&out, &job.input);
+                for _ in 0..20 {
+                    if moved.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    moved = std::fs::rename(&out, &job.input);
+                }
+                moved.map_err(|e| anyhow::anyhow!("couldn't put the trimmed clip in place ({e}); it's saved as {}", out.display()))?;
                 let info = crate::media::info(&job.input)?;
                 let size = std::fs::metadata(&job.input).map(|m| m.len()).unwrap_or(0);
                 if crate::medal_local::installed() {

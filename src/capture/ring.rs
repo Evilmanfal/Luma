@@ -225,7 +225,10 @@ pub fn park(ring: &parking_lot::Mutex<Ring>, dir: &std::path::Path) -> std::io::
     f.into_inner().map_err(|e| e.into_error())?;
     let mut r = ring.lock();
     let r = &mut *r;
-    if r.id == id && r.held {
+    // (Only if it's still just what was written: the same packets, in the same
+    // order. Else the file's bytes would go back to the wrong ones.)
+    let same = r.packets().map(|p| p.data.as_ptr()).eq(data.iter().map(|d| d.as_ptr()));
+    if r.id == id && r.held && same {
         let none = Data::copy_from(&[]);
         for t in r.tracks_mut() {
             t.packets.iter_mut().for_each(|p| p.data = none.clone());
@@ -405,13 +408,17 @@ impl Ring {
     /// The newest `length` or so of the older video, to be made to fit the
     /// recording's format (newest first: the oldest may be dropped by then).
     pub fn next_piece(&mut self, length: i64) -> Next {
+        // On hold, or on its way to or from a file: left as it is.
+        if self.held || self.resuming || self.parked.is_some() {
+            return Next::Wait;
+        }
         self.older.retain(|t| t.format.is_some() && !t.packets.is_empty());
         let Some(last) = self.older.last() else {
             self.converting = false;
             return Next::Done;
         };
         let (Some(target), Some(format), Some(end)) = (&self.video.format, &last.format, last.newest_time()) else { return Next::Wait };
-        if self.held || self.resuming || self.parked.is_some() || self.video.packets.is_empty() {
+        if self.video.packets.is_empty() {
             return Next::Wait;
         }
         let keys = || last.packets.iter().enumerate().filter(|(_, p)| p.key);
@@ -429,7 +436,7 @@ impl Ring {
         let by = self.shifted - piece.shifted;
         let size = |f: &StreamFormat| if let StreamFormat::Video { width, height, .. } = f { (*width, *height) } else { (0, 0) };
         let (Some(start), Some(first)) = (piece.packets.first().map(|p| p.time + by), self.video.packets.front().map(|p| p.time)) else { return };
-        if self.id != piece.id || self.parked.is_some() || self.video.format.as_ref().map(size) != Some(size(&piece.target)) {
+        if self.id != piece.id || self.held || self.parked.is_some() || self.video.format.as_ref().map(size) != Some(size(&piece.target)) {
             return;
         }
         let Some(old) = self.older.last_mut().filter(|t| t.newest_time() == Some(piece.end + by)) else { return };

@@ -435,12 +435,24 @@ impl Writer {
     /// Writes what's waiting, one track after the other.
     fn piece(&mut self) -> Result<()> {
         for t in self.tracks.iter_mut().filter(|t| !t.waiting.is_empty()) {
-            t.pieces.push((self.at, t.waiting.len() as u32));
+            let (from, mut n) = (self.at, 0);
+            let mut r = Ok(());
             for p in std::mem::take(&mut t.waiting) {
-                let size = put(&mut self.out, &p.data, t.codec)?;
-                t.note(&p, size);
-                self.at += size as u64;
+                // Whole or not at all: the index has to match what's in the file.
+                let mut bytes = Vec::with_capacity(p.data.len() + 64);
+                r = put(&mut bytes, &p.data, t.codec).and_then(|size| Ok(self.out.write_all(&bytes).map(|_| size)?)).map(|size| {
+                    t.note(&p, size);
+                    self.at += size as u64;
+                    n += 1;
+                });
+                if r.is_err() {
+                    break;
+                }
             }
+            if n > 0 {
+                t.pieces.push((from, n));
+            }
+            r?;
         }
         Ok(())
     }
