@@ -27,6 +27,15 @@ pub struct Gpu {
     pub vendor: String,
 }
 
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+}
+
 /// Graphics cards in this PC (names as Windows shows them), skipping software adapters.
 pub fn adapters() -> Vec<String> {
     list_adapters().into_iter().map(|(n, _)| n).collect()

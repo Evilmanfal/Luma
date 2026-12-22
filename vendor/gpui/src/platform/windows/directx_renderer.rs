@@ -1004,9 +1004,24 @@ impl Drop for DirectXRenderer {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         report_live_objects(&self.devices.device).ok();
+        // LUMA PATCH: release swap chain, DirectComposition, and atlas textures
+        // before flushing the shared D3D11 device context and trimming DXGI, so
+        // closing to the tray doesn't leave deferred texture destructions sitting
+        // in driver memory until the next window opens.
+        self.direct_composition = None;
+        self.atlas.clear();
         unsafe {
-            ManuallyDrop::drop(&mut self.devices);
             ManuallyDrop::drop(&mut self.resources);
+            self.devices.device_context.ClearState();
+            self.devices.device_context.Flush();
+            if let Ok(dxgi3) = self
+                .devices
+                .device
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>()
+            {
+                dxgi3.Trim();
+            }
+            ManuallyDrop::drop(&mut self.devices);
         }
     }
 }
