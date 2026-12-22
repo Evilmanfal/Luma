@@ -113,9 +113,18 @@ unsafe fn install() -> windows::core::Result<()> {
     let slot = vtable.add(8); // IUnknown(3) + IDXGIObject(4) + GetDevice(1) → Present
     let mut old = PAGE_PROTECTION_FLAGS(0);
     VirtualProtect(slot as *const c_void, std::mem::size_of::<usize>(), PAGE_EXECUTE_READWRITE, &mut old)?;
-    if *slot != present_hook as usize {
-        ORIGINAL_PRESENT.store(*slot, Ordering::SeqCst);
-        *slot = present_hook as usize;
+    // In one step: the game may be calling it right now.
+    let entry = AtomicUsize::from_ptr(slot);
+    let was = entry.load(Ordering::SeqCst);
+    if was != present_hook as usize {
+        ORIGINAL_PRESENT.store(was, Ordering::SeqCst);
+        if let Err(now) = entry.compare_exchange(was, present_hook as usize, Ordering::SeqCst, Ordering::SeqCst) {
+            // Another overlay got in between: go through it instead.
+            if now != present_hook as usize {
+                ORIGINAL_PRESENT.store(now, Ordering::SeqCst);
+                entry.store(present_hook as usize, Ordering::SeqCst);
+            }
+        }
     }
     let mut tmp = PAGE_PROTECTION_FLAGS(0);
     let _ = VirtualProtect(slot as *const c_void, std::mem::size_of::<usize>(), old, &mut tmp);
@@ -351,6 +360,9 @@ unsafe fn draw(swap: &IDXGISwapChain) {
     let Ok(back) = swap.GetBuffer::<ID3D11Texture2D>(0) else { return };
     let mut bd = D3D11_TEXTURE2D_DESC::default();
     back.GetDesc(&mut bd);
+    if bd.Width == 0 || bd.Height == 0 {
+        return;
+    }
     let mut rtv = None;
     if device.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() {
         return;
@@ -385,6 +397,9 @@ unsafe fn draw(swap: &IDXGISwapChain) {
     ctx.PSSetShaderResources(0, Some(&[Some(r.srv.clone())]));
     ctx.PSSetSamplers(0, Some(&[Some(r.sampler.clone())]));
     ctx.Draw(4, 0);
+    // Our state is kept for the next frame: with the game's picture still in
+    // it, the game couldn't change its size (ResizeBuffers needs it let go).
+    ctx.OMSetRenderTargets(None, None);
     if let Some(p) = prev {
         ctx1.SwapDeviceContextState(&p, None);
     }

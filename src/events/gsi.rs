@@ -2,6 +2,7 @@
 //! POSTs its state as JSON to a local URL listed in a small .cfg file in its
 //! folder; Luma writes that file and listens on 127.0.0.1:3271.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -76,12 +77,25 @@ pub fn ensure_configs() {
 
 static LISTENING: AtomicBool = AtomicBool::new(false);
 
-/// Starts the local listener (once) and turns state changes into events.
+/// More than any game sends.
+const MAX_BODY: u64 = 1024 * 1024;
+
+/// Whether a request can be the game's. A web page can send one here too, but
+/// its browser then says which page it's from.
+fn from_a_game(req: &tiny_http::Request) -> bool {
+    *req.method() == tiny_http::Method::Post && !req.headers().iter().any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"))
+}
+
+/// Starts the local listener and turns state changes into events.
 pub fn listen(tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicBool>, game: String) {
-    if LISTENING.swap(true, Ordering::SeqCst) {
-        return;
-    }
     std::thread::spawn(move || {
+        // The last game's listener takes a moment to stop.
+        while LISTENING.swap(true, Ordering::SeqCst) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let server = match tiny_http::Server::http(("127.0.0.1", PORT)) {
             Ok(s) => s,
             Err(e) => {
@@ -91,17 +105,38 @@ pub fn listen(tx: async_channel::Sender<GameEvent>, stop: Arc<AtomicBool>, game:
             }
         };
         let mut tracker = Tracker::default();
+        // Each request is read on its own thread: one that never finishes
+        // sending would hold up the rest. (The game waits for each answer
+        // before it sends the next.)
+        let (body_tx, body_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reading = Arc::new(());
         while !stop.load(Ordering::Relaxed) {
-            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(500)) else { continue };
-            let mut body = String::new();
-            let _ = req.as_reader().read_to_string(&mut body);
-            let _ = req.respond(tiny_http::Response::empty(200));
-            let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
-            if v["auth"]["token"].as_str() != Some(AUTH) {
-                continue;
+            if let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(500)) {
+                if !from_a_game(&req) || Arc::strong_count(&reading) > 8 {
+                    let _ = req.respond(tiny_http::Response::empty(403));
+                    continue;
+                }
+                let (body_tx, reading) = (body_tx.clone(), reading.clone());
+                let (done_tx, done) = std::sync::mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    let _reading = reading;
+                    let mut body = Vec::new();
+                    if req.as_reader().take(MAX_BODY).read_to_end(&mut body).is_ok() {
+                        let _ = body_tx.send(body);
+                    }
+                    let _ = done_tx.send(());
+                    let _ = req.respond(tiny_http::Response::empty(200));
+                });
+                let _ = done.recv_timeout(Duration::from_millis(500));
             }
-            for kind in tracker.update(&v) {
-                let _ = tx.try_send(GameEvent { kind, at: Instant::now(), game: game.clone() });
+            while let Ok(body) = body_rx.try_recv() {
+                let Ok(v) = serde_json::from_slice::<Value>(&body) else { continue };
+                if v["auth"]["token"].as_str() != Some(AUTH) {
+                    continue;
+                }
+                for kind in tracker.update(&v) {
+                    let _ = tx.try_send(GameEvent { kind, at: Instant::now(), game: game.clone() });
+                }
             }
         }
         LISTENING.store(false, Ordering::SeqCst);
@@ -181,6 +216,53 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listens_to_the_game_only() {
+        use std::io::Write;
+        let (tx, rx) = async_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        listen(tx, stop.clone(), "CS2".into());
+        let connect = || {
+            (0..50)
+                .find_map(|_| {
+                    let c = std::net::TcpStream::connect(("127.0.0.1", PORT)).ok();
+                    if c.is_none() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    c
+                })
+                .unwrap()
+        };
+        let send = |rk: i64, extra: &str| {
+            let body = serde_json::json!({"auth":{"token":AUTH},"provider":{"appid":730,"steamid":"1"},"player":{"steamid":"1","state":{"round_kills":rk},"match_stats":{"deaths":0}},"pad":" ".repeat(3000)}).to_string();
+            let mut c = connect();
+            write!(c, "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = String::new();
+            let _ = c.read_to_string(&mut answer);
+            answer.split(' ').nth(1).unwrap_or("").to_string()
+        };
+        // One that never sends what it said it would doesn't hold up the rest.
+        let mut stuck = connect();
+        write!(stuck, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 90000\r\n\r\n{{").unwrap();
+        assert_eq!(send(0, ""), "200");
+        assert_eq!(send(1, "Origin: https://a.example\r\n"), "403");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(send(1, ""), "200");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rx.try_recv().unwrap().kind, EventKind::Kill);
+        // Another game right after: it's listened to as well.
+        let (tx2, rx2) = async_channel::unbounded();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        stop.store(true, Ordering::Relaxed);
+        listen(tx2, stop2.clone(), "Dota 2".into());
+        std::thread::sleep(Duration::from_millis(1500));
+        send(0, "");
+        send(1, "");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rx2.try_recv().unwrap().game, "Dota 2");
+        stop2.store(true, Ordering::Relaxed);
+    }
 
     #[test]
     fn cs2_kills() {

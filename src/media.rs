@@ -165,7 +165,8 @@ pub fn default_volumes(names: &[String], tracks: usize) -> Vec<f32> {
 /// (like the editor), else the first one. For watching Medal clips without
 /// downloading them first.
 pub fn stream_audio(url: &str, from: f64, stop: &AtomicBool, mut out: impl FnMut(f64, Vec<f32>) -> bool) -> Result<()> {
-    let mut r = AudioReader::open(Path::new(url))?;
+    let url = crate::win::https_url(url).ok_or_else(|| anyhow!("not a web video"))?;
+    let mut r = AudioReader::open(Path::new(&url))?;
     if from > 0.05 {
         r.seek(from)?;
     }

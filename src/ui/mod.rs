@@ -1963,11 +1963,19 @@ impl AppView {
             self.inject_note = Some(why);
             return;
         }
-        let pid = g.pid;
+        let (game, allow, started) = (g.clone(), self.settings.overlay.inject_allow.clone(), win::started(g.pid));
         // Give the game a few seconds to create its window and renderer.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(8));
-            if let Err(e) = overlay::inject(pid) {
+            // Still that game, and still allowed (an anti-cheat may have started since)?
+            if started.is_none() || win::started(game.pid) != started {
+                return;
+            }
+            if let Some(why) = overlay::inject_blocked(&game, &allow) {
+                crate::paths::log(format!("in-game overlay: not loaded, {why}"));
+                return;
+            }
+            if let Err(e) = overlay::inject(game.pid) {
                 crate::paths::log(format!("in-game overlay: {e:#}"));
             }
         });

@@ -213,13 +213,85 @@ pub fn shell_open(path: &str) {
     });
 }
 
+/// `url` if it's an ordinary web page's: https, with a site's name (not an
+/// address of this PC or its network) and nothing odd in it. For links and
+/// videos that came from somewhere else (Medal's replies): anything else
+/// (`file:`, another program's links, a network share) isn't to be opened.
+pub fn https_url(url: &str) -> Option<String> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_end_matches('.');
+    let named = host.contains('.') && !host.ends_with(".localhost") && !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err();
+    (u.scheme() == "https" && named && u.username().is_empty() && u.password().is_none()).then(|| u.to_string())
+}
+
+/// Opens a web page (see `https_url`) in the browser.
+pub fn open_web(url: &str) {
+    match https_url(url) {
+        Some(u) => shell_open(&u),
+        None => crate::paths::log(format!("not opened, not a web page: {:.80}", url.split('?').next().unwrap_or(""))),
+    }
+}
+
+/// Command-line arguments as one string, each quoted so that the program
+/// started gets exactly these (the rules of `CommandLineToArgvW`).
+pub fn join_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for a in args {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if !a.is_empty() && !a.contains([' ', '\t', '\n', '\x0b', '"']) {
+            out.push_str(a);
+            continue;
+        }
+        out.push('"');
+        let mut slashes = 0;
+        for c in a.chars() {
+            match c {
+                '\\' => slashes += 1,
+                '"' => {
+                    // The backslashes before a quote are doubled, and it gets its own.
+                    out.extend(std::iter::repeat_n('\\', slashes + 1));
+                    slashes = 0;
+                }
+                _ => slashes = 0,
+            }
+            out.push(c);
+        }
+        out.extend(std::iter::repeat_n('\\', slashes));
+        out.push('"');
+    }
+    out
+}
+
+/// When a process started: with its id, which one it is (ids are used again).
+pub fn started(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut made, mut b, mut c, mut d) = (none, none, none, none);
+        let ok = GetProcessTimes(h, &mut made, &mut b, &mut c, &mut d) != 0;
+        CloseHandle(h);
+        ok.then_some((made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
+    }
+}
+
 /// Shows a file selected in Explorer.
 pub fn reveal_in_explorer(path: &str) {
     let path = path.to_string();
     shell_execute_in_background(move || {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let args = wide(&format!("/select,\"{path}\""));
-        let exe = wide("explorer.exe");
+        // Windows' own, by its full path.
+        let exe = wide(&std::env::var("SystemRoot").map(|r| format!("{r}\\explorer.exe")).unwrap_or_else(|_| "explorer.exe".into()));
         let verb = wide("open");
         unsafe {
             ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
@@ -325,3 +397,37 @@ unsafe fn set_clipboard(format: u32, h: *mut core::ffi::c_void) -> bool {
     ok
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_web_pages() {
+        for ok in ["https://medal.tv/clips/1?x=a%20b", "https://cdn.medal.tv/v.mp4"] {
+            assert_eq!(https_url(ok).as_deref(), Some(ok));
+        }
+        for bad in ["http://medal.tv", "file:///C:/Windows/System32/calc.exe", "ms-msdt:/id", r"\\host\share\a.mp4", r"C:\a.exe", "https://127.0.0.1/a", "https://[::1]/a", "https://localhost/a", "https://192.168.0.1/", "https://a@medal.tv/", "https://medal.tv/a b", "https://", ""] {
+            assert_eq!(https_url(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn arguments_come_back_the_same() {
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let args: Vec<String> = ["--minimized", r"C:\My clips\", r#"a"b"#, "", r#"end\\""#, "tab\there"].iter().map(|s| s.to_string()).collect();
+        let line = wide(&format!("luma.exe {}", join_args(&args)));
+        let mut n = 0;
+        let back: Vec<String> = unsafe {
+            let p = CommandLineToArgvW(line.as_ptr(), &mut n);
+            (1..n as usize)
+                .map(|i| {
+                    let s = *p.add(i);
+                    let len = (0..).take_while(|k| *s.add(*k) != 0).count();
+                    String::from_utf16_lossy(std::slice::from_raw_parts(s, len))
+                })
+                .collect()
+        };
+        assert_eq!(back, args);
+    }
+}

@@ -340,6 +340,10 @@ fn give_shortcuts(c: &Colors) -> Result<(), String> {
 
 pub fn uninstall() {
     let dir = install_dir();
+    // (Windows didn't say where the user's programs are: nothing to remove for sure.)
+    if !dir.is_absolute() {
+        return;
+    }
     let msg = "Uninstall Luma?\n\nYour clips and settings stay where they are. Luma will be closed if it's running.";
     if ask(msg, MB_YESNO | MB_ICONQUESTION) != IDYES {
         return;
@@ -356,6 +360,6 @@ pub fn uninstall() {
     }
     ask("Luma is uninstalled.", MB_OK | MB_ICONINFORMATION);
     // This exe is in the folder: remove it once this process has ended.
-    let cmd = format!("ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"", dir.display());
-    let _ = Command::new("cmd.exe").raw_arg(format!("/C {cmd}")).creation_flags(NO_WINDOW | DETACHED).spawn();
+    // The folder goes along as a variable, so nothing in its name means anything to cmd.
+    let _ = Command::new("cmd.exe").raw_arg("/C ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"%LUMA_DIR%\"").env("LUMA_DIR", &dir).creation_flags(NO_WINDOW | DETACHED).spawn();
 }

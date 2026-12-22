@@ -137,6 +137,7 @@ pub fn download(av: &Available, progress: &AtomicU32) -> Result<PathBuf> {
         let who = verify(&bytes, &sig).with_context(|| format!("{name} isn't signed by Luma; not installing it"))?;
         crate::paths::log(format!("update: {name} signed by {who}"));
         std::fs::write(dir.join(name), &bytes)?;
+        std::fs::write(dir.join(format!("{name}.sig")), &sig)?;
         progress.store((i as u32 + 1) * 1000 / n, Ordering::Relaxed);
     }
     // Written last: the folder is only used once everything in it checked out.
@@ -166,11 +167,16 @@ pub fn staged() -> Option<((u32, u32, u32), PathBuf)> {
     for e in std::fs::read_dir(update_root()).ok()?.flatten() {
         let dir = e.path();
         let Some(v) = std::fs::read_to_string(dir.join("ready")).ok().and_then(|s| parse_version(&s)) else { continue };
-        if v > current() && best.as_ref().map(|b| v > b.0).unwrap_or(true) && FILES.iter().all(|f| dir.join(f).exists()) {
+        if v > current() && best.as_ref().map(|b| v > b.0).unwrap_or(true) && complete(&dir) {
             best = Some((v, dir));
         }
     }
     best
+}
+
+/// Whether every file and its signature is there.
+fn complete(dir: &Path) -> bool {
+    dir.join("ready").exists() && FILES.iter().all(|f| dir.join(f).exists() && dir.join(format!("{f}.sig")).exists())
 }
 
 /// Puts the update's files in place of the running ones and starts the new
@@ -181,7 +187,7 @@ pub fn apply(dir: &Path, args: &[String]) -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     let home = exe.parent().ok_or_else(|| anyhow!("no exe folder"))?.to_path_buf();
-    if !FILES.iter().all(|f| dir.join(f).exists()) {
+    if !complete(dir) {
         bail!("the update is incomplete");
     }
     // Copy into `<name>.new` in the destination folder and flush first, so a
@@ -190,9 +196,17 @@ pub fn apply(dir: &Path, args: &[String]) -> Result<()> {
     for f in FILES {
         let tmp = home.join(format!("{f}.new"));
         let copy = (|| -> Result<()> {
-            let mut src = std::fs::File::open(dir.join(f))?;
+            // Checked again: it has been in a folder other programs can write
+            // to, and Luma may be running as administrator. What was checked
+            // is what gets written.
+            let bytes = std::fs::read(dir.join(f))?;
+            if let Err(e) = verify(&bytes, &std::fs::read(dir.join(format!("{f}.sig")))?) {
+                // (It's downloaded again.)
+                let _ = std::fs::remove_dir_all(dir);
+                return Err(e);
+            }
             let mut dst = std::fs::File::create(&tmp)?;
-            std::io::copy(&mut src, &mut dst)?;
+            std::io::Write::write_all(&mut dst, &bytes)?;
             dst.sync_all()?;
             Ok(())
         })();
@@ -258,7 +272,7 @@ pub fn cleanup() {
     }
     if let Ok(list) = std::fs::read_dir(update_root()) {
         for e in list.flatten() {
-            let stale = std::fs::read_to_string(e.path().join("ready")).ok().and_then(|s| parse_version(&s)).map(|v| v <= current()).unwrap_or(true);
+            let stale = std::fs::read_to_string(e.path().join("ready")).ok().and_then(|s| parse_version(&s)).map(|v| v <= current()).unwrap_or(true) || !complete(&e.path());
             if stale {
                 let _ = std::fs::remove_dir_all(e.path());
             }

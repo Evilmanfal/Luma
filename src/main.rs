@@ -620,8 +620,8 @@ fn main() {
     let boot_settings = settings::load();
     // "Always run as administrator": ask Windows to start an elevated copy.
     if boot_settings.app.run_as_admin && !system::is_elevated() && !args.iter().any(|a| a == "--no-elevate") {
-        let rest: Vec<String> = args.iter().skip(1).cloned().collect();
-        if system::relaunch_as_admin(&format!("{} --no-elevate", rest.join(" "))) {
+        let rest: Vec<String> = args.iter().skip(1).cloned().chain(["--no-elevate".to_string()]).collect();
+        if system::relaunch_as_admin(&rest) {
             return;
         }
     }

@@ -957,7 +957,7 @@ impl AppView {
                     if crate::LOOK.load(std::sync::atomic::Ordering::Relaxed) {
                         crate::paths::log(format!("sign-in page for {provider}: {}", login.url.split('?').next().unwrap_or("")));
                     } else {
-                        crate::win::shell_open(&login.url);
+                        crate::win::open_web(&login.url);
                     }
                     this.medal.browser = Some((provider, login.url, std::time::Instant::now()));
                     this.medal_poll_browser(login.callback_id, gen, cx);
@@ -1227,7 +1227,7 @@ fn dashboard(this: &mut AppView, avail: f32, window: &mut gpui::Window, cx: &mut
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(BORDER_2)))
                         .child("Open on medal.tv")
-                        .on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))),
+                        .on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&format!("https://medal.tv/u/{}", crate::medal::enc(&handle))))),
                 )
                 .into_any_element()
         }
@@ -1544,7 +1544,7 @@ fn sign_in(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         this.medal.browser_gen += 1;
                         cx.notify();
                     })))
-                    .child(button("medal-reopen", "Open the page again").flex_1().on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&url)))),
+                    .child(button("medal-reopen", "Open the page again").flex_1().on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&url)))),
             )
     } else if m.challenge.is_some() {
         div()
@@ -1826,7 +1826,7 @@ fn refresh_button(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
 /// gives no video address for open on medal.tv.
 pub fn watch(this: &mut AppView, c: Content, cx: &mut Context<AppView>) {
     if c.video_url.is_empty() {
-        crate::win::shell_open(&c.url);
+        crate::win::open_web(&c.url);
         return;
     }
     this.medal.notes_open = false;
@@ -1984,7 +1984,7 @@ fn profile_view(this: &mut AppView, avail: f32, cx: &mut Context<AppView>) -> An
                         })),
                     )
                 })
-                .child(button("prof-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&format!("https://medal.tv/u/{handle}")))))
+                .child(button("prof-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&format!("https://medal.tv/u/{}", crate::medal::enc(&handle))))))
                 .into_any_element()
         }
     };
@@ -2088,7 +2088,7 @@ pub fn popout(this: &mut AppView, window: &mut gpui::Window, cx: &mut Context<Ap
                 .child(meta.join(" · ")),
         );
     let url = c.url.clone();
-    let actions = div().flex().gap(px(8.)).child(button("mp-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&url))));
+    let actions = div().flex().gap(px(8.)).child(button("mp-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&url))));
     let close = div().absolute().top(px(14.)).right(px(14.)).child(
         icon_button("mp-close", "x", 40.).bg(rgba(0x0a0a0bb0)).on_click(cx.listener(|this, _, window, cx| {
             close_popout(this, Some(window));

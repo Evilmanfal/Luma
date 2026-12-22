@@ -253,8 +253,8 @@ pub(super) fn note_row(n: Notification, cx: &mut Context<AppView>) -> AnyElement
         .on_click(cx.listener({
             let (id, unread) = (n.id.clone(), !n.read);
             move |this, _, _, cx| {
-                if url.starts_with("https://") {
-                    crate::win::shell_open(&url);
+                if !url.is_empty() {
+                    crate::win::open_web(&url);
                 }
                 // Opening it counts as read on Medal too ("clicked", like Medal's app).
                 if unread {

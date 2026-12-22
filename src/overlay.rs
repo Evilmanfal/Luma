@@ -786,10 +786,8 @@ pub fn hook_dll_path() -> anyhow::Result<std::path::PathBuf> {
         std::fs::write(&tmp, HOOK_DLL)?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
-            // In use by a game that's still running it: that copy is fine to keep using.
-            if !path.exists() {
-                return Err(e.into());
-            }
+            // In the way, and not Luma's (or another build's, that a game has open).
+            return Err(anyhow::Error::from(e).context("couldn't replace the overlay's file"));
         }
     }
     // Older versions' copies, no longer used (skipped if a game still has one open).
@@ -819,6 +817,13 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
         let proc_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, 0, pid);
         if proc_.is_null() {
             anyhow::bail!("can't open the game process");
+        }
+        // A 32-bit game can't load it (and Windows' own code is elsewhere in
+        // it: starting LoadLibraryW there would crash the game).
+        let mut wow = 0;
+        if IsWow64Process(proc_, &mut wow) == 0 || wow != 0 {
+            CloseHandle(proc_);
+            anyhow::bail!("it's a 32-bit game, which the in-game overlay doesn't work in");
         }
         let bytes = path.len() * 2;
         let mem = VirtualAllocEx(proc_, std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

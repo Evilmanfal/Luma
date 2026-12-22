@@ -155,6 +155,11 @@ impl Client {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             // No User-Agent: requests don't name the app.
+            // The sign-in goes along on a redirect too: only within Medal's API.
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                let home = a.url().scheme() == "https" && a.url().host_str() == Some("api-v2.medal.tv");
+                if home && a.previous().len() < 5 { a.follow() } else { a.stop() }
+            }))
             .build()
             .expect("http client");
         Client { http, session: credentials::load(), device_id: device_id() }
@@ -172,7 +177,8 @@ impl Client {
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
-        let url = if path.starts_with("http") { path.to_string() } else { format!("{BASE}/{}", path.trim_start_matches('/')) };
+        // Always Medal's own address: the sign-in goes along.
+        let url = format!("{BASE}/{}", path.trim_start_matches('/'));
         let mut r = self.http.request(method, url).header("content-type", "application/json").header("X-Medal-Client-ID", &self.device_id);
         if let Some(s) = &self.session {
             r = r.header("X-Authentication", format!("{},{}", s.user_id, s.key));
@@ -234,7 +240,7 @@ impl Client {
             return self.finish_login(v);
         }
         let v = match callback {
-            Some(cb) => self.post(&format!("connections/callback/{cb}/complete"), json!({"challengeToken": challenge}))?,
+            Some(cb) => self.post(&format!("connections/callback/{}/complete", enc(cb)), json!({"challengeToken": challenge}))?,
             None => self.post("authentication/complete", json!({"challengeToken": challenge}))?,
         };
         self.finish_login(v)
@@ -269,7 +275,7 @@ impl Client {
         let callback_id = s(&v, &["callbackId"]);
         let url = s(&v, &["loginUrl"]);
         // Only ever open a real https page.
-        if callback_id.is_empty() || !url.starts_with("https://") {
+        if callback_id.is_empty() || crate::win::https_url(&url).is_none() {
             bail!("Medal didn't give a sign-in page for {}", provider_label(provider));
         }
         Ok(BrowserLogin { callback_id, url })
@@ -278,7 +284,7 @@ impl Client {
     /// Checks on a browser sign-in. `Ok(None)` = still waiting for the user.
     pub fn poll_browser_login(&mut self, callback_id: &str) -> Result<Option<LoginResult>> {
         // Medal answers 404 until the browser part is finished: keep waiting.
-        let resp = match self.req(reqwest::Method::GET, &format!("connections/{callback_id}")).send() {
+        let resp = match self.req(reqwest::Method::GET, &format!("connections/{}", enc(callback_id))).send() {
             Ok(r) => r,
             Err(_) => return Ok(None), // network hiccup: try again next time
         };
@@ -323,6 +329,7 @@ impl Client {
     /// them). Without it Medal's reply may have no clip count. If Medal
     /// won't take the `include`, the plain profile.
     fn user_with_stats(&self, id: &str) -> Result<User> {
+        let id = enc(id);
         let mut u = match self.get(&format!("users/{id}?include=user_stats")) {
             Ok(v) => User::from(&v),
             Err(_) => User::from(&self.get(&format!("users/{id}"))?),
@@ -330,12 +337,12 @@ impl Client {
         // No count in the profile: ask for the profile's stats, then for
         // the per-game stats (added up).
         if u.clips == 0 && !u.id.is_empty() {
-            if let Ok(v) = self.get(&format!("users/{}/profileStats", u.id)) {
+            if let Ok(v) = self.get(&format!("users/{}/profileStats", enc(&u.id))) {
                 u.clips = clip_count(&v);
             }
         }
         if u.clips == 0 && !u.id.is_empty() {
-            if let Ok(v) = self.get(&format!("users/{}/categoryStats?q=&includeHidden=true&limit=100", u.id)) {
+            if let Ok(v) = self.get(&format!("users/{}/categoryStats?q=&includeHidden=true&limit=100", enc(&u.id))) {
                 u.clips = list(&v).iter().map(clip_count).sum();
             }
         }
@@ -354,6 +361,7 @@ impl Client {
     /// them all.
     pub fn user_clips(&self, user_id: &str, limit: u32, offset: u32) -> Result<Vec<Content>> {
         let limit = limit.min(PAGE);
+        let user_id = enc(user_id);
         let v = self.get(&format!("content?userId={user_id}&limit={limit}&offset={offset}&sortDirection=DESC"))?;
         Ok(list(&v).iter().map(Content::from).collect())
     }
@@ -498,12 +506,13 @@ impl Client {
     /// uses "read" (marked as read) and "clicked" (opened).
     pub fn mark_notifications(&self, ids: Option<&[String]>, state: &str) -> Result<()> {
         let which = ids.map(|i| i.join(",")).unwrap_or_else(|| "all".into());
-        let path = format!("notifications?notificationIds={}", which.replace(',', "%2C"));
+        let path = format!("notifications?notificationIds={}", enc(&which));
         self.send(self.req(reqwest::Method::PATCH, &path).body(json!({ "state": state }).to_string()))?;
         Ok(())
     }
 
     pub fn like(&self, content_id: &str, on: bool) -> Result<()> {
+        let content_id = enc(content_id);
         let path = format!("content/{content_id}/likes");
         if on {
             self.post(&path, json!({}))?;
@@ -514,11 +523,13 @@ impl Client {
     }
 
     pub fn comments(&self, content_id: &str) -> Result<Vec<Comment>> {
+        let content_id = enc(content_id);
         let v = self.get(&format!("content/{content_id}/comments?limit=50"))?;
         Ok(list(&v).iter().map(Comment::from).collect())
     }
 
     pub fn comment(&self, content_id: &str, text: &str) -> Result<()> {
+        let content_id = enc(content_id);
         self.post(&format!("content/{content_id}/comments"), json!({"content": text}))?;
         Ok(())
     }
@@ -528,18 +539,20 @@ impl Client {
         if on {
             self.post(&format!("users/{me}/following"), json!({"userId": user_id}))?;
         } else {
-            self.delete(&format!("users/{me}/following/{user_id}"))?;
+            self.delete(&format!("users/{me}/following/{}", enc(user_id)))?;
         }
         Ok(())
     }
 
     pub fn delete_content(&self, content_id: &str) -> Result<()> {
+        let content_id = enc(content_id);
         self.delete(&format!("content/{content_id}"))?;
         Ok(())
     }
 
     /// One clip, with its details (tags included).
     pub fn content(&self, content_id: &str) -> Result<Content> {
+        let content_id = enc(content_id);
         Ok(Content::from(&self.get(&format!("content/{content_id}"))?))
     }
 
@@ -551,21 +564,23 @@ impl Client {
     /// removes `content/:contentId/userTags/:userId`, with an empty body.
     /// Before upload there is no request: the tags go along in `upload`.
     pub fn set_tagged(&self, content_id: &str, before: &[String], after: &[String]) -> Result<()> {
+        let content_id = enc(content_id);
         for id in after.iter().filter(|id| !before.contains(id)) {
-            let r = self.put(&format!("content/{content_id}/userTags/{id}"), json!({}))?;
+            let r = self.put(&format!("content/{content_id}/userTags/{}", enc(id)), json!({}))?;
             // Medal's app treats an `errorMessage` in the reply as a failure too.
             if let Some(e) = r["errorMessage"].as_str() {
                 bail!("{e}");
             }
         }
         for id in before.iter().filter(|id| !after.contains(id)) {
-            self.delete(&format!("content/{content_id}/userTags/{id}"))?;
+            self.delete(&format!("content/{content_id}/userTags/{}", enc(id)))?;
         }
         Ok(())
     }
 
     /// Sets a clip's title / privacy on Medal (`POST content/:id`).
     pub fn update_content(&self, content_id: &str, title: Option<&str>, privacy: Option<&str>) -> Result<()> {
+        let content_id = enc(content_id);
         let mut body = json!({});
         if let Some(t) = title {
             body["contentTitle"] = json!(t);
@@ -580,6 +595,7 @@ impl Client {
     /// Shows a clip on your Medal profile (public) or keeps it link-only
     /// (unlisted), like Medal's "Show on profile" / "Hide from profile".
     pub fn set_on_profile(&self, content_id: &str, on: bool) -> Result<()> {
+        let content_id = enc(content_id);
         self.post(&format!("content/{content_id}"), json!({ "privacy": if on { 0 } else { 1 } }))?;
         Ok(())
     }
@@ -619,7 +635,7 @@ impl Client {
             }),
         )
         .context("creating the clip on Medal")?;
-        let id = created["contentId"].as_str().map(String::from).or_else(|| created["contentId"].as_i64().map(|n| n.to_string())).ok_or_else(|| anyhow!("Medal didn't create the clip"))?;
+        let id = created["contentId"].as_str().map(String::from).or_else(|| created["contentId"].as_i64().map(|n| n.to_string())).map(|id| enc(&id)).ok_or_else(|| anyhow!("Medal didn't create the clip"))?;
         progress.store(30, Ordering::Relaxed);
         let _ = self.post(&format!("content/{id}"), json!({ "publishType": if u.auto { "auto" } else { "manual" }, "commentPermission": u.comments }));
 
@@ -654,7 +670,7 @@ impl Client {
         if stored.as_deref().is_some_and(|g| g != checksum) {
             bail!("the upload was damaged on the way (checksum mismatch)");
         }
-        self.post(&format!("tasks/{task_id}/checksum"), json!({ "crc32c": checksum })).context("Medal didn't accept the upload's checksum")?;
+        self.post(&format!("tasks/{}/checksum", enc(&task_id)), json!({ "crc32c": checksum })).context("Medal didn't accept the upload's checksum")?;
         progress.store(980, Ordering::Relaxed);
 
         // Now it's up: its real privacy and details.
@@ -818,6 +834,15 @@ mod tests {
     }
 
     #[test]
+    fn ids_stay_one_part() {
+        for (id, want) in [("@me", "@me"), ("abc-D_9", "abc-D_9"), ("../users", "..%2Fusers"), ("a?b#c", "a%3Fb%23c"), ("..", "_"), ("", "_")] {
+            assert_eq!(super::enc(id), want);
+        }
+        let u = reqwest::Url::parse(&format!("{}/content/{}/likes", super::BASE, super::enc("../../x"))).unwrap();
+        assert_eq!(u.path(), "/content/..%2F..%2Fx/likes");
+    }
+
+    #[test]
     fn uploads_only_to_google() {
         for ok in ["https://storage.googleapis.com/b/o?X-Goog-Signature=1", "https://b.storage.googleapis.com/o", "https://www.googleapis.com/upload/x"] {
             assert!(super::upload_address(ok).is_ok(), "{ok}");
@@ -893,6 +918,13 @@ fn users_in(v: &Value) -> Vec<User> {
         items.push(v.clone());
     }
     items.iter().map(User::from).filter(|u| !u.id.is_empty()).collect()
+}
+
+/// An id made safe for a part of an address, so it stays one part: an odd one
+/// can't lead a request (a delete, say) to somewhere else.
+pub fn enc(id: &str) -> String {
+    let e = encode_query(id).replace("%40", "@"); // ("@me")
+    if e.trim_matches('.').is_empty() { "_".into() } else { e }
 }
 
 /// `text` made safe for a URL's query string.

@@ -59,12 +59,12 @@ pub fn is_elevated() -> bool {
 }
 
 /// Starts Luma again as administrator (Windows asks the user). True if that started.
-pub fn relaunch_as_admin(args: &str) -> bool {
+pub fn relaunch_as_admin(args: &[String]) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = wide(&exe.to_string_lossy());
     let verb = wide("runas");
-    let a = wide(args);
+    let a = wide(&crate::win::join_args(args));
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), a.as_ptr(), std::ptr::null(), windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
     r as isize > 32
 }

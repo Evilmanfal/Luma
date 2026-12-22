@@ -210,6 +210,9 @@ impl Editor {
     /// read as they play; `duration` comes from Medal, since asking the
     /// stream would make the window wait on the network.
     pub fn open_stream(clip: Clip, url: String, duration: f64, cx: &mut Context<AppView>) -> Editor {
+        // Only a web video: what Medal's reply says is played isn't to be a
+        // file or a network share. (Nothing opens for an empty one.)
+        let url = crate::win::https_url(&url).unwrap_or_default();
         let info = Info { duration, audio_tracks: 1, ..Default::default() };
         Self::build(clip, info, Vec::new(), Arc::new(Mutex::new(None)), Some(url), cx)
     }
@@ -1476,7 +1479,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
             })
             .child(muted(format!("{}{} views", if ed.clip.game.is_empty() { String::new() } else { format!("{} · ", ed.clip.game) }, w.views)))
             .child(div().flex_1())
-            .child(button("w-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::shell_open(&w.url))))
+            .child(button("w-web", "Open on medal.tv").on_click(cx.listener(move |_, _, _, _| crate::win::open_web(&w.url))))
             .child(button("close-editor", "Close").on_click(cx.listener(|this, _, window, cx| {
                 if let Some(mut ed) = this.editor.take() {
                     ed.pause();
