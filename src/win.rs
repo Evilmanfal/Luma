@@ -1,6 +1,6 @@
 //! Small Win32 helpers: keys, windows, processes.
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -30,6 +30,15 @@ pub fn window_pid(h: Hwnd) -> u32 {
 pub fn window_rect(h: Hwnd) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     (unsafe { GetWindowRect(h as HWND, &mut r) } != 0).then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
+
+/// The inside of a window (without its title bar and borders), on screen.
+pub fn client_area(h: Hwnd) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut at = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetClientRect(h as HWND, &mut r) != 0 && ClientToScreen(h as HWND, &mut at) != 0 };
+    (ok && r.right > 0 && r.bottom > 0).then_some((at.x, at.y, r.right, r.bottom))
 }
 
 /// The window still exists and is shown (not closed, hidden or minimized away).

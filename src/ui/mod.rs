@@ -92,6 +92,8 @@ pub struct AppView {
     mic_watch: crate::capture::mic_watch::MicWatch,
     /// The full recording was ended for want of disk space: said when it's saved.
     ended_for_space: bool,
+    /// The full recording being saved was stopped by hand (it sounded then).
+    session_sounded: bool,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -486,6 +488,7 @@ impl AppView {
         editor::warm_output();
         let (recorder, rec_rx) = Recorder::new(&settings.audio);
         let (hotkeys, key_rx) = HotkeyWatcher::start(settings.hotkeys.clone());
+        overlay::SLIDE.store(settings.app.animate(), Ordering::Relaxed);
         let overlay = Overlay::start(settings.overlay.window_overlay, overlay::corner_index(&settings.overlay.corner));
         let (event_tx, event_rx) = async_channel::unbounded();
 
@@ -535,6 +538,7 @@ impl AppView {
             themed_icon: crate::tray::ThemedIcon::new(),
             mic_watch: Default::default(),
             ended_for_space: false,
+            session_sounded: false,
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -1107,6 +1111,7 @@ impl AppView {
         let voice_before = settings::load().voice;
         settings::save(&self.settings);
         self.hotkeys.set(self.settings.hotkeys.clone());
+        overlay::SLIDE.store(self.settings.app.animate(), Ordering::Relaxed);
         self.overlay.send(overlay::Command::WindowEnabled(self.settings.overlay.window_overlay));
         self.overlay.send(overlay::Command::Corner(overlay::corner_index(&self.settings.overlay.corner)));
         self.recorder.apply_live(&self.settings.audio);
@@ -1676,6 +1681,7 @@ impl AppView {
             // The same game in a new process (Roblox going to another place) carries on.
             let same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
             self.game = game.clone();
+            overlay::GAME_PID.store(self.game.as_ref().map_or(0, |g| g.pid), Ordering::Relaxed);
             if !same {
                 self.game_since = crate::paths::unix_now();
                 self.game_clips = 0;
@@ -1814,7 +1820,7 @@ impl AppView {
                 let title = if self.settings.autoclip.title_from_events { plan.events.last().map(|e| e.1.clone()).unwrap_or_default() } else { String::new() };
                 let notice = self.recorder.is_recording().then(|| {
                     self.play(Alert::AutoClip);
-                    self.overlay.clip("Saving clip…", format!("{label} · auto-clip"), duration((plan.before as f64).min(self.recorder.buffered_secs())))
+                    self.overlay.clip("Clip Saved", format!("{label} · auto-clip"), duration((plan.before as f64).min(self.recorder.buffered_secs())))
                 });
                 self.recorder.save_clip(
                     self.clips_dir(),
@@ -1997,7 +2003,8 @@ impl AppView {
                     self.overlay.toast("Full recording cancelled", "Stopped before it started");
                 } else {
                     self.play(Alert::SessionStop);
-                    self.overlay.toast("Full recording stopped", "Saving…");
+                    // (Its notice comes when it's saved, usually at once.)
+                    self.session_sounded = true;
                 }
                 cx.notify();
             }
@@ -2034,7 +2041,7 @@ impl AppView {
         // Said at once: what's in the clip is settled the moment it's asked for.
         self.play(Alert::ClipSaved);
         let game = if req.game.is_empty() { "Desktop".to_string() } else { req.game.clone() };
-        req.notice = Some(self.overlay.clip("Saving clip…", game, duration((seconds as f64).min(self.recorder.buffered_secs()))));
+        req.notice = Some(self.overlay.clip("Clip Saved", game, duration((seconds as f64).min(self.recorder.buffered_secs()))));
         self.recorder.save_clip(self.clips_dir(), req);
     }
 
@@ -2070,8 +2077,7 @@ impl AppView {
                 let what = match request.trigger.as_str() {
                     "bookmark" => "Bookmark saved",
                     "session" if no_space => "Disk almost full",
-                    "session" => "Full recording saved",
-                    _ => "Clip saved",
+                    _ => "Clip Saved",
                 };
                 let game = if request.game.is_empty() { "Desktop".to_string() } else { request.game.clone() };
                 let detail = if no_space {
@@ -2080,14 +2086,15 @@ impl AppView {
                     format!("{} · auto-clip", request.events.iter().map(|e| e.1.clone()).collect::<Vec<_>>().join(", "))
                 } else if !request.title.is_empty() {
                     request.title.clone()
+                } else if request.trigger == "session" {
+                    format!("{game} · full recording")
                 } else {
                     game
                 };
+                let sounded = request.notice.is_some() || (request.trigger == "session" && std::mem::take(&mut self.session_sounded));
                 let id = match request.notice {
-                    Some(id) => {
-                        self.overlay.clip_update(id, what, detail, duration(secs));
-                        id
-                    }
+                    // Up since it was asked for: it only gets its picture.
+                    Some(id) => id,
                     None => self.overlay.clip(what, detail, duration(secs)),
                 };
                 // The notice shows a placeholder until the thumbnail is made.
@@ -2099,8 +2106,7 @@ impl AppView {
                         overlay.thumb(id, t);
                     }
                 });
-                // (With a notice, it sounded when it was asked for.)
-                if request.notice.is_none() {
+                if !sounded {
                     self.play(match request.trigger.as_str() {
                         "bookmark" => Alert::ClipSaved,
                         "session" => Alert::SessionStop,
@@ -2161,6 +2167,7 @@ impl AppView {
             }
             RecorderEvent::SessionStarted => {
                 // The full recording's file has really started (sound devices awake).
+                self.session_sounded = false;
                 self.play(Alert::SessionStart);
                 self.overlay.toast("Full recording started", format!("{} to stop", self.settings.hotkeys.toggle_session.label()));
                 cx.notify();

@@ -412,13 +412,19 @@ fn main() {
         record_test(&args);
         return;
     }
-    // `luma --overlay-test`: the notices of a clip being saved, for a look at them.
+    // `luma --overlay-test [corner 0-3] [a game's process id] [inject]`: the notices of a clip
+    // being saved, for a look at them (over that game; drawn inside it).
     if args.get(1).map(|s| s.as_str()) == Some("--overlay-test") {
-        let o = overlay::Overlay::start(true, 1);
+        let pid: u32 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0);
+        overlay::GAME_PID.store(pid, std::sync::atomic::Ordering::Relaxed);
+        let inject = args.get(4).is_some_and(|a| a == "inject");
+        let o = overlay::Overlay::start(!inject, args.get(2).and_then(|a| a.parse().ok()).unwrap_or(1));
+        if inject {
+            println!("{:?}", overlay::inject(pid));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let id = o.clip("Saving clip…", "Test", "2:30");
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        o.clip_update(id, "Clip saved", "Test", "2:31");
+        o.clip("Clip Saved", "Test", "2:30");
         std::thread::sleep(std::time::Duration::from_millis(5000));
         return;
     }
