@@ -204,6 +204,17 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_game_itself() {
+        let all = |l: &[(usize, &str)]| l.iter().map(|(d, p)| (*d, p.to_string())).collect::<Vec<_>>();
+        let unreal = all(&[(0, r"c:\g\Game.exe"), (4, r"c:\g\Game\Binaries\Win64\Game-Win64-Shipping.exe"), (0, r"c:\g\CrashReporter.exe")]);
+        assert_eq!(game_exes("Game", unreal), [r"c:\g\Game\Binaries\Win64\Game-Win64-Shipping.exe"]);
+        let unity = all(&[(0, r"c:\g\Cottage.exe"), (0, r"c:\g\UnityCrashHandler64.exe"), (2, r"c:\g\Cottage_Data\Plugins\tool.exe")]);
+        assert_eq!(game_exes("Cottage", unity), [r"c:\g\Cottage.exe"]);
+        let known = all(&[(0, r"c:\g\MarathonLauncher.exe"), (0, r"c:\g\Marathon.exe")]);
+        assert_eq!(game_exes("Marathon", known), [r"c:\g\Marathon.exe"]);
+    }
+
+    #[test]
     fn tools_and_helpers() {
         assert!(not_a_game("Wallpaper Engine"));
         assert!(not_a_game("Steamworks Common Redistributables"));
@@ -235,24 +246,7 @@ pub fn on_this_pc() -> (Option<Arc<Vec<String>>>, bool) {
 /// Looks for the games installed on this PC, named as detection names them
 /// when they run. Reads folders and the registry: not for the UI thread.
 pub fn scan_this_pc() -> Arc<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
-    for (name, dir) in steam().into_iter().chain(epic()).map(|g| (g.name, g.dir)).chain(xbox()) {
-        let dir = Path::new(&dir);
-        if !dir.is_dir() {
-            continue; // a launcher entry left behind by a removed game
-        }
-        // Detection goes by exe first, so "Grand Theft Auto V Legacy" is "Grand Theft Auto V".
-        let known = known_by_name(&name).or_else(|| known_by_exe(dir));
-        names.push(known.map(String::from).unwrap_or(name));
-    }
-    // Any other program on Windows' list could be anything: only games Luma knows.
-    for (name, dir) in windows_programs() {
-        if let Some(known) = known_by_name(&name) {
-            if Path::new(&dir).is_dir() {
-                names.push(known.to_string());
-            }
-        }
-    }
+    let mut names: Vec<String> = places().into_iter().map(|(name, _)| name).collect();
     if minecraft() {
         names.push("Minecraft".into());
     }
@@ -264,6 +258,104 @@ pub fn scan_this_pc() -> Arc<Vec<String>> {
     let list = Arc::new(names);
     *ON_THIS_PC.lock() = Some((Instant::now(), list.clone()));
     list
+}
+
+/// The installed games, named as detection names them, and their folders.
+fn places() -> Vec<(String, std::path::PathBuf)> {
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (name, dir) in steam().into_iter().chain(epic()).map(|g| (g.name, g.dir)).chain(xbox()) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_dir() {
+            continue; // a launcher entry left behind by a removed game
+        }
+        // Detection goes by exe first, so "Grand Theft Auto V Legacy" is "Grand Theft Auto V".
+        let known = known_by_name(&name).or_else(|| known_by_exe(&dir));
+        out.push((known.map(String::from).unwrap_or(name), dir));
+    }
+    // Any other program on Windows' list could be anything: only games Luma knows.
+    for (name, dir) in windows_programs() {
+        if let Some(known) = known_by_name(&name) {
+            let dir = std::path::PathBuf::from(dir);
+            if dir.is_dir() {
+                out.push((known.to_string(), dir));
+            }
+        }
+    }
+    out
+}
+
+/// The installed games' own .exe files, by game. Reads folders: not for the UI thread.
+pub fn exes_on_this_pc() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut add = |name: String, exes: Vec<String>| {
+        let list = out.entry(name).or_default();
+        for e in exes {
+            if !list.iter().any(|l| l.eq_ignore_ascii_case(&e)) {
+                list.push(e);
+            }
+        }
+    };
+    for (name, dir) in places() {
+        let exes = game_exes(&name, exes_in(&dir));
+        add(name, exes);
+    }
+    if roblox() {
+        let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
+        let versions = ["Roblox", "Bloxstrap", "Fishstrap"].iter().filter_map(|l| std::fs::read_dir(local.join(l).join("Versions")).ok());
+        let exes = versions.flat_map(|d| d.flatten()).map(|v| v.path().join("RobloxPlayerBeta.exe")).filter(|p| p.exists());
+        add("Roblox".into(), exes.map(|p| p.to_string_lossy().into_owned()).collect());
+    }
+    if minecraft() {
+        add("Minecraft".into(), Vec::new());
+    }
+    out
+}
+
+/// Which of a game's programs (with how deep they are) are the game itself.
+fn game_exes(name: &str, all: Vec<(usize, String)>) -> Vec<String> {
+    let file = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_ascii_lowercase();
+    if let Some(known) = crate::games::GAMES.iter().find(|g| g.name == name) {
+        return all.into_iter().map(|(_, p)| p).filter(|p| file(p) != "javaw.exe" && known.exes.contains(&file(p).as_str())).collect();
+    }
+    let all: Vec<(usize, String)> = all.into_iter().filter(|(_, p)| !helper_exe(&file(p))).collect();
+    // Unreal games: the real one is far down, the one on top only starts it.
+    let shipping: Vec<String> = all.iter().filter(|(_, p)| file(p).ends_with("-shipping.exe")).map(|(_, p)| p.clone()).collect();
+    if !shipping.is_empty() {
+        return shipping;
+    }
+    let top = all.iter().map(|(depth, _)| *depth).min();
+    all.into_iter().filter(|(depth, _)| Some(*depth) == top).map(|(_, p)| p).collect()
+}
+
+/// The .exe files in a game's folder, and how many folders down each is.
+fn exes_in(dir: &Path) -> Vec<(usize, String)> {
+    const SKIP: &[&str] = &["_commonredist", "redist", "engine", "easyanticheat", "battleye", "directx", "support", "installer", "__installer"];
+    let mut out = Vec::new();
+    let mut left = 20_000;
+    let mut level = vec![dir.to_path_buf()];
+    for depth in 0..6 {
+        let mut next = Vec::new();
+        for d in level {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                left -= 1;
+                if left == 0 {
+                    return out;
+                }
+                let f = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if !SKIP.contains(&f.as_str()) {
+                        next.push(e.path());
+                    }
+                } else if f.ends_with(".exe") {
+                    // (Riot lists its folders with "/", Windows' own settings go by "\\".)
+                    out.push((depth, e.path().to_string_lossy().replace('/', "\\")));
+                }
+            }
+        }
+        level = next;
+    }
+    out
 }
 
 /// "Tom Clancy's Rainbow Six® Siege" → "tom clancys rainbow six siege".

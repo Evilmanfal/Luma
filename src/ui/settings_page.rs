@@ -19,6 +19,7 @@ mod games;
 mod levels;
 mod search;
 pub use colors::*;
+pub(super) use games::games_listed;
 use games::*;
 pub use levels::*;
 pub use search::*;
@@ -43,7 +44,7 @@ thread_local! {
 // falls behind. Picking a result opens its section, scrolls to it and
 // flashes it.
 
-fn pulse(key: &str) {
+pub(super) fn pulse(key: &str) {
     if !ANIMATE.get() {
         return;
     }
@@ -913,7 +914,7 @@ fn segmented<T: Copy + PartialEq + 'static>(id: &str, current: T, options: &[(&s
 }
 
 /// An on/off switch whose knob slides across when `key` was just pressed.
-fn knob_for(key: &str, on: bool) -> Div {
+pub(super) fn knob_for(key: &str, on: bool) -> Div {
     let (track, dot) = if on { (ACCENT, ON_ACCENT) } else { (BORDER_2, MUTED) };
     let (was_track, was_dot) = if on { (BORDER_2, MUTED) } else { (ACCENT, ON_ACCENT) };
     let (from, to) = if on { (3., 19.) } else { (19., 3.) };
@@ -1704,7 +1705,7 @@ fn pick_app_icon(cx: &mut Context<AppView>) {
 fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let ov = this.settings.overlay.clone();
     let g = group("")
-        .child(switch("ov-window", "Show overlay", "Notices like \"Clip Saved\" slide in over your game, without taking focus. Games in exclusive fullscreen need the in-game overlay below", ov.window_overlay, cx, |t| {
+        .child(switch("ov-window", "Show overlay", "Notices like \"Clip Saved\" slide in over your game, without taking focus. For games in exclusive fullscreen, see Fullscreen optimizations below", ov.window_overlay, cx, |t| {
             t.settings.overlay.window_overlay = !t.settings.overlay.window_overlay
         }))
         .child(switch("ov-start", "Show when recording starts", "", ov.show_recording_start, cx, |t| t.settings.overlay.show_recording_start = !t.settings.overlay.show_recording_start))
@@ -1718,20 +1719,13 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             cx,
             |t, v| t.settings.overlay.corner = ["top-left", "top-right", "bottom-left", "bottom-right"][v as usize].into(),
         )))
+        .child(
+            setting_row("Fullscreen optimizations", "A Windows setting, for each game. Notices can't show over exclusive fullscreen while it's off")
+                .child(button("fso-list", "Choose games").on_click(cx.listener(|this, _, _, cx| this.fso_open_list(cx)))),
+        )
         .child(div().pt(px(6.)).child(button("ov-test", "Show a test notice").on_click(cx.listener(|this, _, _, _| {
             this.overlay.clip("Clip Saved", "This is how notices look", "0:30");
         }))));
-    let g = g.when(!ov.fso_declined.is_empty(), |g| {
-        g.child(
-            setting_row("Fullscreen optimizations", &format!("You chose No for {}, so notices don't show in exclusive fullscreen there", ov.fso_declined.join(", "))).child(button("fso-again", "Ask again").on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.settings.overlay.fso_declined.clear();
-                    this.save_settings(cx);
-                    this.notify("Luma will ask the next time you play them in exclusive fullscreen", true, cx);
-                }),
-            )),
-        )
-    });
     let mut inj = group("In-game overlay").child(switch(
         "ov-inject",
         "Draw inside the game (DirectX 11)",

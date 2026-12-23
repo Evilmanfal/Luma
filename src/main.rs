@@ -571,6 +571,12 @@ fn main() {
         for n in list.iter() {
             println!("{n}");
         }
+        let t = std::time::Instant::now();
+        let exes = launchers::exes_on_this_pc();
+        println!("--- Their .exe files ({} ms):", t.elapsed().as_millis());
+        for (n, exes) in exes {
+            println!("{n}	fullscreen optimizations {}	{}", if exes.iter().any(|e| fso::is_off(e)) { "off" } else { "on" }, exes.join("	"));
+        }
         return;
     }
     // `luma --audio-levels <clip>`: each audio track's name (as stored) and how

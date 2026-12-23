@@ -44,6 +44,27 @@ pub fn turn_on(exe: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Turns them off for the game at `exe`, for this user.
+pub fn turn_off(exe: &str) -> Result<(), String> {
+    let found = entries(HKEY_CURRENT_USER).into_iter().find(|(name, _)| name.eq_ignore_ascii_case(exe));
+    let (name, value) = found.unwrap_or((exe.to_string(), String::new()));
+    if has_off(&value) {
+        return Ok(());
+    }
+    crate::paths::log(format!("fullscreen optimizations: off for {name} (was \"{value}\")"));
+    if write(HKEY_CURRENT_USER, &name, Some(with_off(&value))) {
+        Ok(())
+    } else {
+        Err("Windows didn't let Luma change it.".into())
+    }
+}
+
+/// The setting with it added.
+fn with_off(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() { format!("~ {OFF}") } else { format!("{value} {OFF}") }
+}
+
 fn has_off(value: &str) -> bool {
     value.split_whitespace().any(|t| t.eq_ignore_ascii_case(OFF))
 }
@@ -98,7 +119,8 @@ fn entries(root: HKEY) -> Vec<(String, String)> {
 fn write(root: HKEY, name: &str, value: Option<String>) -> bool {
     unsafe {
         let mut key = std::ptr::null_mut();
-        if RegOpenKeyExW(root, wide(LAYERS).as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key) != 0 {
+        // (Made when it isn't there: no program has any of these settings yet.)
+        if RegCreateKeyExW(root, wide(LAYERS).as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, std::ptr::null(), &mut key, std::ptr::null_mut()) != 0 {
             return false;
         }
         let name = wide(name);
@@ -124,6 +146,8 @@ mod tests {
         assert_eq!(without_off("~ DISABLEDXMAXIMIZEDWINDOWEDMODE RUNASADMIN HIGHDPIAWARE WIN8RTM"), Some("~ RUNASADMIN HIGHDPIAWARE WIN8RTM".into()));
         assert_eq!(without_off("$~ IgnoreFreeLibrary<A.dll> DISABLEDXMAXIMIZEDWINDOWEDMODE"), Some("$~ IgnoreFreeLibrary<A.dll>".into()));
         assert_eq!(without_off("~ DISABLEDXMAXIMIZEDWINDOWEDMODE "), None);
+        assert_eq!(with_off(""), "~ DISABLEDXMAXIMIZEDWINDOWEDMODE");
+        assert_eq!(without_off(&with_off("~ RUNASADMIN ")), Some("~ RUNASADMIN".into()));
         assert!(has_off("~ disabledxmaximizedwindowedmode"));
         assert!(!has_off("~ HIGHDPIAWARE"));
     }

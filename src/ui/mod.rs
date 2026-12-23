@@ -98,6 +98,8 @@ pub struct AppView {
     session_sounded: bool,
     /// Games to ask about fullscreen optimizations.
     fso_asks: fso_ask::Asks,
+    /// Settings' list of games to turn them on or off for, while it's open.
+    fso_list: Option<fso_ask::List>,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -545,6 +547,7 @@ impl AppView {
             ended_for_space: false,
             session_sounded: false,
             fso_asks: Default::default(),
+            fso_list: None,
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -1714,6 +1717,13 @@ impl AppView {
                 self.maybe_inject(g);
             }
             // The same game in a new process (Roblox going to another place) carries on.
+            if let Some((g, path)) = game.as_ref().and_then(|g| Some((g, win::process_path(g.pid)?))) {
+                let exes = &mut self.settings.overlay.game_exes;
+                if exes.get(&g.name) != Some(&path) {
+                    exes.insert(g.name.clone(), path);
+                    settings::save(&self.settings);
+                }
+            }
             let same = self.game.as_ref().zip(game.as_ref()).is_some_and(|(a, b)| a.name == b.name);
             self.game = game.clone();
             overlay::GAME_PID.store(self.game.as_ref().map_or(0, |g| g.pid), Ordering::Relaxed);
@@ -3290,9 +3300,16 @@ impl Render for AppView {
                     return;
                 }
                 // The question about a game: Esc leaves it for later.
-                if this.fso_asks.is_open() {
+                if this.fso_asking() {
                     if e.keystroke.key == "escape" {
                         this.fso_later(cx);
+                    }
+                    return;
+                }
+                if this.fso_list.is_some() {
+                    if e.keystroke.key == "escape" {
+                        this.fso_list = None;
+                        cx.notify();
                     }
                     return;
                 }
@@ -3445,6 +3462,7 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
+            .children(fso_ask::render_list(self, window, cx))
             .children(fso_ask::render(self, cx))
             .children(welcome::render(self, window, cx))
             .children(toast)

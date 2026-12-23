@@ -55,7 +55,7 @@ fn games_on_this_pc(cx: &mut Context<AppView>) -> Option<std::sync::Arc<Vec<Stri
 /// The games the Games section lists, only ones on this PC: the installed
 /// ones found, the one running now (it may be somewhere the scan doesn't
 /// look), and those added by hand.
-pub(super) fn games_listed(this: &AppView) -> Vec<String> {
+pub(in crate::ui) fn games_listed(this: &AppView) -> Vec<String> {
     let mut names: Vec<String> = crate::launchers::on_this_pc().0.map(|l| l.to_vec()).unwrap_or_default();
     names.extend(this.game.iter().map(|g| g.name.clone()));
     names.extend(this.settings.custom_games.iter().map(|(_, n)| n.clone()));
