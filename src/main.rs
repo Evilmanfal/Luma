@@ -10,6 +10,7 @@ mod capture;
 mod discord;
 mod events;
 mod folders;
+mod fso;
 mod games;
 mod hotkeys;
 mod installer;

@@ -1721,6 +1721,17 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
         .child(div().pt(px(6.)).child(button("ov-test", "Show a test notice").on_click(cx.listener(|this, _, _, _| {
             this.overlay.clip("Clip Saved", "This is how notices look", "0:30");
         }))));
+    let g = g.when(!ov.fso_declined.is_empty(), |g| {
+        g.child(
+            setting_row("Fullscreen optimizations", &format!("You chose No for {}, so notices don't show in exclusive fullscreen there", ov.fso_declined.join(", "))).child(button("fso-again", "Ask again").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.settings.overlay.fso_declined.clear();
+                    this.save_settings(cx);
+                    this.notify("Luma will ask the next time you play them in exclusive fullscreen", true, cx);
+                }),
+            )),
+        )
+    });
     let mut inj = group("In-game overlay").child(switch(
         "ov-inject",
         "Draw inside the game (DirectX 11)",

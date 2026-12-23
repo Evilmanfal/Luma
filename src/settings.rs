@@ -452,6 +452,8 @@ pub struct Overlay {
     pub injected_overlay: bool,
     /// Exe names the in-game overlay may be used with (lowercase).
     pub inject_allow: Vec<String>,
+    /// Games (their .exe names) whose fullscreen optimizations stay off (see `ui::fso_ask`).
+    pub fso_declined: Vec<String>,
     /// "top-left", "top-right", "bottom-left", "bottom-right".
     pub corner: String,
     /// Show a "Recording" notice when the buffer starts.
@@ -470,6 +472,7 @@ impl Default for Overlay {
             window_overlay: true,
             injected_overlay: false,
             inject_allow: Vec::new(),
+            fso_declined: Vec::new(),
             corner: "top-right".into(),
             show_recording_start: true,
             mic_warning: true,

@@ -12,6 +12,7 @@ mod editor;
 mod groups;
 mod images;
 pub mod mark;
+mod fso_ask;
 pub mod icons;
 pub mod kit;
 mod medal_page;
@@ -95,6 +96,8 @@ pub struct AppView {
     ended_for_space: bool,
     /// The full recording being saved was stopped by hand (it sounded then).
     session_sounded: bool,
+    /// Games to ask about fullscreen optimizations.
+    fso_asks: fso_ask::Asks,
     hwnd: Option<isize>,
     pub page: Page,
     pub game: Option<RunningGame>,
@@ -541,6 +544,7 @@ impl AppView {
             mic_watch: Default::default(),
             ended_for_space: false,
             session_sounded: false,
+            fso_asks: Default::default(),
             hwnd,
             page: if opened_at.is_some() { Page::Settings } else if crate::SIGN_IN_PAGE.load(Ordering::Relaxed) { Page::Medal } else { Page::Clips },
             game: None,
@@ -1649,6 +1653,7 @@ impl AppView {
                 let pid = |s: &games::Seen| s.game.as_ref().map(|g| g.pid);
                 let changed = pid(&seen) != pid(&this.detected);
                 this.detected = seen;
+                this.fso_found(cx);
                 if changed {
                     this.tick(cx);
                 }
@@ -1679,6 +1684,7 @@ impl AppView {
             self.show_window(cx);
         }
         self.closed_shown = closed;
+        self.fso_raise(cx);
         if closed {
             // Nothing left to watch for auto-clips (it starts again with the game).
             if let Some(stop) = self.event_stop.take() {
@@ -3283,6 +3289,13 @@ impl Render for AppView {
                     this.sakura_view.update(cx, |sv, cx| sv.put_back(cx));
                     return;
                 }
+                // The question about a game: Esc leaves it for later.
+                if this.fso_asks.is_open() {
+                    if e.keystroke.key == "escape" {
+                        this.fso_later(cx);
+                    }
+                    return;
+                }
                 // What's new: Esc closes it, and other keys wait.
                 if this.whats_new.is_open() {
                     if e.keystroke.key == "escape" {
@@ -3432,6 +3445,7 @@ impl Render for AppView {
             .when(self.page == Page::Clips, |d| d.children(clips::popout(self, window, cx)))
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
+            .children(fso_ask::render(self, cx))
             .children(welcome::render(self, window, cx))
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
