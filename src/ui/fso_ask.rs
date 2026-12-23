@@ -47,10 +47,9 @@ struct Listed {
     on: bool,
 }
 
-/// Settings' list of games (`None` while they're being looked for).
-#[derive(Default)]
+/// Settings' list of games.
 pub struct List {
-    games: Option<Vec<Listed>>,
+    games: Vec<Listed>,
 }
 
 fn file_name(path: &str) -> String {
@@ -155,9 +154,9 @@ impl AppView {
         }
     }
 
-    /// Settings → Alerts and overlay → Choose games.
+    /// Settings → Alerts and overlay → Choose games. It opens once the
+    /// games are found (a third of a second), not empty before that.
     pub(super) fn fso_open_list(&mut self, cx: &mut Context<Self>) {
-        self.fso_list = Some(List::default());
         let mut names = settings_page::games_listed(self);
         let played = self.settings.overlay.game_exes.clone();
         names.extend(played.iter().filter(|(_, p)| std::path::Path::new(p).exists()).map(|(n, _)| n.clone()));
@@ -180,17 +179,16 @@ impl AppView {
                 Ok(games)
             },
             |this, games, _| {
-                if let (Some(l), Ok(games)) = (this.fso_list.as_mut(), games) {
-                    l.games = Some(games);
+                if let (Page::Settings, Ok(games)) = (this.page, games) {
+                    this.fso_list = Some(List { games });
                 }
             },
         );
-        cx.notify();
     }
 
     /// Turns them on or off for the game called `name` in the list.
     fn fso_switch(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(g) = self.fso_list.as_ref().and_then(|l| l.games.as_ref()).and_then(|g| g.iter().find(|g| g.name == name)).cloned() else { return };
+        let Some(g) = self.fso_list.as_ref().and_then(|l| l.games.iter().find(|g| g.name == name)).cloned() else { return };
         let on = !g.on;
         let result = g.exes.iter().try_for_each(|e| if on { crate::fso::turn_on(e) } else { crate::fso::turn_off(e) });
         // Chosen here: no need to ask any more, now or later.
@@ -198,7 +196,7 @@ impl AppView {
         self.fso_asks.list.retain(|a| a.restart || !g.exes.iter().any(|e| file_name(e) == a.exe));
         // As Windows has it now, whatever came of it.
         let now = !g.exes.iter().any(|e| crate::fso::is_off(e));
-        if let Some(l) = self.fso_list.as_mut().and_then(|l| l.games.as_mut()).and_then(|l| l.iter_mut().find(|l| l.name == name)) {
+        if let Some(l) = self.fso_list.as_mut().and_then(|l| l.games.iter_mut().find(|l| l.name == name)) {
             l.on = now;
         }
         match result {
@@ -248,10 +246,9 @@ pub fn render(this: &AppView, cx: &mut Context<AppView>) -> Option<AnyElement> {
 pub fn render_list(this: &AppView, window: &Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
     let list = this.fso_list.as_ref()?;
     let mut rows = div().id("fso-games").flex().flex_col().max_h(px((f32::from(window.viewport_size().height) - 320.).clamp(160., 460.))).overflow_y_scroll();
-    match &list.games {
-        None => rows = rows.child(muted("Looking for games on this PC…")),
-        Some(g) if g.is_empty() => rows = rows.child(muted("No games found on this PC yet.")),
-        Some(games) => {
+    match list.games.as_slice() {
+        [] => rows = rows.child(muted("No games found on this PC yet.")),
+        games => {
             for g in games {
                 let (name, found, key) = (g.name.clone(), !g.exes.is_empty(), format!("fso-g-{}", g.name));
                 let row = div()
