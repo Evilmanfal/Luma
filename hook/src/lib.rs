@@ -369,8 +369,9 @@ unsafe fn draw(swap: &IDXGISwapChain) {
     }
     let (bw, bh) = (bd.Width as f32, bd.Height as f32);
     let (w, h) = (r.size.0 as f32, r.size.1 as f32);
+    // The picture reaches to the side (its margin is part of it, see `slid` in overlay.rs).
     let margin = 24.0;
-    let x0 = if r.corner % 2 == 1 { bw - w - margin } else { margin };
+    let x0 = if r.corner % 2 == 1 { bw - w } else { 0.0 };
     let y0 = if r.corner >= 2 { bh - h - margin - 40.0 } else { margin };
     let ndc = |x: f32, y: f32| (x / bw * 2.0 - 1.0, 1.0 - y / bh * 2.0);
     let (l, t) = ndc(x0, y0);

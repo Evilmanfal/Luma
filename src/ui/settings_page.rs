@@ -1704,7 +1704,7 @@ fn pick_app_icon(cx: &mut Context<AppView>) {
 fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
     let ov = this.settings.overlay.clone();
     let g = group("")
-        .child(switch("ov-window", "Show overlay", "Notices like \"Clip saved\" over your game. Never takes focus; works in borderless and windowed games", ov.window_overlay, cx, |t| {
+        .child(switch("ov-window", "Show overlay", "Notices like \"Clip Saved\" slide in over your game, without taking focus. Games in exclusive fullscreen need the in-game overlay below", ov.window_overlay, cx, |t| {
             t.settings.overlay.window_overlay = !t.settings.overlay.window_overlay
         }))
         .child(switch("ov-start", "Show when recording starts", "", ov.show_recording_start, cx, |t| t.settings.overlay.show_recording_start = !t.settings.overlay.show_recording_start))
@@ -1719,7 +1719,7 @@ fn overlay(this: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
             |t, v| t.settings.overlay.corner = ["top-left", "top-right", "bottom-left", "bottom-right"][v as usize].into(),
         )))
         .child(div().pt(px(6.)).child(button("ov-test", "Show a test notice").on_click(cx.listener(|this, _, _, _| {
-            this.overlay.clip("Clip saved", "This is how notices look", "0:30");
+            this.overlay.clip("Clip Saved", "This is how notices look", "0:30");
         }))));
     let mut inj = group("In-game overlay").child(switch(
         "ov-inject",

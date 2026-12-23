@@ -1,7 +1,8 @@
 //! In-game notices ("Clip saved", "Bookmarked"), shown two ways:
 //!
 //! 1. A click-through, never-focused, topmost layered window drawn with GDI
-//!    (works over borderless games, safe with every anti-cheat).
+//!    (over windowed and borderless games, and full-screen ones Windows
+//!    composes, which is most; safe with every anti-cheat).
 //! 2. Optionally, inside the game itself through `luma_hook.dll` (a DirectX 11
 //!    Present hook). Luma only injects it into games on the user's allow list
 //!    that have no anti-cheat, and never while an anti-cheat process runs.
@@ -10,9 +11,11 @@
 //! A notice is one of three styles: a clip card (thumbnail, length, title,
 //! detail), a plain card (title and detail), or a small pill ("Bookmarked").
 //! Cards have a bar inside them, under the text, that empties until the notice goes away.
+//! Notices slide in from the side of the screen (or of the game's window)
+//! they're on, and out again.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,8 +66,6 @@ pub struct Notice {
 
 pub enum Command {
     Show(Notice),
-    /// The notice with this id has news: shown in its place, or anew if it's gone.
-    Update(Notice),
     /// The thumbnail for the clip notice with this id is ready.
     Thumb(u64, PathBuf),
     Corner(u32),
@@ -117,6 +118,16 @@ pub fn corner_index(name: &str) -> u32 {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The game being played (its process id, 0 for none): notices go in the
+/// corner of its window while it's in front.
+pub static GAME_PID: AtomicU32 = AtomicU32::new(0);
+
+/// How long a notice stays.
+const STAYS_MS: u64 = 3000;
+
+/// Notices slide in and out (off with Luma's animations: they only fade).
+pub static SLIDE: AtomicBool = AtomicBool::new(true);
+
 impl Overlay {
     pub fn start(window_enabled: bool, corner: u32) -> Overlay {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -138,7 +149,7 @@ impl Overlay {
     }
 
     pub fn toast(&self, title: impl Into<String>, detail: impl Into<String>) {
-        self.show(title.into(), detail.into(), Style::Plain, 3000);
+        self.show(title.into(), detail.into(), Style::Plain, STAYS_MS);
     }
 
     /// Something to do something about: up for longer.
@@ -148,12 +159,7 @@ impl Overlay {
 
     /// A saved clip. Returns the notice's id, for `thumb`.
     pub fn clip(&self, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) -> u64 {
-        self.show(title.into(), detail.into(), Style::Clip { length: length.into() }, 4000)
-    }
-
-    /// What became of a notice from `clip`.
-    pub fn clip_update(&self, id: u64, title: impl Into<String>, detail: impl Into<String>, length: impl Into<String>) {
-        self.send(Command::Update(Notice { id, title: title.into(), detail: detail.into(), style: Style::Clip { length: length.into() }, ms: 4000 }));
+        self.show(title.into(), detail.into(), Style::Clip { length: length.into() }, STAYS_MS)
     }
 
     pub fn thumb(&self, id: u64, path: PathBuf) {
@@ -461,7 +467,7 @@ fn draw(n: &Notice, thumb: Option<&image::RgbImage>, s: f32) -> Drawn {
     if n.style == Style::Pill {
         let probe = Text::new(1, 1);
         let tw = probe.measure(&n.title, u(12.0), Face::Bold);
-        let (w, h) = ((u(12.0 + 12.0 + 8.0 + 14.0) + tw).ceil().min(MAX_W as f32) as u32, u(32.0).ceil() as u32);
+        let (w, h) = ((u(12.0 + 12.0 + 8.0 + 14.0) + tw).ceil().min((MAX_W - MARGIN) as f32) as u32, u(32.0).ceil() as u32);
         let mut pic = Picture::new(w, h);
         pic.rrect(0.0, 0.0, w as f32, h as f32, h as f32 / 2.0, INK, 0.8);
         pic.icon(&BOOKMARK, u(12.0), (h as f32 - u(12.0)) / 2.0, u(12.0), GOLD);
@@ -612,17 +618,50 @@ fn create_window() -> HWND {
     }
 }
 
-/// Where a `w`×`h` notice goes: the corner of the monitor the foreground window is on.
+/// The space between a notice and the side of the screen. It's part of the
+/// picture that's shown, so a notice sliding in is cut off at the edge
+/// (and never crosses the monitor beside it).
+const MARGIN: u32 = 24;
+
+/// Where a notice's picture (`w`×`h`, see `slid`) goes: the corner of the
+/// game's window while it's in front, else of the monitor in use.
 fn place(w: u32, h: u32, corner: u32) -> POINT {
-    let fg = unsafe { GetForegroundWindow() };
-    let (mx, my, mw, mh) = crate::win::monitor_rect_of(fg as isize);
-    let margin = 24;
-    let x = if corner % 2 == 1 { mx + mw - w as i32 - margin } else { mx + margin };
-    let y = if corner >= 2 { my + mh - h as i32 - margin - 40 } else { my + margin };
+    let fg = crate::win::foreground();
+    let pid = GAME_PID.load(Ordering::Relaxed);
+    let (w, h, margin) = (w as i32, h as i32, MARGIN as i32);
+    let (ax, ay, aw, ah) = (pid != 0 && crate::win::window_pid(fg) == pid)
+        .then(|| crate::win::client_area(fg))
+        .flatten()
+        // (Too small to hold it: the monitor's corner.)
+        .filter(|a| a.2 >= w + margin && a.3 >= h + 2 * margin + 40)
+        .unwrap_or_else(|| crate::win::monitor_rect_of(fg));
+    let x = if corner % 2 == 1 { ax + aw - w } else { ax };
+    let y = if corner >= 2 { ay + ah - h - margin - 40 } else { ay + margin };
     POINT { x, y }
 }
 
-/// Puts the picture on screen at `pos`. `raise`: also bring the window to the top (first frame).
+/// The notice `shown` of the way in from its side (0 out of sight, 1 in
+/// place), in a picture that reaches to that side.
+fn slid(pic: &Picture, corner: u32, shown: f32) -> Picture {
+    let mut out = Picture::new(pic.w + MARGIN, pic.h);
+    let away = ((1.0 - shown) * out.w as f32).round() as i32;
+    let x = if corner % 2 == 1 { away } else { MARGIN as i32 - away };
+    // The part of each row that's in the picture.
+    let from = (-x).clamp(0, pic.w as i32) as usize;
+    let to = (out.w as i32 - x).clamp(0, pic.w as i32) as usize;
+    if from >= to {
+        return out;
+    }
+    let at = (x + from as i32) as usize;
+    for y in 0..pic.h as usize {
+        let (src, dst) = (y * pic.w as usize, y * out.w as usize);
+        out.px[(dst + at) * 4..(dst + at + to - from) * 4].copy_from_slice(&pic.px[(src + from) * 4..(src + to) * 4]);
+    }
+    out
+}
+
+/// Puts the picture on screen at `pos`. `raise`: also bring the window to the
+/// top (never to the front: the game keeps the keyboard and mouse).
 fn show_layered(hwnd: HWND, pic: &Picture, pos: POINT, raise: bool) {
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
@@ -664,11 +703,26 @@ struct Live {
     pos: POINT,
     shown: Instant,
     until: Instant,
-    raised: bool,
+    /// When its window was last brought to the top.
+    raised: Option<Instant>,
 }
 
+/// How long a notice takes to slide in and out, and to fade when it doesn't slide.
+const SLIDE_IN: f32 = 0.32;
+const SLIDE_OUT: f32 = 0.26;
 const FADE_IN: f32 = 0.15;
 const FADE_OUT: f32 = 0.3;
+
+/// How often a notice is brought to the top again, and put back in its
+/// corner: a game can put itself on top too, or be moved.
+const RAISE_EVERY: Duration = Duration::from_millis(250);
+
+/// How far in a notice is (0 to 1) `gone` seconds after it came, with `rest` left.
+fn slide_at(gone: f32, rest: f32) -> f32 {
+    let into = 1.0 - (1.0 - (gone / SLIDE_IN).clamp(0.0, 1.0)).powi(3);
+    let out = 1.0 - (1.0 - (rest / SLIDE_OUT).clamp(0.0, 1.0)).powi(3);
+    into.min(out)
+}
 
 fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_enabled: bool, mut corner: u32) {
     let hwnd = create_window();
@@ -687,19 +741,12 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
         let mut disconnected = false;
         loop {
             match rx.try_recv() {
-                Ok(Command::Update(n)) if live.as_ref().is_some_and(|l| l.notice.id == n.id) => {
-                    let l = live.as_mut().unwrap();
-                    l.drawn = draw(&n, None, l.scale);
-                    l.pos = place(l.drawn.pic.w, l.drawn.pic.h, corner);
-                    l.until = Instant::now() + Duration::from_millis(n.ms);
-                    l.notice = n;
-                }
-                Ok(Command::Show(n) | Command::Update(n)) => {
+                Ok(Command::Show(n)) => {
                     let s = scale();
                     let drawn = draw(&n, None, s);
-                    let pos = place(drawn.pic.w, drawn.pic.h, corner);
+                    let pos = place(drawn.pic.w + MARGIN, drawn.pic.h, corner);
                     let now = Instant::now();
-                    live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: false });
+                    live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: None });
                 }
                 Ok(Command::Thumb(id, path)) => {
                     if let Some(l) = live.as_mut().filter(|l| l.notice.id == id) {
@@ -729,6 +776,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
         if shared.is_none() && SHARED_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
             shared = Shared::open();
         }
+        let mut moving = false;
         if let Some(l) = live.as_mut() {
             let now = Instant::now();
             if now >= l.until {
@@ -741,11 +789,22 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
                 let total = (l.until - l.shown).as_secs_f32();
                 let gone = (now - l.shown).as_secs_f32();
                 let rest = total - gone;
-                let alpha = (gone / FADE_IN).min(rest / FADE_OUT).clamp(0.0, 1.0);
-                let pic = frame(&l.drawn, rest / total, alpha);
+                let slide = SLIDE.load(Ordering::Relaxed);
+                let (shown, alpha) = if slide {
+                    let shown = slide_at(gone, rest);
+                    (shown, (shown * 2.0).min(1.0))
+                } else {
+                    (1.0, (gone / FADE_IN).min(rest / FADE_OUT).clamp(0.0, 1.0))
+                };
+                moving = slide && (gone < SLIDE_IN || rest < SLIDE_OUT);
+                let pic = slid(&frame(&l.drawn, rest / total, alpha), corner, shown);
                 if window_enabled && !hwnd.is_null() {
-                    show_layered(hwnd, &pic, l.pos, !l.raised);
-                    l.raised = true;
+                    let raise = l.raised.is_none_or(|t| t.elapsed() >= RAISE_EVERY);
+                    if raise {
+                        l.pos = place(pic.w, pic.h, corner);
+                        l.raised = Some(now);
+                    }
+                    show_layered(hwnd, &pic, l.pos, raise);
                 }
                 if let Some(s) = &shared {
                     s.write(Some(&pic), corner);
@@ -753,7 +812,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
             }
         }
         // Sleep until a command, window message, or next animation frame (0 wakeups/sec idle).
-        let wait = if live.is_some() { 33 } else { INFINITE };
+        let wait = if moving { 8 } else if live.is_some() { 33 } else { INFINITE };
         unsafe { MsgWaitForMultipleObjects(1, &wake.0, 0, wait, QS_ALLINPUT) };
     }
     unsafe { DestroyWindow(hwnd) };
@@ -880,4 +939,43 @@ pub fn inject(pid: u32) -> anyhow::Result<()> {
     }
     injected.push(pid);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 10×1 picture of one colour.
+    fn strip() -> Picture {
+        Picture { w: 10, h: 1, px: vec![255; 40] }
+    }
+
+    /// Where its pixels are: (first, how many).
+    fn lit(p: &Picture) -> (usize, usize) {
+        let on: Vec<usize> = (0..p.w as usize).filter(|x| p.px[x * 4] > 0).collect();
+        (on.first().copied().unwrap_or(0), on.len())
+    }
+
+    #[test]
+    fn slides_in_from_its_side() {
+        let m = MARGIN as usize;
+        // In place: the margin between it and the side.
+        assert_eq!(lit(&slid(&strip(), 1, 1.0)), (0, 10));
+        assert_eq!(lit(&slid(&strip(), 0, 1.0)), (m, 10));
+        // Out of sight.
+        assert_eq!(lit(&slid(&strip(), 1, 0.0)).1, 0);
+        assert_eq!(lit(&slid(&strip(), 0, 0.0)).1, 0);
+        // Part of the way: against the side it comes from.
+        let part = 4.0 / (m as f32 + 10.0);
+        assert_eq!(lit(&slid(&strip(), 3, part)), (m + 6, 4));
+        assert_eq!(lit(&slid(&strip(), 2, part)), (0, 4));
+    }
+
+    #[test]
+    fn slide_starts_out_and_ends_out() {
+        assert_eq!(slide_at(0.0, 4.0), 0.0);
+        assert_eq!(slide_at(SLIDE_IN, 3.0), 1.0);
+        assert_eq!(slide_at(4.0, 0.0), 0.0);
+        assert!(slide_at(0.05, 4.0) > 0.3);
+    }
 }
