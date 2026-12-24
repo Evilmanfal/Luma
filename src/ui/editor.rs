@@ -647,9 +647,7 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
-        if let Some((task, _)) = self.export.take() {
-            task.cancel.store(true, Ordering::Relaxed);
-        }
+        // (An export that's running goes on: watching another clip must not stop it.)
     }
 }
 
