@@ -63,6 +63,12 @@ nav .links a:hover{color:var(--text)}
 .btn{display:inline-flex;align-items:center;gap:10px;font-weight:700;border-radius:999px;padding:12px 22px;background:var(--accent);color:#0a0a0b;
   position:relative;overflow:hidden;transition:transform .2s,box-shadow .3s,background-color .8s;box-shadow:0 0 0 0 var(--accent)}
 .btn:hover{transform:translateY(-2px);box-shadow:0 10px 40px -8px var(--accent)}
+.btn.magnet{will-change:transform;transition:box-shadow .3s,background-color .8s}
+.btn.magnet:hover{transform:none}
+.btn.magnet .mag-in{display:inline-flex;align-items:center;gap:10px;will-change:transform;pointer-events:none}
+.hero-sublink{font-size:13.5px;color:var(--muted);opacity:0;animation:fade 1s 1.35s forwards}
+.hero-sublink a{color:var(--soft);text-decoration:underline;text-underline-offset:3px}
+.hero-sublink a:hover{color:var(--text)}
 .btn::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,#fff8 50%,transparent 70%);translate:-120% 0;transition:translate .7s}
 .btn:hover::after{translate:120% 0}
 .btn.small{padding:9px 16px;font-size:14px}
@@ -224,6 +230,23 @@ h2 em{font-style:normal;color:var(--muted)}
 .tcard.more h4{line-height:1.1}
 .tcard.more p{margin-top:12px;color:var(--soft);font-size:15px}
 
+/* compare */
+.compare{padding:140px 0}
+.cmp-box{position:relative;margin-top:56px;border-radius:24px;background:var(--panel);border:1px solid var(--border);overflow:hidden;transition:border-color .3s}
+.cmp-box::before{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(520px circle at var(--cx,50%) var(--cy,50%),color-mix(in srgb,var(--accent) 14%,transparent),transparent 55%);opacity:0;transition:opacity .3s}
+.cmp-box:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+.cmp-box:hover::before{opacity:1}
+.cmp-scroll{overflow-x:auto;position:relative}
+.cmp-table{width:100%;border-collapse:collapse;text-align:left;font-size:15px}
+.cmp-table th,.cmp-table td{padding:20px 26px;border-bottom:1px solid var(--line)}
+.cmp-table tbody tr:last-child td{border-bottom:none}
+.cmp-table th{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);background:color-mix(in srgb,var(--surface) 60%,transparent)}
+.cmp-table th.luma-col{color:var(--accent)}
+.cmp-table td:first-child{font-weight:700;color:var(--text)}
+.cmp-table td{color:var(--soft)}
+.cmp-table td.luma-col{color:var(--text);font-weight:700;background:color-mix(in srgb,var(--accent) 7%,transparent)}
+.cmp-table td.luma-col i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:10px;vertical-align:middle;box-shadow:0 0 10px var(--accent)}
+
 /* final */
 .final{min-height:100svh;display:grid;place-items:center;text-align:center;padding:120px 24px;overflow:hidden;isolation:isolate}
 .final h2{font-size:clamp(56px,12vw,180px);text-shadow:0 4px 40px #0a0a0b}
@@ -300,8 +323,8 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
 
 <nav id="nav">
   <a class="brand" href="#top"><img src="assets/luma.png" alt="">Luma</a>
-  <div class="links"><a href="#buffer">How it works</a><a href="#features">Features</a><a href="#themes">Themes</a></div>
-  <a class="btn small" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe">Download</a>
+  <div class="links"><a href="#buffer">How it works</a><a href="#features">Features</a><a href="#themes">Themes</a><a href="#compare">Compare</a></div>
+  <a class="btn small magnet" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe"><span class="mag-in">Download</span></a>
 </nav>
 
 <header class="hero" id="top">
@@ -329,9 +352,9 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
     <h1><span class="w"><span>Clip</span></span> <span class="w"><span style="animation-delay:.08s">the</span></span><br><span class="w"><span class="grad" style="animation-delay:.16s">moment.</span></span></h1>
     <p class="lede">Luma is a game clipping app for Windows, written in Rust. It's always recording on your GPU, so when something wild happens you hit <kbd>F8</kbd> and it's saved.</p>
     <div class="cta">
-      <a class="btn" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe">Download for Windows <span>→</span></a>
-      <a class="btn ghost" href="https://github.com/Evilmanfal/Luma">View on GitHub</a>
+      <a class="btn magnet" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe"><span class="mag-in">Download for Windows <span>→</span></span></a>
     </div>
+    <p class="hero-sublink">Windows 10 &amp; 11 · MIT open source · <a href="https://github.com/Evilmanfal/Luma">View on GitHub</a></p>
   </div>
   <div class="scroll-hint">SCROLL</div>
 </header>
@@ -403,6 +426,64 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
   </div>
 </section>
 
+<section class="compare" id="compare">
+  <div class="wrap">
+    <div class="reveal"><div class="eyebrow">Compare</div><h2>Built in Rust.<br><em>Keep your clips, drop the bloat.</em></h2></div>
+    <div class="cmp-box reveal" id="cmpBox">
+      <div class="cmp-scroll">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th class="luma-col">Luma</th>
+              <th>Popular clipping apps</th>
+              <th>OBS Studio</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Account required</td>
+              <td class="luma-col"><i></i>None (local by default)</td>
+              <td>Usually required</td>
+              <td>None</td>
+            </tr>
+            <tr>
+              <td>Built-in editor &amp; local AI captions</td>
+              <td class="luma-col"><i></i>Included (runs on your PC)</td>
+              <td>Cloud / paid tiers</td>
+              <td>External editor needed</td>
+            </tr>
+            <tr>
+              <td>Separate game &amp; mic tracks</td>
+              <td class="luma-col"><i></i>Out of the box</td>
+              <td>Usually built in</td>
+              <td>Manual audio routing</td>
+            </tr>
+            <tr>
+              <td>GPU hardware encoding</td>
+              <td class="luma-col"><i></i>NVENC, AMF &amp; QuickSync</td>
+              <td>NVENC, AMF &amp; QuickSync</td>
+              <td>NVENC, AMF &amp; QuickSync</td>
+            </tr>
+            <tr>
+              <td>Themes &amp; customization</td>
+              <td class="luma-col"><i></i>14+ themes &amp; theme creator</td>
+              <td>Limited</td>
+              <td>Basic UI themes</td>
+            </tr>
+            <tr>
+              <td>Portable single-EXE mode</td>
+              <td class="luma-col"><i></i>Yes (MIT open source)</td>
+              <td>No</td>
+              <td>ZIP archive</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="final">
   <div class="app" id="app" aria-hidden="true">
     <div class="bar">
@@ -439,7 +520,7 @@ footer{border-top:1px solid var(--line);padding:32px 24px;color:var(--muted);fon
     <div class="eyebrow">Free · MIT licensed</div>
     <h2>Never miss<br>a play again.</h2>
     <div class="cta" style="margin-top:40px;opacity:1;animation:none">
-      <a class="btn" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe">Get Luma <span>→</span></a>
+      <a class="btn magnet" href="https://github.com/Evilmanfal/Luma/releases/latest/download/Luma-Setup.exe"><span class="mag-in">Get Luma <span>→</span></span></a>
     </div>
     <small>Windows 10 &amp; 11 · Luma-Setup.exe or <a href="https://github.com/Evilmanfal/Luma/releases/latest/download/luma.exe" style="text-decoration:underline">portable luma.exe</a></small>
   </div>
@@ -519,6 +600,39 @@ document.querySelectorAll('.tilt').forEach(c => {
   });
   c.addEventListener('pointerleave', () => { tx = ty = 0; on = false; if (!raf) raf = requestAnimationFrame(step); });
 });
+
+/* compare card spotlight */
+const cmpBox = $('#cmpBox');
+if (cmpBox){
+  cmpBox.addEventListener('pointermove', e => {
+    const r = cmpBox.getBoundingClientRect();
+    cmpBox.style.setProperty('--cx', ((e.clientX - r.left)/r.width)*100 + '%');
+    cmpBox.style.setProperty('--cy', ((e.clientY - r.top)/r.height)*100 + '%');
+  });
+}
+
+/* magnetic download buttons */
+if (!reduce){
+  document.querySelectorAll('.magnet').forEach(btn => {
+    const inner = btn.querySelector('.mag-in');
+    let tx = 0, ty = 0, x = 0, y = 0, on = false, raf = 0;
+    const strength = btn.classList.contains('small') ? 10 : 18;
+    const step = () => {
+      x += (tx - x) * .18; y += (ty - y) * .18;
+      btn.style.transform = `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0)`;
+      if (inner) inner.style.transform = `translate3d(${(x*.35).toFixed(2)}px,${(y*.35).toFixed(2)}px,0)`;
+      raf = (Math.abs(tx - x) + Math.abs(ty - y) > .08 || on) ? requestAnimationFrame(step) : 0;
+      if (!raf && !on){ btn.style.transform = ''; if (inner) inner.style.transform = ''; }
+    };
+    btn.addEventListener('pointermove', e => {
+      const r = btn.getBoundingClientRect();
+      tx = ((e.clientX - r.left)/r.width - .5) * strength * 2;
+      ty = ((e.clientY - r.top)/r.height - .5) * strength * 2;
+      on = true; if (!raf) raf = requestAnimationFrame(step);
+    });
+    btn.addEventListener('pointerleave', () => { tx = ty = 0; on = false; if (!raf) raf = requestAnimationFrame(step); });
+  });
+}
 
 /* waveforms */
 ['#wave1','#wave2'].forEach(id => $(id).innerHTML = Array.from({length: 48}, (_, i) => `<i style="--i:${(i*7)%23}"></i>`).join(''));
@@ -699,15 +813,41 @@ function frame(){
 
   // themes rail
   const tp = clamp01((y - L.tTop) / L.tLen);
-  // Each card rests under the heading for a while, then glides to the next.
-  const raw = tp * (themes.length - 1);
-  const i = Math.min(themes.length - 1, Math.floor(raw)), f = raw - i;
-  const k = clamp01((f - .35) / .5), pos = i + k * k * (3 - 2 * k);
+  const pos = tp * (themes.length - 1);
   rail.style.transform = `translate3d(${-pos * L.step}px,0,0)`;
   const mid = y + vh * .5;
   if (mid > L.tTop && mid < L.tTop + L.tH) applyTheme(Math.round(pos));
   else resetTheme();
 }
+
+/* theme rail wheel stepping: one scroll notch moves straight to the next theme */
+let wheelCool = 0, wheelAccum = 0, wheelResetT = 0;
+const themeStopY = i => L.tTop + (i / (themes.length - 1)) * L.tLen;
+addEventListener('wheel', e => {
+  if (reduce || e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  const y = scrollY;
+  if (y < L.tTop - 2 || y > L.tTop + L.tLen + 2) { wheelAccum = 0; return; }
+  const dir = Math.sign(e.deltaY);
+  if (!dir) return;
+
+  const cur = Math.round(clamp01((y - L.tTop) / L.tLen) * (themes.length - 1));
+  const next = cur + dir;
+  if (next < 0 || next >= themes.length) { wheelAccum = 0; return; }
+
+  e.preventDefault();
+  const now = performance.now();
+  if (now < wheelCool) return;
+  wheelAccum += e.deltaY;
+  clearTimeout(wheelResetT);
+  wheelResetT = setTimeout(() => { wheelAccum = 0; }, 140);
+  const isDiscrete = e.deltaMode === 1 || Math.abs(e.deltaY) >= 40;
+  if (!isDiscrete && Math.abs(wheelAccum) < 40) return;
+
+  wheelAccum = 0;
+  wheelCool = now + 260;
+  scrollTo({ top: themeStopY(next), behavior: 'instant' });
+  kick();
+}, { passive: false });
 
 /* one loop: ease sy toward scrollY with a time-based damping, stop when there */
 let raf = 0, lastT = 0, lastY = scrollY;
