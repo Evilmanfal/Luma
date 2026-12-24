@@ -99,9 +99,6 @@ pub struct Seen {
     pub current: Option<(u32, bool)>,
     /// The game being recorded isn't running any more.
     pub closed: bool,
-    /// The game in front has the screen to itself, with Windows' fullscreen
-    /// optimizations turned off: its .exe (see fso.rs).
-    pub exclusive_off: Option<String>,
 }
 
 /// Looks for a game, and at how the one being recorded (`current`) is doing.
@@ -120,8 +117,7 @@ pub fn look(custom: &[(String, String)], unknown: bool, current: Option<u32>) ->
         (pid, has_win)
     });
     let closed = current.is_some_and(|(pid, window)| !window && !procs.iter().any(|p| p.pid == pid));
-    let exclusive_off = game.as_ref().filter(|_| front && crate::fso::exclusive()).and_then(|g| win::process_path(g.pid)).filter(|p| crate::fso::is_off(p));
-    Seen { game, front, current, closed, exclusive_off }
+    Seen { game, front, current, closed }
 }
 
 /// How long the replay buffer is kept, on hold, once its game has closed (or
@@ -374,7 +370,7 @@ mod hold_tests {
     }
 
     fn seen(game: Option<RunningGame>, front: bool, current: u32, window: bool) -> Seen {
-        Seen { game, front, current: Some((current, window)), closed: false, exclusive_off: None }
+        Seen { game, front, current: Some((current, window)), closed: false }
     }
 
     fn pid(g: &Option<RunningGame>) -> Option<u32> {

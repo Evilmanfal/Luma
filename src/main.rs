@@ -10,7 +10,6 @@ mod capture;
 mod discord;
 mod events;
 mod folders;
-mod fso;
 mod games;
 mod hotkeys;
 mod installer;
@@ -570,12 +569,6 @@ fn main() {
         println!("--- Settings > Games lists ({} ms):", t.elapsed().as_millis());
         for n in list.iter() {
             println!("{n}");
-        }
-        let t = std::time::Instant::now();
-        let exes = launchers::exes_on_this_pc();
-        println!("--- Their .exe files ({} ms):", t.elapsed().as_millis());
-        for (n, exes) in exes {
-            println!("{n}	fullscreen optimizations {}	{}", if exes.iter().any(|e| fso::is_off(e)) { "off" } else { "on" }, exes.join("	"));
         }
         return;
     }
