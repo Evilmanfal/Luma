@@ -1,18 +1,26 @@
-//! The custom theme's colours and the picker for them.
+//! The custom theme's editor: a window over the page with a small Luma in
+//! the colours on the left, and the colours to change on the right.
 
 use super::*;
+use crate::ui::theme::{self, radius, CUSTOM_KEY, ROLES, THEMES};
+use gpui::relative;
 
-/// The colour picker open under one role of the custom theme.
-#[derive(Clone)]
-pub struct ColorPick {
-    pub(super) role: usize,
-    /// Hue, saturation and brightness, 0 to 1.
-    pub(super) h: f32,
-    pub(super) s: f32,
-    pub(super) v: f32,
-    pub(super) hex: gpui::Entity<TextInput>,
+/// The custom theme being edited. Luma itself keeps its theme until Save, so
+/// the editor stays readable whatever the colours are.
+pub struct ThemeEdit {
+    /// In `ROLES` order.
+    colors: [u32; 15],
+    /// The colour being changed.
+    role: usize,
+    /// Its hue, saturation and brightness, 0 to 1.
+    h: f32,
+    s: f32,
+    v: f32,
+    hex: gpui::Entity<TextInput>,
     /// The square or the hue bar is being dragged.
     drag: Option<PickPart>,
+    /// The colours were replaced: the picker has to catch up.
+    stale: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,9 +34,8 @@ thread_local! {
     static PICK_BOUNDS: RefCell<[Option<gpui::Bounds<Pixels>>; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// The picker's square and hue bar size.
-const PICK_W: f32 = 260.;
-const PICK_H: f32 = 160.;
+/// The accent's place in ROLES: the first colour to change.
+const ACCENT_ROLE: usize = 10;
 
 /// A colour as it is (not swapped for the theme's, like `rgb`).
 fn raw(c: u32) -> gpui::Rgba {
@@ -79,299 +86,140 @@ fn parse_hex(text: &str) -> Option<u32> {
     u32::from_str_radix(&t, 16).ok()
 }
 
-/// The custom theme's part of Look: a way in from another theme, or the
-/// editor when Custom is picked.
-pub(super) fn custom_theme(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
-    if this.settings.app.theme != crate::ui::theme::CUSTOM_KEY {
-        // Start a custom theme from the one in use.
-        return div().child(setting_row("Make your own", "Start from this theme's colours and change any of them").child(button("custom-make", "Customize").on_click(cx.listener(|this, _, _, cx| {
-            let current = this.settings.app.theme.clone();
-            if let Some(t) = crate::ui::theme::find(&current) {
-                this.settings.app.custom_theme = t.colors();
-            }
-            this.settings.app.theme = crate::ui::theme::CUSTOM_KEY.to_string();
-            this.color_pick = None;
-            // Just made: open, ready to change.
-            this.custom_theme_open = true;
-            this.save_settings(cx);
-        }))));
+/// The custom theme's row in Look: its colours, and the button to the editor.
+pub(super) fn custom_theme(this: &AppView, cx: &mut Context<AppView>) -> Div {
+    let on = this.settings.app.theme == CUSTOM_KEY;
+    let (label, hint) = if on { ("Your theme", "Change any of its 15 colours") } else { ("Make your own", "Start from this theme's colours and change any of them") };
+    let mut right = div().flex().items_center().gap(px(12.));
+    if on {
+        let strip = div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(rgba(0xf4f1ec26));
+        right = right.child(this.settings.app.custom_theme.iter().fold(strip, |d, c| d.child(div().w(px(10.)).h(px(18.)).bg(raw(*c)))));
     }
-    note_pick_closed(this);
-    let colors = this.settings.app.custom_theme;
-    // One row that folds the editor away: a strip of the 15 colours, and a
-    // chevron. Click it to show or hide the colours.
-    let open_all = this.custom_theme_open;
-    let mut strip = div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(rgba(0xf4f1ec26));
-    for c in colors {
-        strip = strip.child(div().w(px(10.)).h(px(18.)).bg(raw(c)));
-    }
-    // The fold's last click, while it's still moving: (opening, click number).
-    let moving = FOLD.with(|f| f.get()).filter(|f| ANIMATE.get() && f.2.elapsed() < Duration::from_millis(FOLD_MS + 60)).map(|f| (f.0, f.1));
-    // The arrow points down when folded and turns to point up when open.
-    let arrow = crate::ui::icons::icon("chevron-down", 14., rgb(MUTED));
-    let arrow: AnyElement = match moving {
-        Some((opening, n)) => arrow
-            .with_animation(SharedString::from(format!("fold-arrow-{n}")), anim(FOLD_MS), move |a, t| {
-                let p = if opening { ease_out(t) } else { 1. - ease_out(t) };
-                a.with_transformation(gpui::Transformation::rotate(gpui::radians(p * std::f32::consts::PI)))
-            })
-            .into_any_element(),
-        None if open_all => arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))).into_any_element(),
-        None => arrow.into_any_element(),
-    };
-    let fold = setting_row("Colours", if open_all { "Pick any colour to change it; the whole app follows as you go" } else { "Your theme's 15 colours: click to change them" })
-        .id("custom-fold")
-        .cursor_pointer()
-        .child(div().flex().items_center().gap(px(10.)).child(strip).child(arrow))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.custom_theme_open = !this.custom_theme_open;
-            let opening = this.custom_theme_open;
-            FOLD.with(|f| {
-                let n = f.get().map(|f| f.1 + 1).unwrap_or(0);
-                f.set(Some((opening, n, Instant::now())));
-            });
-            if !opening && this.color_pick.take().is_some() {
-                this.save_settings(cx);
-            }
-            cx.notify();
-        }));
-    // Folded (and not still folding shut): just the row.
-    if !open_all && !matches!(moving, Some((false, _))) {
-        return div().child(fold);
-    }
-    let mut opts: Vec<(String, String)> = vec![("Pick a theme".to_string(), String::new())];
-    opts.extend(crate::ui::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
-    let mut block = div().flex().flex_col().child(setting_row("Start from", "Copy a theme's colours, then change any of them").child(dropdown(this, "custom-from", &String::new(), opts, cx, |t, key| {
-        if let Some(th) = crate::ui::theme::THEMES.iter().find(|th| th.key == key) {
-            t.settings.app.custom_theme = th.colors();
-            t.color_pick = None;
-        }
-    })));
-    for (k, (label, hint, _)) in crate::ui::theme::ROLES.iter().enumerate() {
-        let c = colors[k];
-        let open = this.color_pick.as_ref().is_some_and(|p| p.role == k);
-        let swatch = div()
-            .id(SharedString::from(format!("swatch-{k}")))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(36.))
-            .pl(px(6.))
-            .pr(px(12.))
-            .rounded(px(10.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(if open { ACCENT } else { BORDER }))
-            .cursor_pointer()
-            .hover(|s| s.border_color(rgb(MUTED)))
-            .child(div().size(px(24.)).rounded(px(6.)).bg(raw(c)).border_1().border_color(rgba(0xf4f1ec26)))
-            .child(div().w(px(64.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("#{c:06X}")))
-            .on_click(cx.listener(move |this, _, window, cx| toggle_pick(this, k, window, cx)));
-        block = block.child(setting_row(*label, hint).child(swatch));
-        // Just closed: drawn once more, shrinking shut and fading out.
-        let closing = PICK_CLOSING.with(|c| c.borrow().clone()).filter(|c| ANIMATE.get() && c.0.role == k && c.2.elapsed() < Duration::from_millis(PICK_OPEN_MS + 60));
-        if let (false, Some((ghost, n, _))) = (open, closing) {
-            let live = std::mem::replace(&mut this.color_pick, Some(ghost));
-            let panel = picker(this, cx);
-            this.color_pick = live;
-            // A plain wrapper is what shrinks: the panel's own padding and
-            // margins couldn't shrink below themselves, which left a gap.
-            block = block.child(
-                div()
-                    .overflow_hidden()
-                    .child(panel)
-                    .with_animation(SharedString::from(format!("pick-close-{n}")), anim(PICK_OPEN_MS), |d, t| {
-                        let p = 1. - ease_out(t);
-                        d.max_h(px(PICK_REAL_H.get() * p)).opacity(p)
-                    }),
-            );
-        }
-        if open {
-            let panel = picker(this, cx);
-            // Just opened: it grows open under its colour and fades in.
-            let opened = PICK_OPENED.with(|p| p.get()).filter(|p| ANIMATE.get() && p.0 == k && p.2.elapsed() < Duration::from_millis(PICK_OPEN_MS + 60));
-            block = block.child(match opened {
-                Some((_, n, _)) => div()
-                    .overflow_hidden()
-                    .child(panel)
-                    .with_animation(SharedString::from(format!("pick-open-{n}")), anim(PICK_OPEN_MS), |d, t| {
-                        // Open: no limit at all, so nothing is clipped or moves after.
-                        if t >= 1. {
-                            return d;
-                        }
-                        let e = ease_out(t);
-                        d.max_h(px(PICK_REAL_H.get() * e)).opacity(e)
-                    })
-                    .into_any_element(),
-                None => panel.into_any_element(),
-            });
-        }
-    }
-    // Opening or shutting: the colours slide (their height grows or shrinks,
-    // clipped) and fade.
-    let editor: AnyElement = match moving {
-        Some((opening, n)) => block
-            .overflow_hidden()
-            .with_animation(SharedString::from(format!("fold-body-{n}")), anim(FOLD_MS), move |d, t| {
-                let p = if opening { ease_out(t) } else { 1. - ease_out(t) };
-                d.max_h(px(FOLD_MAX_H * p)).opacity(p)
-            })
-            .into_any_element(),
-        None => block.into_any_element(),
-    };
-    div().flex().flex_col().child(fold).child(editor)
+    div().child(setting_row(label, hint).child(right.child(button("custom-edit", "Customize").on_click(cx.listener(|this, _, window, cx| open(this, window, cx))))))
 }
 
-/// How long a colour's picker takes to open or close.
-const PICK_OPEN_MS: u64 = 220;
-
-thread_local! {
-    /// The open picker's height with its margins, as last drawn (measured,
-    /// so the slide moves all the way and ends exactly at it); a close guess
-    /// before then.
-    static PICK_REAL_H: Cell<f32> = const { Cell::new(244.) };
-    /// The colour picker last opened: its colour, open number, when.
-    static PICK_OPENED: Cell<Option<(usize, u32, Instant)>> = const { Cell::new(None) };
-    /// The picker drawn last frame, to notice when it closes.
-    static PICK_SHOWN: RefCell<Option<ColorPick>> = const { RefCell::new(None) };
-    /// A picker that just closed: as it was, close number, when.
-    static PICK_CLOSING: RefCell<Option<(ColorPick, u32, Instant)>> = const { RefCell::new(None) };
+/// Opens the editor, on the theme in use.
+fn open(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
+    let app = &this.settings.app;
+    let colors = theme::find(&app.theme).map_or(app.custom_theme, |t| t.colors());
+    this.settings_menu = None;
+    let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", ""));
+    this.theme_edit = Some(ThemeEdit { colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, stale: false });
+    select(this, ACCENT_ROLE, window, cx);
 }
 
-/// Notices a picker closing since the last frame (however it closed: its
-/// colour clicked again, Done, Enter, another colour, Start from), so it's
-/// drawn shrinking shut.
-fn note_pick_closed(this: &AppView) {
-    let now = this.color_pick.clone();
-    let before = PICK_SHOWN.with(|p| p.replace(now.clone()));
-    if let Some(before) = before {
-        if now.as_ref().map(|p| p.role) != Some(before.role) {
-            PICK_CLOSING.with(|c| {
-                let n = c.borrow().as_ref().map(|c| c.1 + 1).unwrap_or(0);
-                *c.borrow_mut() = Some((before, n, Instant::now()));
-            });
-        }
-    }
+/// Closes the editor without keeping the changes.
+pub fn cancel_theme(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.theme_edit = None;
+    this.settings_menu = None;
+    cx.notify();
 }
 
-/// How long the custom theme's colours take to fold open or shut, and a
-/// height taller than they ever are (what the slide grows to).
-const FOLD_MS: u64 = 280;
-const FOLD_MAX_H: f32 = 1500.;
-
-thread_local! {
-    /// The custom theme's fold: opening or not, click number, when.
-    static FOLD: Cell<Option<(bool, u32, Instant)>> = const { Cell::new(None) };
+/// Esc: closes the open list first, then the editor.
+pub fn escape_theme(this: &mut AppView, cx: &mut Context<AppView>) {
+    if this.settings_menu.take().is_none() {
+        this.theme_edit = None;
+    }
+    cx.notify();
 }
 
-/// Opens the picker for role `k` (or closes it, if it's open).
-fn toggle_pick(this: &mut AppView, k: usize, window: &mut Window, cx: &mut Context<AppView>) {
-    let was = this.color_pick.take();
-    if was.is_some() {
-        this.save_settings(cx);
-    }
-    if was.is_some_and(|p| p.role == k) {
-        cx.notify();
-        return;
-    }
-    let c = this.settings.app.custom_theme[k];
-    let (h, s, v) = rgb_to_hsv(c);
+fn save(this: &mut AppView, cx: &mut Context<AppView>) {
+    let Some(d) = this.theme_edit.take() else { return };
+    this.settings_menu = None;
+    this.settings.app.custom_theme = d.colors;
+    this.settings.app.theme = CUSTOM_KEY.to_string();
+    this.save_settings(cx);
+}
+
+/// Puts the picker on colour `k`.
+fn select(this: &mut AppView, k: usize, window: &mut Window, cx: &mut Context<AppView>) {
+    let Some(d) = this.theme_edit.as_mut() else { return };
+    let c = d.colors[k];
     let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", &format!("#{c:06X}")).select_on_focus());
     // Typing a hex code: the colour changes as soon as it's a whole one.
     cx.subscribe_in(&hex, window, move |this, input, _: &Changed, _, cx| {
         // A kit's code typed as the background colour puts that kit on.
         if k == 0 {
-            if let Some(kit) = crate::ui::theme::kit_for(input.read(cx).text()) {
+            if let Some(kit) = theme::kit_for(input.read(cx).text()) {
+                this.theme_edit = None;
                 this.settings.app.theme = kit.key.to_string();
-                this.color_pick = None;
                 this.save_settings(cx);
                 this.notify(format!("Unlocked: {}", kit.name), true, cx);
                 return;
             }
         }
         let Some(c) = parse_hex(input.read(cx).text()) else { return };
-        if let Some(p) = this.color_pick.as_mut().filter(|p| p.role == k) {
-            let (h, s, v) = rgb_to_hsv(c);
-            // Keep the hue of greys and black (they have none of their own).
-            if s > 0. && v > 0. {
-                p.h = h;
-            }
-            p.s = s;
-            p.v = v;
+        let Some(d) = this.theme_edit.as_mut().filter(|d| d.role == k) else { return };
+        let (h, s, v) = rgb_to_hsv(c);
+        // Keep the hue of greys and black (they have none of their own).
+        if s > 0. && v > 0. {
+            d.h = h;
         }
-        this.settings.app.custom_theme[k] = c;
-        this.save_settings(cx);
+        (d.s, d.v) = (s, v);
+        d.colors[k] = c;
+        cx.notify();
     })
     .detach();
-    cx.subscribe_in(&hex, window, |this, _, _: &Submitted, _, cx| {
-        this.color_pick = None;
-        this.save_settings(cx);
-    })
-    .detach();
-    this.color_pick = Some(ColorPick { role: k, h, s, v, hex, drag: None });
-    PICK_OPENED.with(|p| {
-        let n = p.get().map(|p| p.1 + 1).unwrap_or(0);
-        p.set(Some((k, n, Instant::now())));
-    });
+    (d.h, d.s, d.v) = rgb_to_hsv(c);
+    (d.role, d.hex, d.drag) = (k, hex, None);
     cx.notify();
 }
 
 /// A picker point dragged to `pos`: the colour there, everywhere at once.
 fn pick_at(this: &mut AppView, pos: gpui::Point<Pixels>, cx: &mut Context<AppView>) {
-    let Some(p) = this.color_pick.as_mut() else { return };
-    let Some(part) = p.drag else { return };
+    let Some(d) = this.theme_edit.as_mut() else { return };
+    let Some(part) = d.drag else { return };
     let Some(b) = PICK_BOUNDS.with(|r| r.borrow()[part as usize]) else { return };
     let fx = (f32::from(pos.x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.);
     let fy = (f32::from(pos.y - b.origin.y) / f32::from(b.size.height).max(1.)).clamp(0., 1.);
     match part {
-        PickPart::Square => {
-            p.s = fx;
-            p.v = 1. - fy;
-        }
-        PickPart::Hue => p.h = fx.min(0.9999),
+        PickPart::Square => (d.s, d.v) = (fx, 1. - fy),
+        PickPart::Hue => d.h = fx.min(0.9999),
     }
-    let c = hsv_to_rgb(p.h, p.s, p.v);
-    let (k, hex) = (p.role, p.hex.clone());
-    this.settings.app.custom_theme[k] = c;
+    let c = hsv_to_rgb(d.h, d.s, d.v);
+    d.colors[d.role] = c;
+    let hex = d.hex.clone();
     hex.update(cx, |i, cx| i.set_text(&format!("#{c:06X}"), cx));
     cx.notify();
 }
 
-/// The colour picker: the square (saturation across, brightness up), the
-/// hue bar, and beside them the colour, its hex code and the buttons.
-pub(super) fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
-    let Some(p) = this.color_pick.as_ref() else { return div() };
-    let (h, s, v, k) = (p.h, p.s, p.v, p.role);
-    let color = hsv_to_rgb(h, s, v);
-    let hex = p.hex.clone();
-    let dragging = p.drag.is_some();
+/// The colour picker: the square (saturation across, brightness up), the hue
+/// bar, and under them the colour, its hex code and Luma's own colour.
+fn picker(d: &ThemeEdit, square_h: f32, cx: &mut Context<AppView>) -> Div {
+    let (h, s, v, k) = (d.h, d.s, d.v, d.role);
+    let color = d.colors[k];
+    let hex = d.hex.clone();
+    let dragging = d.drag.is_some();
     let measure = |part: PickPart| {
         canvas(move |b, _, _| PICK_BOUNDS.with(|r| r.borrow_mut()[part as usize] = Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
     };
     let start = |part: PickPart| {
         cx.listener(move |this: &mut AppView, e: &MouseDownEvent, _, cx| {
-            if let Some(p) = this.color_pick.as_mut() {
-                p.drag = Some(part);
+            if let Some(d) = this.theme_edit.as_mut() {
+                d.drag = Some(part);
             }
             pick_at(this, e.position, cx);
         })
     };
     let knob = |c: u32| div().absolute().size(px(14.)).rounded(px(99.)).border_2().border_color(raw(0xffffff)).bg(raw(c)).shadow_md();
+    let shade = |angle: f32, from: u32, to: u32| {
+        div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(gpui::linear_gradient(angle, gpui::linear_color_stop(gpui::rgba(from), 0.), gpui::linear_color_stop(gpui::rgba(to), 1.)))
+    };
     let square = div()
         .id("pick-square")
         .relative()
-        .w(px(PICK_W))
-        .h(px(PICK_H))
+        .w_full()
+        .h(px(square_h))
         .rounded(px(8.))
         .bg(raw(hsv_to_rgb(h, 1., 1.)))
         .cursor_pointer()
-        .child(div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(gpui::linear_gradient(90., gpui::linear_color_stop(gpui::rgba(0xffffffff), 0.), gpui::linear_color_stop(gpui::rgba(0xffffff00), 1.))))
-        .child(div().absolute().top_0().left_0().size_full().rounded(px(8.)).bg(gpui::linear_gradient(180., gpui::linear_color_stop(gpui::rgba(0x00000000), 0.), gpui::linear_color_stop(gpui::rgba(0x000000ff), 1.))))
-        .child(knob(color).left(px(s * PICK_W - 7.)).top(px((1. - v) * PICK_H - 7.)))
+        .child(shade(90., 0xffffffff, 0xffffff00))
+        .child(shade(180., 0x00000000, 0x000000ff))
+        .child(knob(color).left(relative(s)).ml(px(-7.)).top(relative(1. - v)).mt(px(-7.)))
         .child(measure(PickPart::Square))
         .on_mouse_down(MouseButton::Left, start(PickPart::Square));
     // The hue bar: six gradients (red, yellow, green, cyan, blue, magenta, red).
-    let mut bar = div().id("pick-hue").relative().flex().w(px(PICK_W)).h(px(14.)).cursor_pointer();
+    let mut bar = div().id("pick-hue").relative().flex().w_full().h(px(14.)).cursor_pointer();
     for i in 0..6 {
         let (a, b) = (hsv_to_rgb(i as f32 / 6., 1., 1.), hsv_to_rgb((i + 1) as f32 / 6. - 0.0001, 1., 1.));
         bar = bar.child(
@@ -384,7 +232,7 @@ pub(super) fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
         );
     }
     let bar = bar
-        .child(knob(hsv_to_rgb(h, 1., 1.)).top(px(0.)).left(px(h * PICK_W - 7.)))
+        .child(knob(hsv_to_rgb(h, 1., 1.)).top(px(0.)).left(relative(h)).ml(px(-7.)))
         .child(measure(PickPart::Hue))
         .on_mouse_down(MouseButton::Left, start(PickPart::Hue));
     // While dragging: follow the mouse anywhere in the window, until it's let go.
@@ -403,9 +251,9 @@ pub(super) fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
                 e.update(cx, |this, cx| {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         pick_at(this, ev.position, cx);
-                    } else if let Some(p) = this.color_pick.as_mut() {
-                        p.drag = None;
-                        this.save_settings(cx);
+                    } else if let Some(d) = this.theme_edit.as_mut() {
+                        d.drag = None;
+                        cx.notify();
                     }
                 });
             });
@@ -413,10 +261,8 @@ pub(super) fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
             window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
                 if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
                     e.update(cx, |this, cx| {
-                        if let Some(p) = this.color_pick.as_mut() {
-                            if p.drag.take().is_some() {
-                                this.save_settings(cx);
-                            }
+                        if this.theme_edit.as_mut().is_some_and(|d| d.drag.take().is_some()) {
+                            cx.notify();
                         }
                     });
                 }
@@ -425,56 +271,291 @@ pub(super) fn picker(this: &mut AppView, cx: &mut Context<AppView>) -> Div {
     )
     .absolute()
     .size_full();
-    let luma = crate::ui::theme::ROLES[k].2;
-    div()
-        .relative()
+    let typed = hex.clone();
+    let hex_box = field(hex).flex_1().min_w(px(0.)).cursor_text().on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        // A click on the box's padding puts the cursor in it too. Stopping
+        // the click here keeps the window from taking the focus back.
+        let focus = typed.read(cx).focus_handle(cx);
+        if !focus.is_focused(window) {
+            focus.focus(window);
+            typed.update(cx, |i, cx| i.select_everything(cx));
+        }
+        window.prevent_default();
+    });
+    div().relative().flex().flex_col().gap(px(12.)).child(watcher).child(square).child(bar).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().size(px(38.)).flex_none().rounded(px(radius::MD)).bg(raw(color)).border_1().border_color(rgba(0xf4f1ec26)))
+            .child(hex_box)
+            .child(button("pick-luma", "Luma's colour").h(px(38.)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(d) = this.theme_edit.as_mut() {
+                    d.colors[k] = ROLES[k].2;
+                    d.stale = true;
+                }
+                cx.notify();
+            }))),
+    )
+}
+
+/// The editor, over the page, while it's open.
+pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
+    let d = this.theme_edit.as_mut()?;
+    if std::mem::take(&mut d.stale) {
+        let c = d.colors[d.role];
+        (d.h, d.s, d.v) = rgb_to_hsv(c);
+        d.hex.clone().update(cx, |i, cx| i.set_text(&format!("#{c:06X}"), cx));
+    }
+    let view = window.viewport_size();
+    let (w, h) = ((f32::from(view.width) - 64.).min(1180.), (f32::from(view.height) - 88.).min(760.));
+
+    // The themes to copy, and the one made before when it isn't the one in use.
+    let mut from: Vec<(String, String)> = vec![("Pick a theme".into(), String::new())];
+    if this.settings.app.theme != CUSTOM_KEY && this.settings.app.custom_theme != crate::settings::default_custom_theme() {
+        from.push(("Your last custom theme".into(), CUSTOM_KEY.into()));
+    }
+    from.extend(THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
+    let from = dropdown(this, "custom-from", &String::new(), from, cx, |t, key| {
+        let colors = if key == CUSTOM_KEY { Some(t.settings.app.custom_theme) } else { theme::find(&key).map(|th| th.colors()) };
+        if let (Some(d), Some(colors)) = (t.theme_edit.as_mut(), colors) {
+            d.colors = colors;
+            d.stale = true;
+        }
+    });
+
+    let d = this.theme_edit.as_ref()?;
+    let (label, hint, _) = ROLES[d.role];
+    // Two columns, so all of them are in view (they scroll in a small window).
+    let mut list = div().flex().flex_wrap().gap(px(2.));
+    for (k, (name, _, _)) in ROLES.iter().enumerate() {
+        let c = d.colors[k];
+        let on = k == d.role;
+        list = list.child(
+            div()
+                .id(("theme-role", k))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .w(px(179.))
+                .h(px(32.))
+                .px(px(6.))
+                .rounded(px(radius::MD))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if on { TEXT } else { SOFT }))
+                .when(on, |d| d.bg(rgb(PANEL_2)))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+                .child(div().size(px(20.)).flex_none().rounded(px(radius::SM)).bg(raw(c)).border_1().border_color(rgba(0xf4f1ec26)))
+                .child(*name)
+                .on_click(cx.listener(move |this, _, window, cx| select(this, k, window, cx))),
+        );
+    }
+    let options = div()
+        .w(px(360.))
+        .flex_none()
         .flex()
-        .gap(px(20.))
-        .p(px(16.))
-        .mt(px(4.))
-        .mb(px(10.))
-        .rounded(px(12.))
-        .bg(rgb(SURFACE))
+        .flex_col()
+        .gap(px(14.))
+        .child(div().flex().flex_col().gap(px(2.)).child(section(label)).child(muted(hint)))
+        .child(picker(d, if h < 640. { 110. } else { 180. }, cx))
+        .child(div().id("theme-roles").flex_1().min_h(px(0.)).overflow_y_scroll().child(list));
+
+    let card = div()
+        .w(px(w))
+        .h(px(h))
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .p(px(24.))
+        .rounded(px(radius::XL))
+        .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(BORDER))
-        .child(watcher)
-        // Its real height (plus its margins), for the open and close slide.
-        .child(canvas(|b, _, _| PICK_REAL_H.set(f32::from(b.size.height) + 14.), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-        .child(div().flex().flex_col().gap(px(12.)).child(square).child(bar))
+        .shadow_lg()
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(10.))
-                .w(px(170.))
-                .child(div().h(px(56.)).rounded(px(10.)).bg(raw(color)).border_1().border_color(rgba(0xf4f1ec26)))
-                .child({
-                    // A click on the box's padding puts the cursor in it too.
-                    // Stopping the click here keeps the window from taking the
-                    // focus back.
-                    let h = hex.clone();
-                    field(hex).cursor_text().on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let focus = h.read(cx).focus_handle(cx);
-                        if !focus.is_focused(window) {
-                            focus.focus(window);
-                            h.update(cx, |i, cx| i.select_everything(cx));
-                        }
-                        window.prevent_default();
-                    })
-                })
-                .child(button("pick-luma", "Luma's colour").on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.app.custom_theme[k] = luma;
-                    if let Some(p) = this.color_pick.as_mut() {
-                        let (h, s, v) = rgb_to_hsv(luma);
-                        (p.h, p.s, p.v) = (h, s, v);
-                        let hex = p.hex.clone();
-                        hex.update(cx, |i, cx| i.set_text(&format!("#{luma:06X}"), cx));
-                    }
-                    this.save_settings(cx);
-                })))
-                .child(primary("pick-done", "Done").on_click(cx.listener(|this, _, _, cx| {
-                    this.color_pick = None;
-                    this.save_settings(cx);
-                }))),
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child("Custom theme")).child(muted("Luma changes when you save")))
+                .child(muted("Start from"))
+                .child(div().mr(px(12.)).child(from))
+                .child(button("theme-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| cancel_theme(this, cx))))
+                .child(primary("theme-save", "Save").on_click(cx.listener(|this, _, _, cx| save(this, cx)))),
         )
+        .child(div().flex_1().min_h(px(0.)).flex().gap(px(24.)).child(preview(&theme::shown_custom(d.colors))).child(options));
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000a8))
+            // Nothing behind it can be clicked meanwhile.
+            .occlude()
+            .child(drop_in(card, "theme-editor"))
+            .into_any_element(),
+    )
+}
+
+/// A small Luma in colours `c`, with every one of them somewhere on it.
+fn preview(c: &[u32; 15]) -> Div {
+    let [bg, surface, panel, panel_2, line, border, border_2, text, soft, muted, accent, accent_hover, red, gold, blue] = c.map(raw);
+    let on_accent = raw(theme::on_color(c[ACCENT_ROLE]));
+    let icon = crate::ui::icons::icon;
+    let pic = |t: f32| gpui::linear_gradient(135., gpui::linear_color_stop(raw(theme::blend(c[3], c[ACCENT_ROLE], t)), 0.), gpui::linear_color_stop(panel_2, 1.));
+    let tab = |mark: &'static str, name: &'static str, on: bool| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .when(on, |d| d.bg(panel_2))
+            .text_color(if on { text } else { muted })
+            .child(icon(mark, 11., if on { accent } else { muted }))
+            .child(name)
+    };
+    let pill = |name: &'static str, on: bool| {
+        let d = div().flex().flex_none().items_center().h(px(26.)).px(px(11.)).rounded(px(radius::PILL)).border_1();
+        if on { d.bg(text).border_color(text).text_color(raw(theme::on_color(c[7]))).child(name) } else { d.border_color(border_2).text_color(soft).child(name) }
+    };
+    let small = |name: &'static str| div().flex().flex_none().items_center().h(px(28.)).px(px(11.)).rounded(px(8.)).child(name);
+
+    let top = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .h(px(44.))
+        .px(px(14.))
+        .border_b_1()
+        .border_color(line)
+        // The mark, simply: a ring round a core.
+        .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(accent).flex().items_center().justify_center().child(div().size(px(5.)).rounded_full().bg(accent)))
+        .child(div().ml(px(3.)).mr(px(8.)).text_size(px(14.)).font_weight(FontWeight::EXTRA_BOLD).child("luma"))
+        .child(tab("film", "Clips", true))
+        .child(tab("users", "Medal", false))
+        .child(tab("sliders", "Settings", false))
+        .child(div().flex_1())
+        .child(div().w(px(110.)).min_w(px(0.)).overflow_hidden().flex().items_center().gap(px(6.)).h(px(26.)).px(px(9.)).rounded(px(8.)).bg(surface).border_1().border_color(border).text_color(muted).child(icon("search", 11., muted)).child("Search"));
+
+    let hero = div()
+        .flex_1()
+        // Never so short that its buttons are cut off.
+        .min_h(px(172.))
+        .flex()
+        .gap(px(12.))
+        .child(div().flex_1().rounded(px(10.)).bg(pic(0.55)).flex().items_center().justify_center().child(icon("play", 26., text)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(14.))
+                .rounded(px(10.))
+                .bg(panel)
+                .border_1()
+                .border_color(line)
+                .child(div().text_color(accent_hover).child("Newest clip"))
+                .child(div().text_size(px(17.)).font_weight(FontWeight::EXTRA_BOLD).child("Clutch round"))
+                .child(div().text_color(soft).child("VALORANT · 2 min ago"))
+                .child(div().text_color(blue).child("medal.tv/clips"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(small("Share").id("preview-share").bg(accent).text_color(on_accent).hover(move |s| s.bg(accent_hover)))
+                        .child(small("Edit").bg(surface).border_1().border_color(border))
+                        .child(small("Delete").text_color(red)),
+                ),
+        );
+
+    let clip = |name: &'static str, when: &'static str, t: f32, star: bool| {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(div().relative().flex_1().bg(pic(t)).when(star, |d| d.child(div().absolute().top(px(7.)).right(px(7.)).child(icon("star", 13., gold)))))
+            .child(div().p(px(9.)).flex().flex_col().gap(px(2.)).child(div().truncate().child(name)).child(div().text_color(muted).truncate().child(when)))
+    };
+    let row = |name: &'static str| div().flex().items_center().h(px(26.)).px(px(8.)).rounded(px(7.)).child(name);
+    let menu = div()
+        .w(px(116.))
+        .flex()
+        .flex_col()
+        .p(px(4.))
+        .rounded(px(10.))
+        .bg(panel_2)
+        .border_1()
+        .border_color(border_2)
+        .shadow_md()
+        .child(row("Copy link").bg(border))
+        .child(row("Rename").text_color(soft))
+        .child(row("Delete").text_color(red));
+
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .rounded(px(radius::LG))
+        .overflow_hidden()
+        .bg(bg)
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .text_color(text)
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(top)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .p(px(14.))
+                .child(hero)
+                .child(div().flex().flex_none().gap(px(6.)).child(pill("All games", true)).child(pill("Favourites", false)).child(pill("This week", false)))
+                .child(div().flex_1().min_h(px(0.)).flex().gap(px(10.)).child(clip("Ace on Ascent", "Yesterday", 0.35, true)).child(clip("Last second save", "Dec 21", 0.2, false)).child(div().flex_none().child(menu))),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_codes() {
+        assert_eq!(["#1a2b3c", " 1A2B3C ", "#abc", "#12", "zzzzzz"].map(parse_hex), [Some(0x1a2b3c), Some(0x1a2b3c), Some(0xaabbcc), None, None]);
+    }
+
+    #[test]
+    fn colours_survive_the_picker() {
+        for t in &THEMES {
+            for c in t.colors() {
+                let (h, s, v) = rgb_to_hsv(c);
+                assert_eq!(hsv_to_rgb(h, s, v), c, "{} {c:06x}", t.name);
+            }
+        }
+    }
 }

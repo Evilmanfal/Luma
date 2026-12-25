@@ -286,6 +286,12 @@ fn menu_mark(menu: u32, border: u32, text: u32) -> u32 {
     if apart(menu, border) >= SHOWS { border } else { blend(menu, text, 0.08) }
 }
 
+/// A custom theme's colours as they'd be drawn (see `menu_mark`).
+pub fn shown_custom(mut colors: [u32; 15]) -> [u32; 15] {
+    colors[5] = menu_mark(colors[3], colors[5], colors[7]);
+    colors
+}
+
 /// Colour role `k` (see ROLES) of theme `i`.
 fn color_of(i: usize, k: usize) -> u32 {
     if i == CUSTOM {

@@ -960,10 +960,9 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
 
 // --- The custom theme (Settings → App → Look) ---
 //
-// Every colour role of a theme (see theme::ROLES) has a swatch; clicking one
-// opens a picker under it: a saturation/brightness square, a hue bar and a
-// hex box. The whole app takes the colour as it changes (it's saved when the
-// mouse is let go, on a valid hex code, and when the picker closes).
+// Customize opens an editor over the page (see colors.rs): a small Luma in
+// the colours, and every colour role of a theme (see theme::ROLES) with a
+// picker and a hex box. Luma itself takes the colours on Save.
 
 /// Settings → App → Theme.
 fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {

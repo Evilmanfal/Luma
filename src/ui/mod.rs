@@ -189,10 +189,8 @@ pub struct AppView {
     tags_fetched: std::collections::HashSet<PathBuf>,
     /// A settings "Custom" value being typed: (which setting, the box).
     pub custom_edit: Option<(String, Entity<TextInput>)>,
-    /// The colour being picked for the custom theme (Settings → App → Look).
-    pub color_pick: Option<settings_page::ColorPick>,
-    /// The custom theme's colours are shown to edit (else folded into one row).
-    pub custom_theme_open: bool,
+    /// The custom theme being edited (Settings → App → Look → Customize).
+    pub theme_edit: Option<settings_page::ThemeEdit>,
     /// Audio settings volume sliders (0 = game & system, 1 = mic): which is
     /// being dragged, and where each is on screen.
     pub vol_drag: Option<usize>,
@@ -594,8 +592,7 @@ impl AppView {
             tag_found: None,
             tags_fetched: Default::default(),
             custom_edit: None,
-            color_pick: None,
-            custom_theme_open: false,
+            theme_edit: None,
             vol_drag: None,
             vol_bounds: Default::default(),
             scroll: Default::default(),
@@ -3229,12 +3226,12 @@ impl Render for AppView {
         let winter_active = theme::is_winter();
         self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, self.settings.app.winter_village, window, cx));
         let snow_active = winter_active && self.settings.app.winter_snow && self.settings.app.animate();
-        let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none();
+        let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none() && self.theme_edit.is_none();
         self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, header_visible, cx));
         let anime_active = theme::is_anime();
         self.tokyo_bg.update(cx, |bg, cx| bg.sync(anime_active, self.settings.app.animate(), focused, header_visible, self.settings.app.anime_skyline, window, cx));
         let sakura_active = anime_active && self.settings.app.anime_sakura && self.settings.app.animate();
-        let fan_allowed = sakura_active && !self.whats_new.is_open() && self.welcome.is_none();
+        let fan_allowed = sakura_active && !self.whats_new.is_open() && self.welcome.is_none() && self.theme_edit.is_none();
         self.sakura_view.update(cx, |sv, cx| sv.sync(sakura_active, focused, fan_allowed, header_visible, cx));
         let winter_promo = snow::promo_popup(self, window, cx);
         div()
@@ -3267,6 +3264,13 @@ impl Render for AppView {
                 }
                 // The page behind "Get started" gets no keys.
                 if this.welcome.is_some() {
+                    return;
+                }
+                // Nor behind the theme editor: Esc closes it.
+                if this.theme_edit.is_some() {
+                    if e.keystroke.key == "escape" {
+                        settings_page::escape_theme(this, cx);
+                    }
                     return;
                 }
                 // ? shows every shortcut (not while typing: then it's text).
@@ -3433,6 +3437,7 @@ impl Render for AppView {
             .when(self.page == Page::Medal, |d| d.children(medal_page::popout(self, window, cx)))
             .children(clips::trim_choice(self, cx))
             .children(welcome::render(self, window, cx))
+            .children(settings_page::theme_editor(self, window, cx))
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))
