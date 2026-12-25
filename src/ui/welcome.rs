@@ -159,7 +159,8 @@ fn themes(this: &AppView, cx: &mut Context<AppView>) -> Div {
         grid.child(
             div()
                 .id(SharedString::from(format!("welcome-theme-{}", t.key)))
-                .w(px(140.))
+                // Three to a row: every name fits.
+                .w(px(202.))
                 .h(px(48.))
                 .flex()
                 .items_center()
