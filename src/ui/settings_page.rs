@@ -967,12 +967,12 @@ fn line_switch(id: &str, label: &str, on: bool, cx: &mut Context<AppView>, flip:
 /// Settings → App → Theme.
 fn theme_dropdown(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let mut opts: Vec<(String, String)> = super::theme::THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
-    opts.push(("Custom".to_string(), super::theme::CUSTOM_KEY.to_string()));
     // A kit is only listed while it's on: it's found, not picked.
     if let Some(kit) = super::theme::KITS.iter().find(|t| t.key == this.settings.app.theme) {
         opts.push((kit.name.to_string(), kit.key.to_string()));
     }
-    dropdown(this, "theme", &this.settings.app.theme.clone(), opts, cx, |t, v| {
+    // A custom theme isn't listed (Customize makes it), but the button names it.
+    dropdown_painted(this, "theme", &this.settings.app.theme.clone(), "Custom", opts, |_| None, cx, |t, v| {
         t.settings.app.theme = v;
     })
 }
@@ -984,21 +984,23 @@ thread_local! {
 
 /// A button that opens a list to pick from. `id` names it in `settings_menu`.
 fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, current: &T, options: Vec<(String, T)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
-    dropdown_painted(this, id, current, options, |_| None, cx, pick)
+    dropdown_painted(this, id, current, "", options, |_| None, cx, pick)
 }
 
 /// Luma's themes to pick from, each as a card in its own colours (Get started).
 pub(super) fn theme_cards(this: &AppView, id: &'static str, cx: &mut Context<AppView>) -> Div {
     // "Luma (default)" is just Luma here.
     let opts = super::theme::THEMES.iter().map(|t| (t.name.trim_end_matches(" (default)").to_string(), t.key.to_string())).collect();
-    dropdown_painted(this, id, &this.settings.app.theme.clone(), opts, |key| super::theme::THEMES.iter().find(|t| t.key == key.as_str()), cx, |t, v| t.settings.app.theme = v)
+    dropdown_painted(this, id, &this.settings.app.theme.clone(), "Custom", opts, |key| super::theme::THEMES.iter().find(|t| t.key == key.as_str()), cx, |t, v| t.settings.app.theme = v)
 }
 
-/// A `dropdown` whose options can be painted in a theme's colours.
+/// A `dropdown` whose options can be painted in a theme's colours. `unlisted`
+/// is what the button says when `current` isn't one of the options.
 fn dropdown_painted<T: Clone + PartialEq + 'static>(
     this: &AppView,
     id: &'static str,
     current: &T,
+    unlisted: &str,
     options: Vec<(String, T)>,
     paint: impl Fn(&T) -> Option<&'static super::theme::Theme>,
     cx: &mut Context<AppView>,
@@ -1008,7 +1010,7 @@ fn dropdown_painted<T: Clone + PartialEq + 'static>(
     let painted = options.iter().any(|(_, v)| paint(v).is_some());
     let edge = paint(current).map(|t| gpui::rgb(t.accent));
     let open = this.settings_menu == Some(id);
-    let label = options.iter().find(|(_, v)| v == current).map(|(l, _)| l.clone()).unwrap_or_default();
+    let label = options.iter().find(|(_, v)| v == current).map(|(l, _)| l.clone()).unwrap_or_else(|| unlisted.to_string());
     let button = div()
         .id(SharedString::from(format!("{id}-btn")))
         .flex()

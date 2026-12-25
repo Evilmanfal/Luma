@@ -8,6 +8,8 @@ use gpui::relative;
 /// The custom theme being edited. Luma itself keeps its theme until Save, so
 /// the editor stays readable whatever the colours are.
 pub struct ThemeEdit {
+    /// The theme it started from (its saved key).
+    from: String,
     /// In `ROLES` order.
     colors: [u32; 15],
     /// The colour being changed.
@@ -89,7 +91,7 @@ fn parse_hex(text: &str) -> Option<u32> {
 /// The custom theme's row in Look: its colours, and the button to the editor.
 pub(super) fn custom_theme(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let on = this.settings.app.theme == CUSTOM_KEY;
-    let (label, hint) = if on { ("Your theme", "Change any of its 15 colours") } else { ("Make your own", "Start from this theme's colours and change any of them") };
+    let (label, hint) = if on { ("Your theme", "Change any of its 15 colours") } else { ("Make your own", "Start from Luma's colours or a preset, and change any of them") };
     let mut right = div().flex().items_center().gap(px(12.));
     if on {
         let strip = div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(rgba(0xf4f1ec26));
@@ -98,13 +100,14 @@ pub(super) fn custom_theme(this: &AppView, cx: &mut Context<AppView>) -> Div {
     div().child(setting_row(label, hint).child(right.child(button("custom-edit", "Customize").on_click(cx.listener(|this, _, window, cx| open(this, window, cx))))))
 }
 
-/// Opens the editor, on the theme in use.
+/// Opens the editor: on the custom theme when that's in use, else on Luma's
+/// own colours (never on the preset in use; Start from has them all).
 fn open(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let app = &this.settings.app;
-    let colors = theme::find(&app.theme).map_or(app.custom_theme, |t| t.colors());
+    let (from, colors) = if app.theme == CUSTOM_KEY { (CUSTOM_KEY, app.custom_theme) } else { (THEMES[0].key, THEMES[0].colors()) };
     this.settings_menu = None;
     let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", ""));
-    this.theme_edit = Some(ThemeEdit { colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, stale: false });
+    this.theme_edit = Some(ThemeEdit { from: from.to_string(), colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, stale: false });
     select(this, ACCENT_ROLE, window, cx);
 }
 
@@ -310,16 +313,17 @@ pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
     let view = window.viewport_size();
     let (w, h) = ((f32::from(view.width) - 64.).min(1180.), (f32::from(view.height) - 88.).min(760.));
 
-    // The themes to copy, and the one made before when it isn't the one in use.
-    let mut from: Vec<(String, String)> = vec![("Pick a theme".into(), String::new())];
-    if this.settings.app.theme != CUSTOM_KEY && this.settings.app.custom_theme != crate::settings::default_custom_theme() {
-        from.push(("Your last custom theme".into(), CUSTOM_KEY.into()));
+    // The presets, and the custom theme made before, if there is one.
+    let now = d.from.clone();
+    let mut from: Vec<(String, String)> = THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())).collect();
+    if this.settings.app.theme == CUSTOM_KEY || this.settings.app.custom_theme != crate::settings::default_custom_theme() {
+        from.push(("Your custom theme".into(), CUSTOM_KEY.into()));
     }
-    from.extend(THEMES.iter().map(|t| (t.name.to_string(), t.key.to_string())));
-    let from = dropdown(this, "custom-from", &String::new(), from, cx, |t, key| {
+    let from = dropdown(this, "custom-from", &now, from, cx, |t, key| {
         let colors = if key == CUSTOM_KEY { Some(t.settings.app.custom_theme) } else { theme::find(&key).map(|th| th.colors()) };
         if let (Some(d), Some(colors)) = (t.theme_edit.as_mut(), colors) {
             d.colors = colors;
+            d.from = key;
             d.stale = true;
         }
     });
