@@ -23,6 +23,8 @@ pub struct ThemeEdit {
     drag: Option<PickPart>,
     /// The page the preview is on.
     shown: Shown,
+    /// And its Settings page's section.
+    section: Section,
     /// The colours were replaced: the picker has to catch up.
     stale: bool,
 }
@@ -109,7 +111,7 @@ fn open(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let (from, colors) = if app.theme == CUSTOM_KEY { (CUSTOM_KEY, app.custom_theme) } else { (THEMES[0].key, THEMES[0].colors()) };
     this.settings_menu = None;
     let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", ""));
-    this.theme_edit = Some(ThemeEdit { from: from.to_string(), colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, shown: Shown::Clips, stale: false });
+    this.theme_edit = Some(ThemeEdit { from: from.to_string(), colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, shown: Shown::Clips, section: Section::Recorder, stale: false });
     select(this, ACCENT_ROLE, window, cx);
 }
 
@@ -369,7 +371,7 @@ pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
         .child(picker(d, if h < 640. { 110. } else { 180. }, cx))
         .child(div().id("theme-roles").flex_1().min_h(px(0.)).overflow_y_scroll().child(list));
 
-    let preview = preview(&theme::shown_custom(d.colors), d.shown, h >= 640., window, cx);
+    let preview = preview(&theme::shown_custom(d.colors), (d.shown, d.section), h >= 640., window, cx);
     let card = div()
         .w(px(w))
         .h(px(h))
@@ -424,7 +426,7 @@ const PREVIEW_MARK: f32 = 20.;
 
 /// A small Luma in colours `c`, on page `shown`; its tabs can be clicked.
 /// `tall`: there's room for more of a page.
-fn preview(c: &[u32; 15], shown: Shown, tall: bool, window: &mut Window, cx: &mut Context<AppView>) -> Div {
+fn preview(c: &[u32; 15], (shown, section): (Shown, Section), tall: bool, window: &mut Window, cx: &mut Context<AppView>) -> Div {
     let [bg, surface, _, panel_2, line, border, _, text, _, muted, accent, ..] = c.map(raw);
     let icon = crate::ui::icons::icon;
     let tab = |mark: &'static str, name: &'static str, page: Shown| {
@@ -471,7 +473,7 @@ fn preview(c: &[u32; 15], shown: Shown, tall: bool, window: &mut Window, cx: &mu
     let page = match shown {
         Shown::Clips => clips_preview(c),
         Shown::Medal => medal_preview(c, tall),
-        Shown::Settings => settings_preview(c),
+        Shown::Settings => settings_preview(c, section, cx),
     };
     div()
         .flex_1()
@@ -662,59 +664,191 @@ fn medal_preview(c: &[u32; 15], tall: bool) -> Div {
     div().flex().flex_col().gap(px(16.)).p(px(14.)).child(home).children(clips)
 }
 
-/// The preview's Settings page: the sections and a few settings.
-fn settings_preview(c: &[u32; 15]) -> Div {
-    let [bg, surface, _, panel_2, line, border, border_2, text, soft, muted, accent, _, red, ..] = c.map(raw);
+/// What's on the right of a line on the preview's Settings page.
+enum Side {
+    Switch(bool),
+    /// A list to pick from, on this.
+    Pick(&'static str),
+    /// A quiet button, or a hotkey's keys.
+    Button(&'static str),
+    /// The accent button.
+    Main(&'static str),
+    /// A button in the danger colour.
+    Danger(&'static str),
+    /// A slider, this far along.
+    Slider(f32),
+    /// The clip length choices, under the line.
+    Lengths,
+}
+
+/// A few of a section's settings (label, hint, control), to show in the preview.
+fn sample(sec: Section) -> &'static [(&'static str, &'static str, Side)] {
+    use Side::*;
+    match sec {
+        Section::Recorder => &[
+            ("Recording enabled", "", Switch(true)),
+            ("Clip length", "", Lengths),
+            ("Codec", "", Pick("HEVC")),
+            ("Variable frame rate", "Smaller files", Switch(true)),
+            ("Show cursor", "", Switch(false)),
+        ],
+        Section::Audio => &[
+            ("Record game & system sound", "", Switch(true)),
+            ("Output device", "Which speakers/headphones to record", Pick("Windows default")),
+            ("Volume", "", Slider(0.8)),
+            ("Record microphone", "", Switch(true)),
+            ("Mic volume", "", Slider(0.55)),
+            ("Noise suppression", "Removes background noise like fans and keyboards", Switch(false)),
+        ],
+        Section::Hotkeys => &[
+            ("Clip", "", Button("F8")),
+            ("Bookmark", "", Button("F9")),
+            ("Screenshot", "", Button("F10")),
+            ("Start / stop full recording", "A recording with no time limit", Button("Ctrl + F9")),
+            ("Keyboard shortcuts", "Or press ? anywhere in Luma", Button("Show")),
+        ],
+        Section::AutoClip => &[
+            ("Auto-clipping", "", Switch(true)),
+            ("Kills", "", Switch(true)),
+            ("Only multi-kills", "Skip single kills", Switch(false)),
+            ("Objectives", "Dragons, Barons, turrets, inhibitors", Switch(true)),
+            ("Seconds before", "", Pick("10 s")),
+            ("Voice clipping", "Say the phrase out loud to save a clip", Switch(false)),
+        ],
+        Section::Games => &[
+            ("VALORANT", "Clip length: 30 s", Switch(true)),
+            ("League of Legends", "Clip length: 1 min", Switch(true)),
+            ("Counter-Strike 2", "Clip length: 30 s", Switch(true)),
+            ("Fortnite", "Not recorded", Switch(false)),
+        ],
+        Section::Storage => &[
+            ("Clip folder", "Videos, Luma", Button("Browse")),
+            ("Space for clips", "", Slider(0.4)),
+            ("Free up space automatically", "Favorites are never removed", Switch(true)),
+            ("Only remove full-length recordings", "", Switch(false)),
+        ],
+        Section::ClipsPage => &[
+            ("Show the big clip and recent clips", "", Switch(true)),
+            ("Play the big clip by itself", "Muted, while Luma is in front", Switch(true)),
+            ("Play clips on hover", "Muted, while the mouse rests on it", Switch(true)),
+        ],
+        Section::Alerts => &[
+            ("Show overlay", "Notices in your game", Switch(true)),
+            ("Show when recording starts", "", Switch(false)),
+            ("Position", "", Pick("Top right")),
+            ("Sound alerts", "", Switch(true)),
+            ("Volume", "", Slider(0.6)),
+        ],
+        Section::Medal => &[
+            ("Your name", "@you", Button("Manage on medal.tv")),
+            ("New links are", "", Pick("Link only")),
+            ("Copy the share link when it's ready", "", Switch(true)),
+            ("Show Medal's clips in Luma", "", Switch(true)),
+            ("Remove Luma's clips from Medal", "", Danger("Remove")),
+        ],
+        Section::App => &[
+            ("Launch automatically", "Start Luma when Windows starts", Switch(true)),
+            ("Start minimized", "Start in the tray instead of opening the window", Switch(false)),
+            ("Discord Rich Presence", "", Switch(true)),
+            ("Custom Theme", "Change any of its 15 colours", Button("Customize")),
+            ("Theme", "", Pick("Custom")),
+        ],
+        Section::Reports => &[("Report a bug", "What were you doing, what happened, and roughly when?", Main("Send report")), ("Logs", "", Button("Send logs")), ("Save to a file", "", Button("Save"))],
+    }
+}
+
+/// The preview's Settings page: Settings' own sections, which can be clicked,
+/// and a few settings of the one picked.
+fn settings_preview(c: &[u32; 15], section: Section, cx: &mut Context<AppView>) -> Div {
+    let [bg, surface, _, panel_2, line, border, border_2, text, soft, muted, accent, accent_hover, red, ..] = c.map(raw);
+    let on_accent = raw(theme::on_color(c[ACCENT_ROLE]));
     let icon = crate::ui::icons::icon;
-    let head = |name: &'static str| div().mt(px(8.)).px(px(8.)).text_size(px(9.)).text_color(muted).child(name);
-    let item = |mark: &'static str, name: &'static str, on: bool| {
-        div().flex().flex_none().items_center().gap(px(8.)).h(px(27.)).px(px(8.)).rounded(px(7.)).when(on, |d| d.bg(panel_2)).text_color(if on { text } else { soft }).child(icon(mark, 12., if on { accent } else { muted })).child(name)
-    };
-    let side = div()
-        .w(px(140.))
+    // Both sides scroll when there isn't room.
+    let mut side = div()
+        .id("preview-sections")
+        .w(px(168.))
+        .h_full()
         .flex_none()
-        .overflow_hidden()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(2.))
         .p(px(10.))
         .border_r_1()
         .border_color(line)
-        .child(div().flex().flex_none().items_center().gap(px(6.)).h(px(26.)).px(px(8.)).rounded(px(8.)).bg(surface).border_1().border_color(border).text_color(muted).child(icon("search", 11., muted)).child("Search"))
-        .child(head("CAPTURE"))
-        .child(item("record", "Recording", true))
-        .child(item("mic", "Audio", false))
-        .child(item("keyboard", "Hotkeys", false))
-        .child(head("CLIPPING"))
-        .child(item("bolt", "Auto-clip", false))
-        .child(item("gamepad", "Games", false))
-        .child(head("GENERAL"))
-        .child(item("bell", "Alerts", false))
-        .child(item("app-window", "App", false));
-    let line_of = |name: &'static str, hint: &'static str, control: Div| {
-        div().flex().flex_none().items_center().gap(px(10.)).py(px(10.)).border_t_1().border_color(line).child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.)).child(name).child(div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(muted).truncate().child(hint))).child(control)
-    };
-    let switch = |on: bool| {
-        div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full().bg(if on { accent } else { border_2 }).child(div().absolute().top(px(3.)).left(px(if on { 15. } else { 3. })).size(px(12.)).rounded_full().bg(if on { bg } else { muted }))
-    };
+        .child(div().flex().flex_none().items_center().gap(px(6.)).h(px(26.)).px(px(8.)).rounded(px(8.)).bg(surface).border_1().border_color(border).text_color(muted).child(icon("search", 11., muted)).child("Search settings"));
+    for (i, (sec, name, group)) in SECTIONS.iter().enumerate() {
+        let (sec, on) = (*sec, *sec == section);
+        if !group.is_empty() {
+            side = side.child(div().flex_none().mt(px(8.)).mb(px(2.)).px(px(8.)).text_size(px(9.)).text_color(muted).child(group.to_uppercase()));
+        }
+        side = side.child(
+            div()
+                .id(("preview-section", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(27.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .when(on, |d| d.bg(panel_2))
+                .text_color(if on { text } else { soft })
+                .cursor_pointer()
+                .hover(move |s| s.bg(panel_2).text_color(text))
+                .child(icon(section_icon(sec), 12., if on { accent } else { muted }))
+                .child(*name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(d) = this.theme_edit.as_mut() {
+                        d.section = sec;
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+
     let box_of = |name: &'static str| div().flex().flex_none().items_center().gap(px(6.)).h(px(28.)).px(px(10.)).rounded(px(8.)).bg(surface).border_1().border_color(border).child(name);
     let length = |name: &'static str, on: bool| div().flex().flex_1().items_center().justify_center().h(px(26.)).rounded(px(7.)).when(on, |d| d.bg(text)).text_color(if on { raw(theme::on_color(c[7])) } else { soft }).child(name);
-    div().flex().child(side).child(
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .p(px(16.))
-            .child(div().pb(px(12.)).text_size(px(18.)).font_weight(FontWeight::EXTRA_BOLD).child("Recording"))
-            .child(line_of("Record games", "Starts when you open a game", switch(true)))
-            .child(line_of("Show my mouse", "In your clips", switch(false)))
-            .child(line_of("Quality", "Higher makes bigger files", box_of("High").child(icon("chevron-down", 11., muted))))
-            .child(div().flex().flex_none().p(px(3.)).mb(px(12.)).rounded(px(9.)).bg(surface).border_1().border_color(border).child(length("30 s", true)).child(length("1 min", false)).child(length("2 min", false)).child(length("5 min", false)))
-            .child(line_of("Clip hotkey", "Works while you're in a game", box_of("F8")))
-            .child(line_of("Old clips", "Frees up space on this PC", box_of("Delete").text_color(red))),
-    )
+    let title = SECTIONS.iter().find(|(s, _, _)| *s == section).map_or("", |(_, name, _)| *name);
+    let mut list = div()
+        // (Its own for each section, so each starts at the top.)
+        .id(("preview-settings", section as usize))
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .p(px(16.))
+        .child(div().flex_none().pb(px(12.)).text_size(px(18.)).font_weight(FontWeight::EXTRA_BOLD).child(title));
+    for (i, (name, hint, control)) in sample(section).iter().enumerate() {
+        let control = match *control {
+            Side::Switch(on) => div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full().bg(if on { accent } else { border_2 }).child(div().absolute().top(px(3.)).left(px(if on { 15. } else { 3. })).size(px(12.)).rounded_full().bg(if on { bg } else { muted })),
+            Side::Pick(now) => box_of(now).child(icon("chevron-down", 11., muted)),
+            Side::Button(name) => box_of(name),
+            Side::Danger(name) => box_of(name).text_color(red),
+            Side::Main(name) => div().child(div().id(("preview-main", i)).flex().flex_none().items_center().h(px(28.)).px(px(11.)).rounded(px(8.)).bg(accent).text_color(on_accent).hover(move |s| s.bg(accent_hover)).child(name)),
+            Side::Slider(at) => div().relative().w(px(110.)).h(px(12.)).flex_none().flex().items_center().child(div().w_full().h(px(4.)).rounded_full().bg(border_2).child(div().h_full().w(relative(at)).rounded_full().bg(accent))).child(div().absolute().top_0().left(relative(at)).ml(px(-6.)).size(px(12.)).rounded_full().bg(text)),
+            Side::Lengths => div(),
+        };
+        list = list.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .min_h(px(50.))
+                .py(px(9.))
+                .border_t_1()
+                .border_color(line)
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.)).child(div().truncate().child(*name)).when(!hint.is_empty(), |d| d.child(div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(muted).truncate().child(*hint))))
+                .child(control),
+        );
+        if matches!(sample(section)[i].2, Side::Lengths) {
+            list = list.child(div().flex().flex_none().p(px(3.)).mb(px(12.)).rounded(px(9.)).bg(surface).border_1().border_color(border).child(length("30 s", true)).child(length("1 min", false)).child(length("2 min", false)).child(length("5 min", false)));
+        }
+    }
+    div().flex().child(side).child(list)
 }
 
 #[cfg(test)]
