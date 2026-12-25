@@ -2,11 +2,11 @@
 //! steps with the settings that matter most, the same controls as in
 //! Settings. Every step can be skipped; Settings → App opens it again.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Window};
 
 use super::icons::icon;
 use super::settings_page::{self as page, HotkeyField};
-use super::theme::{self, *};
+use super::theme::*;
 use super::{AppView, Page};
 use crate::settings::PRESETS;
 
@@ -16,12 +16,11 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("film", "How good should clips look?", "Higher looks sharper, but makes bigger files and asks more of your PC."),
     ("volume", "What should clips sound like?", "Game sound and your mic are kept apart, so you can change each one later."),
     ("folder", "On this PC", "Where clips go, and how Luma starts."),
-    (LOGO, "Pick a look", "You can change it any time in Settings."),
     ("check-circle", "You're ready", "Open a game and Luma starts recording on its own."),
 ];
 
 /// In STEPS: Luma's mark in place of an icon. It follows the theme, so on the
-/// theme step it shows the pick straight away.
+/// first step it shows the one picked straight away.
 const LOGO: &str = "logo";
 
 /// Whether Luma has never run on this PC. (It saves its clip list every time
@@ -85,7 +84,8 @@ fn body(this: &mut AppView, step: usize, cx: &mut Context<AppView>) -> Div {
                     .border_color(rgb(LINE))
                     .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).child("Clip length"))
                     .child(page::clip_length(this, cx)),
-            ),
+            )
+            .child(page::setting_row("Theme", "You can change it any time in Settings").child(page::theme_cards(this, "welcome-theme", cx))),
         1 => {
             let now = this.settings.recording.preset.clone();
             let mut rows = list.gap(px(12.));
@@ -126,7 +126,6 @@ fn body(this: &mut AppView, step: usize, cx: &mut Context<AppView>) -> Div {
             .child(page::switch("welcome-start", "Start with Windows", "Waits in the tray, ready when you open a game", this.settings.app.launch_automatically, cx, |t| {
                 t.settings.app.launch_automatically = !t.settings.app.launch_automatically
             })),
-        4 => themes(this, cx),
         _ => {
             let length = length(this.settings.recording.clip_seconds);
             let row = |mark: &'static str| div().flex().items_center().gap(px(14.)).py(px(14.)).border_t_1().border_color(rgb(LINE)).text_size(px(14.)).child(icon(mark, 18., rgb(ACCENT)));
@@ -147,39 +146,6 @@ fn body(this: &mut AppView, step: usize, cx: &mut Context<AppView>) -> Div {
             )
         }
     }
-}
-
-/// Every theme as a card in its own colours; a click puts it on.
-fn themes(this: &AppView, cx: &mut Context<AppView>) -> Div {
-    let now = this.settings.app.theme.clone();
-    theme::THEMES.iter().fold(div().flex().flex_wrap().gap(px(8.)), |grid, t| {
-        let on = now == t.key;
-        // "Luma (default)" is just Luma here.
-        let name = t.name.trim_end_matches(" (default)");
-        grid.child(
-            div()
-                .id(SharedString::from(format!("welcome-theme-{}", t.key)))
-                // Three to a row: every name fits.
-                .w(px(202.))
-                .h(px(48.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .rounded(px(12.))
-                .bg(gpui::rgb(t.panel))
-                .border_2()
-                .border_color(if on { rgb(ACCENT) } else { gpui::rgb(t.border) })
-                .cursor_pointer()
-                .hover(|s| s.border_color(gpui::rgb(t.accent)))
-                .child(div().size(px(14.)).flex_none().rounded_full().bg(gpui::rgb(t.accent)))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::rgb(t.text)).truncate().child(name))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.app.theme = t.key.to_string();
-                    this.save_settings(cx);
-                })),
-        )
-    })
 }
 
 pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) -> Option<AnyElement> {
@@ -207,8 +173,7 @@ pub fn render(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>
         );
     let card = div()
         .w(px(680.))
-        // Tall enough for the 14-theme picker without awkward clipping.
-        .h(px(540.).min(window.viewport_size().height - px(80.)))
+        .h(px(480.).min(window.viewport_size().height - px(80.)))
         .flex()
         .flex_col()
         .p(px(28.))

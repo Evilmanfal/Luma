@@ -985,6 +985,29 @@ thread_local! {
 
 /// A button that opens a list to pick from. `id` names it in `settings_menu`.
 fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, current: &T, options: Vec<(String, T)>, cx: &mut Context<AppView>, pick: impl Fn(&mut AppView, T) + Clone + 'static) -> Div {
+    dropdown_painted(this, id, current, options, |_| None, cx, pick)
+}
+
+/// Luma's themes to pick from, each as a card in its own colours (Get started).
+pub(super) fn theme_cards(this: &AppView, id: &'static str, cx: &mut Context<AppView>) -> Div {
+    // "Luma (default)" is just Luma here.
+    let opts = super::theme::THEMES.iter().map(|t| (t.name.trim_end_matches(" (default)").to_string(), t.key.to_string())).collect();
+    dropdown_painted(this, id, &this.settings.app.theme.clone(), opts, |key| super::theme::THEMES.iter().find(|t| t.key == key.as_str()), cx, |t, v| t.settings.app.theme = v)
+}
+
+/// A `dropdown` whose options can be painted in a theme's colours.
+fn dropdown_painted<T: Clone + PartialEq + 'static>(
+    this: &AppView,
+    id: &'static str,
+    current: &T,
+    options: Vec<(String, T)>,
+    paint: impl Fn(&T) -> Option<&'static super::theme::Theme>,
+    cx: &mut Context<AppView>,
+    pick: impl Fn(&mut AppView, T) + Clone + 'static,
+) -> Div {
+    let dot = |t: &super::theme::Theme| div().size(px(12.)).flex_none().rounded_full().bg(gpui::rgb(t.accent));
+    let painted = options.iter().any(|(_, v)| paint(v).is_some());
+    let edge = paint(current).map(|t| gpui::rgb(t.accent));
     let open = this.settings_menu == Some(id);
     let label = options.iter().find(|(_, v)| v == current).map(|(l, _)| l.clone()).unwrap_or_default();
     let button = div()
@@ -1001,11 +1024,14 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|s| s.border_color(rgb(MUTED)))
+        .hover(move |s| s.border_color(edge.unwrap_or(rgb(MUTED))))
         .relative()
         .children(flash(&format!("{id}-btn"), 10., TEXT))
         .on_mouse_down(MouseButton::Left, move |_, _, _| pulse(&format!("{id}-btn")))
-        .child(label)
+        // (As wide as its list, so it doesn't change with every name.)
+        .when(painted, |d| d.w(px(240.)))
+        .when_some(paint(current), |d, t| d.bg(gpui::rgb(t.panel)).border_color(gpui::rgb(if open { t.accent } else { t.border })).text_color(gpui::rgb(t.text)).child(dot(t)))
+        .child(div().when(painted, |d| d.flex_1()).child(label))
         .child(super::icons::icon(if open { "chevron-up" } else { "chevron-down" }, 14., rgb(MUTED)))
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.settings_menu != Some(id) && this.just_closed_menu(id) {
@@ -1023,7 +1049,8 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(button);
     // Past ten options the list scrolls.
-    let list_h = options.len().min(10) as f32 * 34. + 10.;
+    // (Half a card more, so it's clear there are more.)
+    let list_h = if painted { (options.len() as f32).min(5.5) * 44. + 10. } else { options.len().min(10) as f32 * 34. + 10. };
     let upwards = DROP_ROOM.with(|r| r.borrow().get(id).is_some_and(|&below| below < list_h + 48.));
     if open {
         let mut list = div()
@@ -1034,6 +1061,7 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
             .max_h(px(list_h))
             .overflow_y_scroll()
             .p(px(4.))
+            .when(painted, |d| d.p(px(8.)).gap(px(6.)))
             .rounded(px(10.))
             .bg(rgb(PANEL_2))
             .border_1()
@@ -1048,6 +1076,7 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
         for (i, (label, value)) in options.into_iter().enumerate() {
             let on = &value == current;
             let pick = pick.clone();
+            let look = paint(&value);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("{id}-opt-{i}")))
@@ -1061,7 +1090,20 @@ fn dropdown<T: Clone + PartialEq + 'static>(this: &AppView, id: &'static str, cu
                     .text_color(rgb(if on { TEXT } else { SOFT }))
                     .when(on, |d| d.bg(rgb(BORDER)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                    .hover(move |s| match look {
+                        Some(t) => s.border_color(gpui::rgb(t.accent)),
+                        None => s.bg(rgb(BORDER)).text_color(rgb(TEXT)),
+                    })
+                    .when_some(look, |d, t| {
+                        d.h(px(38.))
+                            .flex_none()
+                            .gap(px(10.))
+                            .bg(gpui::rgb(t.panel))
+                            .border_2()
+                            .border_color(gpui::rgb(if on { t.accent } else { t.border }))
+                            .text_color(gpui::rgb(t.text))
+                            .child(dot(t))
+                    })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_menu = None;
