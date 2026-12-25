@@ -21,6 +21,8 @@ pub struct ThemeEdit {
     hex: gpui::Entity<TextInput>,
     /// The square or the hue bar is being dragged.
     drag: Option<PickPart>,
+    /// The page the preview is on.
+    shown: Shown,
     /// The colours were replaced: the picker has to catch up.
     stale: bool,
 }
@@ -91,13 +93,13 @@ fn parse_hex(text: &str) -> Option<u32> {
 /// The custom theme's row in Look: its colours, and the button to the editor.
 pub(super) fn custom_theme(this: &AppView, cx: &mut Context<AppView>) -> Div {
     let on = this.settings.app.theme == CUSTOM_KEY;
-    let (label, hint) = if on { ("Your theme", "Change any of its 15 colours") } else { ("Make your own", "Start from Luma's colours or a preset, and change any of them") };
+    let hint = if on { "Change any of its 15 colours" } else { "Start from Luma's colours or a preset, and change any of them" };
     let mut right = div().flex().items_center().gap(px(12.));
     if on {
         let strip = div().flex().rounded(px(6.)).overflow_hidden().border_1().border_color(rgba(0xf4f1ec26));
         right = right.child(this.settings.app.custom_theme.iter().fold(strip, |d, c| d.child(div().w(px(10.)).h(px(18.)).bg(raw(*c)))));
     }
-    div().child(setting_row(label, hint).child(right.child(button("custom-edit", "Customize").on_click(cx.listener(|this, _, window, cx| open(this, window, cx))))))
+    div().child(setting_row("Custom Theme", hint).child(right.child(button("custom-edit", "Customize").on_click(cx.listener(|this, _, window, cx| open(this, window, cx))))))
 }
 
 /// Opens the editor: on the custom theme when that's in use, else on Luma's
@@ -107,7 +109,7 @@ fn open(this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let (from, colors) = if app.theme == CUSTOM_KEY { (CUSTOM_KEY, app.custom_theme) } else { (THEMES[0].key, THEMES[0].colors()) };
     this.settings_menu = None;
     let hex = cx.new(|cx| TextInput::new(cx, "#RRGGBB", ""));
-    this.theme_edit = Some(ThemeEdit { from: from.to_string(), colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, stale: false });
+    this.theme_edit = Some(ThemeEdit { from: from.to_string(), colors, role: ACCENT_ROLE, h: 0., s: 0., v: 0., hex, drag: None, shown: Shown::Clips, stale: false });
     select(this, ACCENT_ROLE, window, cx);
 }
 
@@ -367,6 +369,7 @@ pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
         .child(picker(d, if h < 640. { 110. } else { 180. }, cx))
         .child(div().id("theme-roles").flex_1().min_h(px(0.)).overflow_y_scroll().child(list));
 
+    let preview = preview(&theme::shown_custom(d.colors), d.shown, h >= 640., window, cx);
     let card = div()
         .w(px(w))
         .h(px(h))
@@ -384,13 +387,13 @@ pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child("Custom theme")).child(muted("Luma changes when you save")))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(20.)).font_weight(FontWeight::EXTRA_BOLD).child("Custom Theme")).child(muted("Luma changes when you save")))
                 .child(muted("Start from"))
                 .child(div().mr(px(12.)).child(from))
                 .child(button("theme-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| cancel_theme(this, cx))))
                 .child(primary("theme-save", "Save").on_click(cx.listener(|this, _, _, cx| save(this, cx)))),
         )
-        .child(div().flex_1().min_h(px(0.)).flex().gap(px(24.)).child(preview(&theme::shown_custom(d.colors))).child(options));
+        .child(div().flex_1().min_h(px(0.)).flex().gap(px(24.)).child(preview).child(options));
     Some(
         div()
             .absolute()
@@ -408,14 +411,26 @@ pub fn theme_editor(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
     )
 }
 
-/// A small Luma in colours `c`, with every one of them somewhere on it.
-fn preview(c: &[u32; 15]) -> Div {
-    let [bg, surface, panel, panel_2, line, border, border_2, text, soft, muted, accent, accent_hover, red, gold, blue] = c.map(raw);
-    let on_accent = raw(theme::on_color(c[ACCENT_ROLE]));
+/// The preview's pages, by their tab.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Clips,
+    Medal,
+    Settings,
+}
+
+/// The mark's size in the preview (its own, see `mark_in`).
+const PREVIEW_MARK: f32 = 20.;
+
+/// A small Luma in colours `c`, on page `shown`; its tabs can be clicked.
+/// `tall`: there's room for more of a page.
+fn preview(c: &[u32; 15], shown: Shown, tall: bool, window: &mut Window, cx: &mut Context<AppView>) -> Div {
+    let [bg, surface, _, panel_2, line, border, _, text, _, muted, accent, ..] = c.map(raw);
     let icon = crate::ui::icons::icon;
-    let pic = |t: f32| gpui::linear_gradient(135., gpui::linear_color_stop(raw(theme::blend(c[3], c[ACCENT_ROLE], t)), 0.), gpui::linear_color_stop(panel_2, 1.));
-    let tab = |mark: &'static str, name: &'static str, on: bool| {
+    let tab = |mark: &'static str, name: &'static str, page: Shown| {
+        let on = shown == page;
         div()
+            .id(name)
             .flex()
             .flex_none()
             .items_center()
@@ -425,15 +440,18 @@ fn preview(c: &[u32; 15]) -> Div {
             .rounded(px(7.))
             .when(on, |d| d.bg(panel_2))
             .text_color(if on { text } else { muted })
+            .cursor_pointer()
+            .hover(move |s| s.text_color(text))
             .child(icon(mark, 11., if on { accent } else { muted }))
             .child(name)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(d) = this.theme_edit.as_mut() {
+                    d.shown = page;
+                }
+                cx.notify();
+            }))
     };
-    let pill = |name: &'static str, on: bool| {
-        let d = div().flex().flex_none().items_center().h(px(26.)).px(px(11.)).rounded(px(radius::PILL)).border_1();
-        if on { d.bg(text).border_color(text).text_color(raw(theme::on_color(c[7]))).child(name) } else { d.border_color(border_2).text_color(soft).child(name) }
-    };
-    let small = |name: &'static str| div().flex().flex_none().items_center().h(px(28.)).px(px(11.)).rounded(px(8.)).child(name);
-
+    let logo = crate::ui::mark_in(window, PREVIEW_MARK, crate::ui::mark::Colors::new(c[0], c[ACCENT_ROLE]));
     let top = div()
         .flex()
         .flex_none()
@@ -443,14 +461,46 @@ fn preview(c: &[u32; 15]) -> Div {
         .px(px(14.))
         .border_b_1()
         .border_color(line)
-        // The mark, simply: a ring round a core.
-        .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(accent).flex().items_center().justify_center().child(div().size(px(5.)).rounded_full().bg(accent)))
-        .child(div().ml(px(3.)).mr(px(8.)).text_size(px(14.)).font_weight(FontWeight::EXTRA_BOLD).child("luma"))
-        .child(tab("film", "Clips", true))
-        .child(tab("users", "Medal", false))
-        .child(tab("sliders", "Settings", false))
+        .child(div().size(px(PREVIEW_MARK)).flex_none().children(logo.map(|p| gpui::img(p).size_full())))
+        .child(div().ml(px(2.)).mr(px(8.)).text_size(px(14.)).font_weight(FontWeight::EXTRA_BOLD).child("luma"))
+        .child(tab("film", "Clips", Shown::Clips))
+        .child(tab("users", "Medal", Shown::Medal))
+        .child(tab("sliders", "Settings", Shown::Settings))
         .child(div().flex_1())
         .child(div().w(px(110.)).min_w(px(0.)).overflow_hidden().flex().items_center().gap(px(6.)).h(px(26.)).px(px(9.)).rounded(px(8.)).bg(surface).border_1().border_color(border).text_color(muted).child(icon("search", 11., muted)).child("Search"));
+    let page = match shown {
+        Shown::Clips => clips_preview(c),
+        Shown::Medal => medal_preview(c, tall),
+        Shown::Settings => settings_preview(c),
+    };
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .rounded(px(radius::LG))
+        .overflow_hidden()
+        .bg(bg)
+        .border_1()
+        .border_color(rgb(BORDER_2))
+        .text_color(text)
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(top)
+        .child(page.flex_1().min_h(px(0.)))
+}
+
+/// The preview's Clips page.
+fn clips_preview(c: &[u32; 15]) -> Div {
+    let [_, surface, panel, panel_2, line, border, border_2, text, soft, muted, accent, accent_hover, red, gold, blue] = c.map(raw);
+    let on_accent = raw(theme::on_color(c[ACCENT_ROLE]));
+    let icon = crate::ui::icons::icon;
+    let pic = |t: f32| gpui::linear_gradient(135., gpui::linear_color_stop(raw(theme::blend(c[3], c[ACCENT_ROLE], t)), 0.), gpui::linear_color_stop(panel_2, 1.));
+    let pill = |name: &'static str, on: bool| {
+        let d = div().flex().flex_none().items_center().h(px(26.)).px(px(11.)).rounded(px(radius::PILL)).border_1();
+        if on { d.bg(text).border_color(text).text_color(raw(theme::on_color(c[7]))).child(name) } else { d.border_color(border_2).text_color(soft).child(name) }
+    };
+    let small = |name: &'static str| div().flex().flex_none().items_center().h(px(28.)).px(px(11.)).rounded(px(8.)).child(name);
 
     let hero = div()
         .flex_1()
@@ -517,31 +567,154 @@ fn preview(c: &[u32; 15]) -> Div {
         .child(row("Delete").text_color(red));
 
     div()
-        .flex_1()
-        .min_w(px(0.))
         .flex()
         .flex_col()
-        .rounded(px(radius::LG))
-        .overflow_hidden()
-        .bg(bg)
+        .gap(px(12.))
+        .p(px(14.))
+        .child(hero)
+        .child(div().flex().flex_none().gap(px(6.)).child(pill("All games", true)).child(pill("Favourites", false)).child(pill("This week", false)))
+        .child(div().flex_1().min_h(px(0.)).flex().gap(px(10.)).child(clip("Ace on Ascent", "Yesterday", 0.35, true)).child(clip("Last second save", "Dec 21", 0.2, false)).child(div().flex_none().child(menu)))
+}
+
+/// The preview's Medal page: the profile card and the tiles, and with room
+/// for them, the newest clips under those.
+fn medal_preview(c: &[u32; 15], tall: bool) -> Div {
+    let [bg, _, panel, panel_2, _, border, border_2, text, soft, muted, accent, accent_hover, _, gold, blue] = c.map(raw);
+    let icon = crate::ui::icons::icon;
+    let stat = |n: &'static str, label: &'static str| div().flex().items_baseline().gap(px(4.)).child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(text).child(n)).child(label);
+    let profile = div()
+        .w(px(180.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .p(px(12.))
+        .rounded(px(14.))
+        .bg(panel)
         .border_1()
-        .border_color(rgb(BORDER_2))
-        .text_color(text)
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(top)
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .p(px(14.))
-                .child(hero)
-                .child(div().flex().flex_none().gap(px(6.)).child(pill("All games", true)).child(pill("Favourites", false)).child(pill("This week", false)))
-                .child(div().flex_1().min_h(px(0.)).flex().gap(px(10.)).child(clip("Ace on Ascent", "Yesterday", 0.35, true)).child(clip("Last second save", "Dec 21", 0.2, false)).child(div().flex_none().child(menu))),
-        )
+        .border_color(border)
+        .child(div().size(px(72.)).flex_none().rounded_full().bg(panel_2).border_2().border_color(accent).flex().items_center().justify_center().child(icon("users", 26., accent)))
+        .child(div().flex().flex_col().items_center().child(div().text_size(px(16.)).font_weight(FontWeight::EXTRA_BOLD).child("Your name")).child(div().text_color(muted).child("@you")))
+        .child(div().flex().gap(px(12.)).text_size(px(11.)).text_color(muted).child(stat("128", "followers")).child(stat("64", "following")))
+        .child(div().flex().items_center().h(px(28.)).px(px(12.)).rounded(px(radius::PILL)).bg(panel_2).border_1().border_color(border_2).child("Open on medal.tv"));
+    // (Two of the tiles' icons sit on their own colour in every theme.)
+    let tile = |mark: &'static str, back: gpui::Rgba, front: gpui::Rgba, name: &'static str, n: &'static str| {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().size(px(28.)).flex_none().rounded(px(8.)).bg(back).flex().items_center().justify_center().child(icon(mark, 14., front)))
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::EXTRA_BOLD).child(n)),
+            )
+            .child(div().truncate().child(name))
+    };
+    let row = || div().flex_1().min_h(px(0.)).flex().gap(px(10.));
+    let clip = |name: &'static str, who: &'static str, t: f32| {
+        let pic = gpui::linear_gradient(135., gpui::linear_color_stop(raw(theme::blend(c[3], c[ACCENT_ROLE], t)), 0.), gpui::linear_color_stop(panel_2, 1.));
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(div().flex_1().bg(pic))
+            .child(div().p(px(9.)).flex().flex_col().gap(px(2.)).child(div().truncate().child(name)).child(div().text_color(muted).truncate().child(who)))
+    };
+    let clips = tall.then(|| {
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().flex().flex_none().items_baseline().child(div().flex_1().text_size(px(15.)).font_weight(FontWeight::EXTRA_BOLD).child("Clips you're in")).child(div().text_color(accent_hover).child("See all")))
+            .child(div().flex_1().min_h(px(0.)).flex().gap(px(10.)).child(clip("Team ace", "From a friend", 0.45)).child(clip("No way", "From a friend", 0.3)).child(clip("Overtime", "From a friend", 0.18)))
+    });
+    let home = div().when(tall, |d| d.h(px(330.)).flex_none()).when(!tall, |d| d.flex_1().min_h(px(0.))).flex().gap(px(12.)).child(profile).child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(row().child(tile("tag", accent, bg, "Clips you're in", "12")).child(tile("globe", raw(0x1d2a36), blue, "Public clips", "48")))
+            .child(row().child(tile("link-2", border_2, soft, "Link only", "9")).child(tile("film-strip", border_2, soft, "Feed", "")))
+            .child(row().child(tile("users", border_2, soft, "Friends", "31")).child(tile("bell-2", raw(0x352c12), gold, "Notifications", "3"))),
+    );
+    div().flex().flex_col().gap(px(16.)).p(px(14.)).child(home).children(clips)
+}
+
+/// The preview's Settings page: the sections and a few settings.
+fn settings_preview(c: &[u32; 15]) -> Div {
+    let [bg, surface, _, panel_2, line, border, border_2, text, soft, muted, accent, _, red, ..] = c.map(raw);
+    let icon = crate::ui::icons::icon;
+    let head = |name: &'static str| div().mt(px(8.)).px(px(8.)).text_size(px(9.)).text_color(muted).child(name);
+    let item = |mark: &'static str, name: &'static str, on: bool| {
+        div().flex().flex_none().items_center().gap(px(8.)).h(px(27.)).px(px(8.)).rounded(px(7.)).when(on, |d| d.bg(panel_2)).text_color(if on { text } else { soft }).child(icon(mark, 12., if on { accent } else { muted })).child(name)
+    };
+    let side = div()
+        .w(px(140.))
+        .flex_none()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .p(px(10.))
+        .border_r_1()
+        .border_color(line)
+        .child(div().flex().flex_none().items_center().gap(px(6.)).h(px(26.)).px(px(8.)).rounded(px(8.)).bg(surface).border_1().border_color(border).text_color(muted).child(icon("search", 11., muted)).child("Search"))
+        .child(head("CAPTURE"))
+        .child(item("record", "Recording", true))
+        .child(item("mic", "Audio", false))
+        .child(item("keyboard", "Hotkeys", false))
+        .child(head("CLIPPING"))
+        .child(item("bolt", "Auto-clip", false))
+        .child(item("gamepad", "Games", false))
+        .child(head("GENERAL"))
+        .child(item("bell", "Alerts", false))
+        .child(item("app-window", "App", false));
+    let line_of = |name: &'static str, hint: &'static str, control: Div| {
+        div().flex().flex_none().items_center().gap(px(10.)).py(px(10.)).border_t_1().border_color(line).child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.)).child(name).child(div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(muted).truncate().child(hint))).child(control)
+    };
+    let switch = |on: bool| {
+        div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full().bg(if on { accent } else { border_2 }).child(div().absolute().top(px(3.)).left(px(if on { 15. } else { 3. })).size(px(12.)).rounded_full().bg(if on { bg } else { muted }))
+    };
+    let box_of = |name: &'static str| div().flex().flex_none().items_center().gap(px(6.)).h(px(28.)).px(px(10.)).rounded(px(8.)).bg(surface).border_1().border_color(border).child(name);
+    let length = |name: &'static str, on: bool| div().flex().flex_1().items_center().justify_center().h(px(26.)).rounded(px(7.)).when(on, |d| d.bg(text)).text_color(if on { raw(theme::on_color(c[7])) } else { soft }).child(name);
+    div().flex().child(side).child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .p(px(16.))
+            .child(div().pb(px(12.)).text_size(px(18.)).font_weight(FontWeight::EXTRA_BOLD).child("Recording"))
+            .child(line_of("Record games", "Starts when you open a game", switch(true)))
+            .child(line_of("Show my mouse", "In your clips", switch(false)))
+            .child(line_of("Quality", "Higher makes bigger files", box_of("High").child(icon("chevron-down", 11., muted))))
+            .child(div().flex().flex_none().p(px(3.)).mb(px(12.)).rounded(px(9.)).bg(surface).border_1().border_color(border).child(length("30 s", true)).child(length("1 min", false)).child(length("2 min", false)).child(length("5 min", false)))
+            .child(line_of("Clip hotkey", "Works while you're in a game", box_of("F8")))
+            .child(line_of("Old clips", "Frees up space on this PC", box_of("Delete").text_color(red))),
+    )
 }
 
 #[cfg(test)]

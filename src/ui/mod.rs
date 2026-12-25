@@ -3616,10 +3616,15 @@ const MARK: f32 = 22.;
 /// scale). Each size is kept apart, so the top bar's and What's new's don't
 /// redraw each other.
 pub(crate) fn mark_picture(window: &mut Window, size: f32) -> Option<Arc<gpui::RenderImage>> {
+    mark_in(window, size, mark::Colors::picked())
+}
+
+/// `mark_picture` in any colours. (Only one picture of each size is kept, so
+/// it needs a size nothing else uses.)
+pub(crate) fn mark_in(window: &mut Window, size: f32, colors: mark::Colors) -> Option<Arc<gpui::RenderImage>> {
     use std::sync::Mutex;
     static KEPT: Mutex<Vec<(u32, u32, mark::Colors, Arc<gpui::RenderImage>)>> = Mutex::new(Vec::new());
     let (slot, side) = (size.round() as u32, (size * window.scale_factor()).round() as u32);
-    let colors = mark::Colors::picked();
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let at = kept.iter().position(|k| k.0 == slot);
     if let Some(i) = at.filter(|&i| kept[i].1 == side && kept[i].2 == colors) {

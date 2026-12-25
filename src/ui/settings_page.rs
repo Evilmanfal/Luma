@@ -2140,6 +2140,7 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
         )
         .child(
             group("Look")
+                .child(custom_theme(this, cx))
                 .child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx)))
                 .when(a.theme == super::theme::WINTER_KEY, |d| {
                     d.child(switch_enabled(
@@ -2195,7 +2196,6 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
                         },
                     ))
                 })
-                .child(custom_theme(this, cx))
                 .child(app_icon_row(window, cx))
                 .child(switch_enabled(
                     "animations",
