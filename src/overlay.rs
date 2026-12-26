@@ -119,7 +119,7 @@ pub fn corner_index(name: &str) -> u32 {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The game being played (its process id, 0 for none): notices go in the
-/// corner of its window while it's in front.
+/// corner of its window, also while another monitor is being used.
 pub static GAME_PID: AtomicU32 = AtomicU32::new(0);
 
 /// How long a notice stays.
@@ -623,18 +623,38 @@ fn create_window() -> HWND {
 /// (and never crosses the monitor beside it).
 const MARGIN: u32 = 24;
 
-/// Where a notice's picture (`w`×`h`, see `slid`) goes: the corner of the
-/// game's window while it's in front, else of the monitor in use.
-fn place(w: u32, h: u32, corner: u32) -> POINT {
+/// An area of the screen: (x, y, w, h).
+type Area = (i32, i32, i32, i32);
+
+/// Where notices go: the game's window, whether or not it's in front (its
+/// monitor while it's minimized), else the monitor in use. `last` is the
+/// monitor a game was last seen on, for when it has no window for a moment.
+fn area(need: (i32, i32), last: &mut Option<(u32, Area)>) -> Area {
     let fg = crate::win::foreground();
     let pid = GAME_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return crate::win::monitor_rect_of(fg);
+    }
+    let window = if crate::win::window_pid(fg) == pid { Some(fg) } else { crate::win::main_window_of(pid) };
+    if let Some(h) = window {
+        let monitor = crate::win::monitor_rect_of(h);
+        *last = Some((pid, monitor));
+        // (Too small to hold it, or minimized: the monitor's corner.)
+        return crate::win::client_area(h).filter(|a| a.2 >= need.0 && a.3 >= need.1).unwrap_or(monitor);
+    }
+    match *last {
+        // It has closed.
+        _ if crate::win::started(pid).is_none() => crate::win::monitor_rect_of(fg),
+        Some((p, monitor)) if p == pid => monitor,
+        // Still starting: the main monitor, where games open.
+        _ => crate::win::monitor_rect_of(0),
+    }
+}
+
+/// Where a notice's picture (`w`×`h`, see `slid`) goes: the corner of `area`.
+fn place(w: u32, h: u32, corner: u32, last: &mut Option<(u32, Area)>) -> POINT {
     let (w, h, margin) = (w as i32, h as i32, MARGIN as i32);
-    let (ax, ay, aw, ah) = (pid != 0 && crate::win::window_pid(fg) == pid)
-        .then(|| crate::win::client_area(fg))
-        .flatten()
-        // (Too small to hold it: the monitor's corner.)
-        .filter(|a| a.2 >= w + margin && a.3 >= h + 2 * margin + 40)
-        .unwrap_or_else(|| crate::win::monitor_rect_of(fg));
+    let (ax, ay, aw, ah) = area((w + margin, h + 2 * margin + 40), last);
     let x = if corner % 2 == 1 { ax + aw - w } else { ax };
     let y = if corner >= 2 { ay + ah - h - margin - 40 } else { ay + margin };
     POINT { x, y }
@@ -729,6 +749,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
     // Opened lazily only after the in-game hook is injected (saves 409 KB when unused).
     let mut shared: Option<Shared> = None;
     let mut live: Option<Live> = None;
+    let mut last = None;
     loop {
         // Pump this thread's window messages.
         unsafe {
@@ -744,7 +765,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
                 Ok(Command::Show(n)) => {
                     let s = scale();
                     let drawn = draw(&n, None, s);
-                    let pos = place(drawn.pic.w + MARGIN, drawn.pic.h, corner);
+                    let pos = place(drawn.pic.w + MARGIN, drawn.pic.h, corner, &mut last);
                     let now = Instant::now();
                     live = Some(Live { until: now + Duration::from_millis(n.ms), notice: n, drawn, scale: s, pos, shown: now, raised: None });
                 }
@@ -801,7 +822,7 @@ fn run(rx: std::sync::mpsc::Receiver<Command>, wake: Arc<WakeEvent>, mut window_
                 if window_enabled && !hwnd.is_null() {
                     let raise = l.raised.is_none_or(|t| t.elapsed() >= RAISE_EVERY);
                     if raise {
-                        l.pos = place(pic.w, pic.h, corner);
+                        l.pos = place(pic.w, pic.h, corner, &mut last);
                         l.raised = Some(now);
                     }
                     show_layered(hwnd, &pic, l.pos, raise);
