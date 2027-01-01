@@ -1067,7 +1067,7 @@ fn with_alpha(rgb: u32, alpha: f32) -> gpui::Rgba {
     rgba((rgb << 8) | a)
 }
 
-/// Tactile 3D keyboard keycap matching `snow.rs` / `shortcuts.rs`.
+/// Tactile 3D keyboard keycap matching `shortcuts.rs`.
 fn keycap(label: &'static str) -> gpui::Div {
     div()
         .flex()

@@ -2142,33 +2142,6 @@ fn windows_settings(this: &mut AppView, window: &mut Window, cx: &mut Context<Ap
             group("Look")
                 .child(custom_theme(this, cx))
                 .child(setting_row("Theme", "Luma's colours, or one of the most popular VS Code themes").child(theme_dropdown(this, cx)))
-                .when(a.theme == super::theme::WINTER_KEY, |d| {
-                    d.child(switch_enabled(
-                        "winter-snow",
-                        "Snowfall",
-                        if !a.animate() {
-                            "Off while Animations are off or Performance mode is on"
-                        } else {
-                            "Lightweight snow particles that settle along the bottom edge"
-                        },
-                        a.winter_snow && a.animate(),
-                        a.animate(),
-                        cx,
-                        |t| {
-                            t.settings.app.winter_snow = !t.settings.app.winter_snow;
-                        },
-                    ))
-                    .child(switch(
-                        "winter-village",
-                        "Winter village",
-                        "Show the illustrated alpine village along the bottom edge",
-                        a.winter_village,
-                        cx,
-                        |t| {
-                            t.settings.app.winter_village = !t.settings.app.winter_village;
-                        },
-                    ))
-                })
                 .when(a.theme == super::theme::ANIME_KEY, |d| {
                     d.child(switch_enabled(
                         "anime-sakura",

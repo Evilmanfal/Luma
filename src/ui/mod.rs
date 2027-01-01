@@ -18,11 +18,10 @@ mod medal_page;
 mod report_page;
 mod scroller;
 mod settings_page;
+mod aurora_bg;
 mod sakura;
 mod shortcuts;
-mod snow;
 mod tokyo_bg;
-mod winter_bg;
 mod whats_new;
 pub mod theme;
 mod tray_menu;
@@ -128,10 +127,8 @@ pub struct AppView {
     pub captions_job: Option<editor::captions::CaptionsJob>,
     /// The What's new sheet, shown once after an update.
     pub whats_new: whats_new::Sheet,
-    /// Isolated Winter Wonderland snow + interactive shovel overlay.
-    pub snow_view: Entity<snow::SnowView>,
-    /// Isolated Winter Wonderland background (Aurora Borealis + randomized village).
-    pub winter_bg: Entity<winter_bg::WinterBgView>,
+    /// Isolated Aurora Borealis background (volumetric aurora glow + stars).
+    pub aurora_bg: Entity<aurora_bg::AuroraBgView>,
     /// Isolated Anime · Tokyo City falling sakura petals overlay.
     pub sakura_view: Entity<sakura::SakuraView>,
     /// Isolated Anime · Tokyo City background (twilight dusk + Tokyo skyline).
@@ -350,14 +347,13 @@ pub fn in_tray(cx: &gpui::App) -> bool {
 }
 
 /// Thin window root that keeps `AppView` cached (`AnyView::cached`) while
-/// theme backgrounds (`WinterBgView`, `TokyoBgView`) and overlays (`SnowView`,
-/// `SakuraView`) animate as siblings, so animation ticks never re-render or
+/// theme backgrounds (`AuroraBgView`, `TokyoBgView`) and overlay
+/// (`SakuraView`) animate as siblings, so animation ticks never re-render or
 /// re-layout `AppView`.
 struct RootView {
     app: Entity<AppView>,
-    winter_bg: Entity<winter_bg::WinterBgView>,
+    aurora_bg: Entity<aurora_bg::AuroraBgView>,
     tokyo_bg: Entity<tokyo_bg::TokyoBgView>,
-    snow_view: Entity<snow::SnowView>,
     sakura_view: Entity<sakura::SakuraView>,
 }
 
@@ -368,10 +364,9 @@ impl Render for RootView {
             .size_full()
             .relative()
             .bg(rgb(BG))
-            .child(div().absolute().top_0().left_0().size_full().child(self.winter_bg.clone()))
+            .child(div().absolute().top_0().left_0().size_full().child(self.aurora_bg.clone()))
             .child(div().absolute().top_0().left_0().size_full().child(self.tokyo_bg.clone()))
             .child(gpui::AnyView::from(self.app.clone()).cached(style))
-            .child(div().absolute().top_0().left_0().size_full().child(self.snow_view.clone()))
             .child(div().absolute().top_0().left_0().size_full().child(self.sakura_view.clone()))
     }
 }
@@ -411,12 +406,12 @@ pub fn open_main_window(cx: &mut gpui::App, start_hidden: bool) {
             window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.on_close(window, cx)));
             // Keys work straight away (Space, Esc, a test build's Ctrl+R),
             // without clicking into the window first.
-            let (focus, winter_bg, tokyo_bg, snow_view, sakura_view) = {
+            let (focus, aurora_bg, tokyo_bg, sakura_view) = {
                 let r = view.read(cx);
-                (r.focus.clone(), r.winter_bg.clone(), r.tokyo_bg.clone(), r.snow_view.clone(), r.sakura_view.clone())
+                (r.focus.clone(), r.aurora_bg.clone(), r.tokyo_bg.clone(), r.sakura_view.clone())
             };
             focus.focus(window);
-            cx.new(|_| RootView { app: view, winter_bg, tokyo_bg, snow_view, sakura_view })
+            cx.new(|_| RootView { app: view, aurora_bg, tokyo_bg, sakura_view })
         },
     );
     match r {
@@ -465,9 +460,6 @@ impl AppView {
         // Not over Get started (a first start, or one left unfinished).
         let show_whats_new = welcome.is_none() && whats_new::should_show(&settings.app.seen_version, whats_new::VERSION, !first);
         let mut settings_dirty = false;
-        if show_whats_new && snow::apply_whats_new_override(&mut settings.app) {
-            settings_dirty = true;
-        }
         if first || settings.app.seen_version != whats_new::VERSION {
             settings.app.seen_version = whats_new::VERSION.to_string();
             settings_dirty = true;
@@ -560,8 +552,7 @@ impl AppView {
             shortcuts: Default::default(),
             captions_job: None,
             whats_new: Default::default(),
-            snow_view: cx.new(|_| snow::SnowView::new()),
-            winter_bg: cx.new(|_| winter_bg::WinterBgView::new()),
+            aurora_bg: cx.new(|_| aurora_bg::AuroraBgView::new()),
             sakura_view: cx.new(|_| sakura::SakuraView::new()),
             tokyo_bg: cx.new(|_| tokyo_bg::TokyoBgView::new()),
             whats_new_history: Some(whats_new::VERSION),
@@ -951,8 +942,7 @@ impl AppView {
         icons::release_decor(window);
         app_icon::release(window);
         release_kit_badge(window);
-        self.winter_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
-        self.snow_view.update(cx, |sv, cx| sv.sync(false, false, false, false, cx));
+        self.aurora_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, window, cx));
         self.tokyo_bg.update(cx, |bg, cx| bg.sync(false, false, false, false, false, window, cx));
         self.sakura_view.update(cx, |sv, cx| sv.sync(false, false, false, false, cx));
         self.context_menu = None;
@@ -3223,17 +3213,13 @@ impl Render for AppView {
                 })
         });
         let header_visible = !(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false));
-        let winter_active = theme::is_winter();
-        self.winter_bg.update(cx, |bg, cx| bg.sync(winter_active, self.settings.app.animate(), focused, header_visible, self.settings.app.winter_village, window, cx));
-        let snow_active = winter_active && self.settings.app.winter_snow && self.settings.app.animate();
-        let shovel_allowed = snow_active && !self.whats_new.is_open() && self.welcome.is_none() && self.theme_edit.is_none();
-        self.snow_view.update(cx, |sv, cx| sv.sync(snow_active, focused, shovel_allowed, header_visible, cx));
+        let aurora_active = theme::is_aurora();
+        self.aurora_bg.update(cx, |bg, cx| bg.sync(aurora_active, self.settings.app.animate(), focused, header_visible, window, cx));
         let anime_active = theme::is_anime();
         self.tokyo_bg.update(cx, |bg, cx| bg.sync(anime_active, self.settings.app.animate(), focused, header_visible, self.settings.app.anime_skyline, window, cx));
         let sakura_active = anime_active && self.settings.app.anime_sakura && self.settings.app.animate();
         let fan_allowed = sakura_active && !self.whats_new.is_open() && self.welcome.is_none() && self.theme_edit.is_none();
         self.sakura_view.update(cx, |sv, cx| sv.sync(sakura_active, focused, fan_allowed, header_visible, cx));
-        let winter_promo = snow::promo_popup(self, window, cx);
         div()
             .size_full()
             .relative()
@@ -3277,11 +3263,6 @@ impl Render for AppView {
                 // While it's up, Esc or ? closes it and other keys wait.
                 let typing_now = window.focused(cx).map(|f| f != this.focus).unwrap_or(false);
                 let question = shortcuts::is_question(e.keystroke.key.as_str(), e.keystroke.key_char.as_deref());
-                // Pixelated snow shovel: Esc throws it back into the bottom snowbank.
-                if e.keystroke.key == "escape" && this.snow_view.read(cx).is_shovel_held() {
-                    this.snow_view.update(cx, |sv, cx| sv.throw_back(cx));
-                    return;
-                }
                 // Sakura folding fan: Esc tosses it gently back into the bottom petal rim.
                 if e.keystroke.key == "escape" && this.sakura_view.read(cx).is_fan_held() {
                     this.sakura_view.update(cx, |sv, cx| sv.put_back(cx));
@@ -3306,13 +3287,6 @@ impl Render for AppView {
                     this.shortcuts.set(true);
                     cx.notify();
                     return;
-                }
-                // Left / Right arrows cycle featured themes when the v1.1 override popup is open.
-                if !typing_now && !m.control && !m.alt && !m.shift && snow::is_promo_open(this) {
-                    if matches!(e.keystroke.key.as_str(), "left" | "right") {
-                        snow::cycle_promo_theme(this, cx);
-                        return;
-                    }
                 }
                 // Alt+Left / Alt+Right: back and forward on the Medal page.
                 if this.page == Page::Medal && m.alt && !m.control && !m.shift && this.medal.popout.is_none() {
@@ -3441,7 +3415,6 @@ impl Render for AppView {
             .children(toast)
             .children(shortcuts::sheet(self, window, cx))
             .children(whats_new::sheet(self, window, cx))
-            .children(winter_promo)
             // Last, so they stay usable over a clip popout.
             .when(!(self.page == Page::Editor && self.editor.as_ref().map(|e| e.fullscreen).unwrap_or(false)), |d| d.child(window_buttons(window)))
     }

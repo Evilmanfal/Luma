@@ -50,7 +50,7 @@ pub const THEMES: [Theme; 14] = [
     Theme { key: "samurai", name: "Samurai", bg: 0x0f0c0b, surface: 0x1a1513, panel: 0x161210, panel_2: 0x261d19, line: 0x211a17, border: 0x332823, border_2: 0x44352e, text: 0xf3ece0, soft: 0xd6cbb9, muted: 0x9a8c7c, accent: 0xe8443a, accent_hover: 0xf2675e, red: 0xff5a4f, gold: 0xe0b04a, blue: 0x8fb6c9 },
     Theme { key: "anime", name: "Anime · Tokyo City", bg: 0x150f19, surface: 0x201826, panel: 0x1c1521, panel_2: 0x2c2134, line: 0x251c2c, border: 0x372a40, border_2: 0x483752, text: 0xfbf1f6, soft: 0xdcc8d6, muted: 0x9c879c, accent: 0xff8fbd, accent_hover: 0xffa9cd, red: 0xff6b7f, gold: 0xffd27a, blue: 0x8fd0ff },
     Theme { key: "noir", name: "Noir", bg: 0x0a0a0a, surface: 0x151515, panel: 0x121212, panel_2: 0x1f1f1f, line: 0x1b1b1b, border: 0x2a2a2a, border_2: 0x383838, text: 0xf2f2f2, soft: 0xc4c4c4, muted: 0x858585, accent: 0xe63946, accent_hover: 0xee5d68, red: 0xff5a5f, gold: 0xd9d9d9, blue: 0xa8a8a8 },
-    Theme { key: "winter-wonderland", name: "Winter Wonderland", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x243a50, border: 0x2d4863, border_2: 0x3b5c7d, text: 0xf2f7fc, soft: 0xd8e6f4, muted: 0xa8c0d8, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
+    Theme { key: "aurora-borealis", name: "Aurora Borealis", bg: 0x0a121c, surface: 0x111d2b, panel: 0x0f1926, panel_2: 0x18283a, line: 0x243a50, border: 0x2d4863, border_2: 0x3b5c7d, text: 0xf2f7fc, soft: 0xd8e6f4, muted: 0xa8c0d8, accent: 0x7dd3fc, accent_hover: 0xa8e3ff, red: 0xff6b7a, gold: 0xf7d98b, blue: 0x93c5fd },
 ];
 
 /// Kits: themes that aren't in the list. Each opens with a code typed as the
@@ -80,12 +80,11 @@ pub fn find(key: &str) -> Option<&'static Theme> {
 }
 
 /// The glyph each pack puts where the mark's star is (others keep the star).
-const GLYPHS: [(&str, super::mark::Glyph); 5] = [
+const GLYPHS: [(&str, super::mark::Glyph); 4] = [
     ("cyberpunk", super::mark::Glyph::Chip),
     ("samurai", super::mark::Glyph::Maple),
     ("anime", super::mark::Glyph::Blossom),
     ("noir", super::mark::Glyph::Reel),
-    ("winter-wonderland", super::mark::Glyph::Snowflake),
 ];
 
 /// The picked theme's glyph (once it has faded in).
@@ -106,13 +105,13 @@ pub fn decor() -> Decor {
     if CURRENT.load(Ordering::Relaxed) == KIT_FIRST { Decor::Dragons } else { Decor::None }
 }
 
-/// Saved key for the Winter Wonderland theme (with optional falling snow).
-pub const WINTER_KEY: &str = "winter-wonderland";
+/// Saved key for the Aurora Borealis theme.
+pub const AURORA_KEY: &str = "aurora-borealis";
 
-/// True when Winter Wonderland is the picked theme.
-pub fn is_winter() -> bool {
+/// True when Aurora Borealis is the picked theme.
+pub fn is_aurora() -> bool {
     let i = CURRENT.load(Ordering::Relaxed);
-    i < CUSTOM && THEMES[i].key == WINTER_KEY
+    i < CUSTOM && THEMES[i].key == AURORA_KEY
 }
 
 /// Saved key for the Anime · Tokyo City theme (with optional skyline & sakura).
@@ -124,37 +123,10 @@ pub fn is_anime() -> bool {
     i < CUSTOM && THEMES[i].key == ANIME_KEY
 }
 
-/// True when a theme with a full scenic background (aurora/village or Tokyo
+/// True when a theme with a full scenic background (aurora or Tokyo
 /// twilight/skyline) is picked, so quiet controls keep frosted legibility.
 pub fn has_scenic_bg() -> bool {
-    is_winter() || is_anime()
-}
-
-/// Display name and key colours of any saved theme (preset, custom, or hidden kit).
-pub struct ThemePreview {
-    pub name: &'static str,
-    pub bg: u32,
-    pub panel: u32,
-    pub border: u32,
-    pub text: u32,
-    pub accent: u32,
-}
-
-/// Resolves a saved theme key + custom colour snapshot for previewing/restoring.
-pub fn preview_of(key: &str, custom: &[u32; 15]) -> ThemePreview {
-    if key == CUSTOM_KEY {
-        return ThemePreview {
-            name: "Custom",
-            bg: custom[0],
-            panel: custom[2],
-            border: custom[5],
-            text: custom[7],
-            accent: custom[10],
-        };
-    }
-    let t = find(key).unwrap_or(&THEMES[0]);
-    let name = t.name.trim_end_matches(" (default)");
-    ThemePreview { name, bg: t.bg, panel: t.panel, border: t.border, text: t.text, accent: t.accent }
+    is_aurora() || is_anime()
 }
 
 /// The picked theme (its place in THEMES, CUSTOM, or a kit after it).

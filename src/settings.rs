@@ -578,12 +578,6 @@ pub struct App {
     pub performance_mode: bool,
     /// Buttons, switches and menus move when they're used.
     pub animations: bool,
-    /// Falling snow that accumulates along the bottom edge (Winter Wonderland theme).
-    #[serde(default = "default_true")]
-    pub winter_snow: bool,
-    /// Illustrated alpine village along the bottom edge (Winter Wonderland theme).
-    #[serde(default = "default_true")]
-    pub winter_village: bool,
     /// Falling sakura petals that drift across the window (Anime · Tokyo City theme).
     #[serde(default = "default_true")]
     pub anime_sakura: bool,
@@ -599,14 +593,6 @@ pub struct App {
     /// The colours of the theme made in Settings (in ui::theme::ROLES order, 0xRRGGBB).
     #[serde(default = "default_custom_theme")]
     pub custom_theme: [u32; 15],
-    /// Previous theme saved before the one-time Winter Wonderland seasonal
-    /// override on a What's new launch, so the user can restore it in one click
-    /// (including custom palettes and hidden kits).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub winter_prev_theme: Option<SavedTheme>,
-    /// Whether the one-time Winter Wonderland seasonal override has already run.
-    #[serde(default)]
-    pub winter_promo_applied: bool,
     /// Seen (or skipped) the "Get started" steps. Only a first start sets it
     /// to false (see ui::welcome).
     pub welcomed: bool,
@@ -614,15 +600,6 @@ pub struct App {
     pub seen_version: String,
     /// Luma has heard a mic on this PC.
     pub has_mic: bool,
-}
-
-/// Snapshot of a user's theme before a seasonal override (supports presets,
-/// custom themes with their full 15-colour palette, and hidden kits).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SavedTheme {
-    pub key: String,
-    #[serde(default = "default_custom_theme")]
-    pub custom_theme: [u32; 15],
 }
 
 /// Luma's own colours, the custom theme's starting point.
@@ -660,15 +637,11 @@ impl Default for App {
             smooth_scrolling: true,
             performance_mode: false,
             animations: true,
-            winter_snow: true,
-            winter_village: true,
             anime_sakura: true,
             anime_skyline: true,
             discord_presence: true,
             theme: default_theme(),
             custom_theme: default_custom_theme(),
-            winter_prev_theme: None,
-            winter_promo_applied: false,
             welcomed: true,
             seen_version: String::new(),
             has_mic: false,
@@ -733,6 +706,10 @@ pub fn load() -> Settings {
     // The old default voice phrase, from when Luma was called Reel.
     if s.voice.phrase.eq_ignore_ascii_case("Reel clip that") {
         s.voice.phrase = "Luma clip that".into();
+    }
+    // Winter Wonderland was trimmed down and renamed to Aurora Borealis.
+    if s.app.theme == "winter-wonderland" {
+        s.app.theme = "aurora-borealis".into();
     }
     s
 }

@@ -31,7 +31,6 @@ pub enum Glyph {
     Maple,
     Blossom,
     Reel,
-    Snowflake,
 }
 
 impl Colors {
@@ -118,7 +117,6 @@ pub fn svg(c: &Colors, tile: bool) -> String {
                 Glyph::Chip => CHIP,
                 Glyph::Maple => MAPLE,
                 Glyph::Blossom => BLOSSOM,
-                Glyph::Snowflake => SNOWFLAKE,
                 _ => REEL,
             };
             // The outline under the fill, so overlapping parts (petals, the
@@ -229,7 +227,7 @@ mod tests {
     #[test]
     fn glyphs_draw() {
         let star = rgba(64, &Colors::new(theme::BG, theme::ACCENT), false).unwrap();
-        for glyph in [Glyph::Chip, Glyph::Maple, Glyph::Blossom, Glyph::Reel, Glyph::Snowflake] {
+        for glyph in [Glyph::Chip, Glyph::Maple, Glyph::Blossom, Glyph::Reel] {
             let c = Colors { glyph, ..Colors::new(theme::BG, theme::ACCENT) };
             let img = rgba(64, &c, false).unwrap();
             assert!(img.get_pixel(26, 15)[3] > 0, "{glyph:?} isn't drawn");
