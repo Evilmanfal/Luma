@@ -1169,7 +1169,15 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    // LUMA PATCH: clamp sampling to half-texel centers inside the atlas tile so
+    // bilinear filtering never bleeds pixels from neighboring tiles (or wrapped
+    // atlas edges) into upscaled images such as the Aurora/Tokyo backgrounds.
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 min_uv = (float2(sprite.tile.bounds.origin) + 0.5) / atlas_size;
+    float2 max_uv = (float2(sprite.tile.bounds.origin + sprite.tile.bounds.size) - 0.5) / atlas_size;
+    float2 clamped_uv = clamp(input.tile_position, min_uv, max(min_uv, max_uv));
+    float4 sample = t_sprite.Sample(s_sprite, clamped_uv);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;
